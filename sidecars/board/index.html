@@ -256,6 +256,7 @@
         <div class="detail-actions">
           <span id="detail-status-badge" class="status-badge"></span>
           <button id="btn-disable-timeout" type="button" class="ghost-btn sm hidden" data-testid="ext-swarm-detail-disable-timeout" title="Disable auto-timeout for this active run (unlimited runtime)">∞ No Limit</button>
+          <button id="btn-export-md" type="button" class="ghost-btn sm" data-testid="ext-swarm-export-md" title="Export run tree as Markdown">Export MD</button>
           <button id="btn-spawn-child" type="button" class="ghost-btn sm" data-testid="ext-swarm-detail-spawn-child" title="Spawn a child subagent under this run">+ Child</button>
           <button id="btn-kill" type="button" class="danger-btn sm hidden" data-testid="ext-swarm-detail-kill" title="Terminate this running subagent">
             <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
@@ -287,8 +288,36 @@
         </div>
       </section>
 
+      <!-- Pending Question / Needs Input Direct Answer Card -->
+      <section id="detail-question-card" class="question-card hidden" role="region" aria-label="Subagent question requiring input" data-testid="ext-swarm-question-card">
+        <div class="question-head">
+          <span class="badge badge-needs-input">Needs Input</span>
+          <span id="question-meta" class="question-meta"></span>
+        </div>
+        <div id="question-prompt" class="question-prompt"></div>
+        <div id="question-choices" class="question-choices hidden" role="group" aria-label="Suggested answers"></div>
+        <form id="question-answer-form" class="question-form">
+          <input id="question-answer-input" type="text" data-testid="question-answer-input" placeholder="Type your answer for this subagent..." autocomplete="off">
+          <button id="btn-answer-question" type="submit" class="primary-btn sm" data-testid="btn-answer-question">Send Answer</button>
+        </form>
+      </section>
+
       <!-- Metadata card -->
       <section id="detail-meta" class="meta-card" aria-label="Subagent metadata"></section>
+
+      <!-- Collapsible Changed Files Summary -->
+      <details id="detail-changed-files" class="changed-files-card hidden" data-testid="ext-swarm-changed-files">
+        <summary class="changed-files-summary">
+          <span class="prompt-summary-left">
+            <svg class="icon chevron" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 3.5 10.5 8 6 12.5"/>
+            </svg>
+            <span class="prompt-label">Changed Files</span>
+            <span id="changed-files-count" class="badge">0</span>
+          </span>
+        </summary>
+        <ul id="changed-files-list" class="changed-files-list"></ul>
+      </details>
 
       <!-- Direct Child Runs Strip -->
       <section id="detail-children" class="detail-children hidden" data-testid="detail-children" aria-label="Child subagent runs"></section>
@@ -368,11 +397,18 @@
           </button>
         </div>
 
-        <label class="switch" title="Auto-scroll to latest event as it arrives">
-          <input id="toggle-follow" type="checkbox" checked>
-          <span class="switch-track" aria-hidden="true"></span>
-          <span>Follow</span>
-        </label>
+        <div class="timeline-controls">
+          <div id="detail-density-toggle" class="segmented density-toggle" role="group" aria-label="Timeline detail density" data-testid="ext-swarm-density-toggle">
+            <button type="button" class="density-btn" data-density="compact" aria-pressed="false" data-testid="density-compact">Compact</button>
+            <button type="button" class="density-btn on" data-density="detailed" aria-pressed="true" data-testid="density-detailed">Detailed</button>
+          </div>
+
+          <label class="switch" title="Auto-scroll to latest event as it arrives">
+            <input id="toggle-follow" type="checkbox" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>Follow</span>
+          </label>
+        </div>
       </div>
 
       <div id="timeline-cap-banner" class="cap-banner hidden"></div>
@@ -425,7 +461,8 @@
           </label>
           <label class="field">
             <span class="field-label">Model (optional)</span>
-            <input id="spawn-model" name="model" type="text" placeholder="default">
+            <input id="spawn-model" name="model" type="text" list="spawn-model-list" placeholder="default" autocomplete="off">
+            <datalist id="spawn-model-list"></datalist>
           </label>
           <label class="field">
             <span class="field-label">Effort</span>
@@ -463,6 +500,13 @@
             <option value="14400">4 hours</option>
           </select>
         </label>
+        <label class="field-checkbox" for="spawn-worktree">
+          <input id="spawn-worktree" name="worktree" type="checkbox" data-testid="spawn-worktree">
+          <span class="field-checkbox-copy">
+            <span class="field-checkbox-title">Git Worktree Isolation</span>
+            <span class="field-checkbox-hint">Run in an isolated managed git worktree branch outside your repo</span>
+          </span>
+        </label>
         <label class="field">
           <span class="field-label">Prompt</span>
           <textarea id="spawn-prompt" name="prompt" rows="4" data-testid="spawn-prompt" placeholder="Describe the task for this subagent..."></textarea>
@@ -474,6 +518,27 @@
         <button id="btn-spawn-submit" type="submit" class="primary-btn" data-testid="ext-swarm-spawn-submit">Launch Subagent</button>
       </div>
     </form>
+  </div>
+
+  <!-- Export Markdown Fallback Modal -->
+  <div id="export-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-modal-title" data-testid="ext-swarm-export-modal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="export-modal-title" class="modal-title">Export Tree Markdown</h2>
+        <button id="btn-export-close" type="button" class="icon-btn" aria-label="Close export dialog">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m4 4 8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <textarea id="export-md-preview" class="export-preview mono" rows="12" readonly aria-label="Exported Markdown report"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-export-download" type="button" class="ghost-btn">Download .md</button>
+        <button id="btn-export-copy" type="button" class="primary-btn">Copy Markdown</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

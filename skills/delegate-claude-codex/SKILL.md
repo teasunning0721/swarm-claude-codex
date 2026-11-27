@@ -13,12 +13,12 @@ Use [delegate.mjs](./scripts/delegate.mjs) (which delegates to the installed `ex
 
 ## Scope & Guardrails
 
-1. **Preflight & Auto-Install Missing CLIs**: If `claude` or `codex` is not installed yet (or `setup.mjs --verify --json` reports `binaries.claude === null` / `binaries.codex === null` or missing MCP registration), run `node "<pluginDir>/scripts/setup.mjs" --yes --install-clis` (or `--install-claude` / `--install-codex`) to auto-install missing CLIs and register the plugin/MCP bridge, then re-verify. If newly installed CLIs require login, prompt the user once to authenticate (`claude` / `codex login` or API keys) and resume.
+1. **Preflight & Auto-Install Missing CLIs**: If `claude` or `codex` is not installed yet (or `setup.mjs --verify --json` reports `binaries.claude === null` / `binaries.codex === null` or missing plugin/hook/MCP registration), run `node "<pluginDir>/scripts/setup.mjs" --yes --install-clis` (or `--install-claude` / `--install-codex`) to auto-install missing CLIs and register the plugin, hooks, and MCP bridge, then re-verify. If newly installed CLIs require login, prompt the user once to authenticate (`claude` / `codex login` or API keys) and resume.
 2. **Native vs. External Subagents**: Keep Antigravity's native `swarm` / `invoke_subagent` tools for normal Antigravity subagents. Use this skill specifically when delegating to **Claude Code** or **Codex** (or running cross-model reviews/comparisons).
-2. **Default to Read-Only**: Always start with `--mode readonly` or `--mode review`. Only pass `--mode write` when the user explicitly asks Claude or Codex to edit files, and keep write scopes separated if multiple agents run concurrently.
-3. **Always Pass Target `--cwd`**: Pass `--cwd "<workspace-path>"` so the delegated CLI reads the right repository.
-4. **Always Pass `--title`**: Pass `--title "<concise task title>"` so runs appear clearly in the External Swarm task tree.
-5. **Prevent Stdin/Shell Issues**: Call `delegate.mjs` via shell command execution and pass `--json` when you need `runId` or `sessionId` for follow-ups (`--resume`). For very large prompts, pass `--prompt -` via stdin.
+3. **Default to Read-Only & Isolate Parallel Writes**: Always start with `--mode readonly` or `--mode review`. Only pass `--mode write` when the user explicitly asks Claude or Codex to edit files. When running multiple `--mode write` subagents concurrently in the same Git repository, pass `--worktree` (CLI) or `worktree: true` (MCP) so each subagent edits an isolated managed branch (`ext-swarm/<runId>`) outside the main working tree.
+4. **Always Pass Target `--cwd` and `--title`**: Pass `--cwd "<workspace-path>"` and `--title "<concise task title>"` so the delegated CLI reads the right repository and appears clearly in the External Swarm task tree.
+5. **Prefer Event-Driven Waiting Over Polling**: When coordinating async runs, use `delegate.mjs --wait "<runIds>"` or MCP `external_swarm_wait` instead of tight status-polling loops.
+6. **Prevent Stdin/Shell Issues**: Call `delegate.mjs` via shell command execution and pass `--json` when you need `runId`, `sessionId`, `worktree`, or `changedFiles`. For very large prompts, pass `--prompt -` via stdin.
 
 ## Command Patterns
 
@@ -56,22 +56,43 @@ node "$DELEGATE" claude --cwd "<repo>" --mode review --base main --title "Claude
 ### 3. Scoped Implementation / Fix (`write` — only when user requests edits)
 
 ```bash
+# Single scoped edit
 node "$DELEGATE" claude --cwd "<repo>" --mode write --title "Claude fix parser" --json -- "Fix the failing parser edge case and run tests."
-node "$DELEGATE" codex  --cwd "<repo>" --mode write --title "Codex fix parser" --json -- "Fix the failing parser edge case and run tests."
+
+# Parallel write runs in the same Git repo — add --worktree for isolated managed branches
+node "$DELEGATE" claude --cwd "<repo>" --mode write --worktree --title "Claude module A" --json -- "Implement module A changes and tests."
+node "$DELEGATE" codex  --cwd "<repo>" --mode write --worktree --title "Codex module B" --json -- "Implement module B changes and tests."
+
+# Clean up a managed worktree and branch after reviewing/merging
+node "$DELEGATE" --cleanup-worktree "<runId>" --json
 ```
 
 ### 4. Multi-Turn Follow-Up (`--resume`)
 
-Extract `sessionId` (and optionally `runId` as `--parent-run-id`) from the previous `--json` output and pass `--resume`:
+Extract `sessionId` (and optionally `runId` as `--parent-run-id`) from the previous `--json` output and pass `--resume` (if the parent run used an uncleaned managed worktree, follow-ups automatically reuse it unless overridden):
 
 ```bash
 node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Claude follow-up" --json -- "Explain why approach B is safer."
 node "$DELEGATE" codex  --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Codex follow-up" --json -- "Explain why approach B is safer."
 ```
 
-### 5. Inspect, List, Timeout Controls, Kill, and Clean Up Finished Runs
+### 5. Wait, Answer Interactive Questions, Export Reports, Timeout Controls, Kill & Cleanup
 
 ```bash
+# Event-driven wait for one or more runs (resolves on completion, or on Needs Input in any mode)
+node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode any --timeout 300 --json
+node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode all --timeout 600 --json
+
+# Answer a pending external_swarm_ask question on a Needs Input run
+node "$DELEGATE" --answer "<runId>" --text "Proceed with option B" --json
+
+# Export a Markdown report of a run and all its descendants (metadata, worktree, changed files, output)
+node "$DELEGATE" --export-md "<runId>"
+
+# Clean up a managed Git worktree (add --force if dirty or unmerged)
+node "$DELEGATE" --cleanup-worktree "<runId>" --json
+
+# List, inspect, and terminate runs
 node "$DELEGATE" --list --this-chat --json
 node "$DELEGATE" --list --json
 node "$DELEGATE" --status "<runId>" --json
@@ -91,25 +112,32 @@ node "$DELEGATE" --clear-finished --older-than-hours 24 --json
 
 ### 6. Parallel Cross-Model Run
 
-Issue two tool calls in the same turn (one for `claude`, one for `codex`, both with `--mode readonly` or `--mode review` and `--json`) and synthesize both answers once complete.
+Issue two tool calls in the same turn (one for `claude`, one for `codex`, both with `--mode readonly` or `--mode review` and `--json`, or `--mode write --worktree` for isolated parallel edits) and synthesize both answers once complete.
 
-## Conversation Isolation & Bidirectional Mutual Calls (`claude <-> codex`)
+## Conversation Isolation, Lifecycle Hooks & Bidirectional Mutual Calls (`claude <-> codex`)
 
 Runs launched inside Antigravity automatically record `ANTIGRAVITY_CONVERSATION_ID` (and propagate `EXTERNAL_SWARM_CONVERSATION_ID` to all child runs and follow-ups), keeping each Antigravity conversation isolated by default in the External Swarm panel.
 
-Runs launched through `external-swarm` automatically inject the `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can spawn each other as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
+Bundled `hooks.json` lifecycle hooks (`PreInvocation` + `Stop`) automatically deliver watermarked, prompt-injection-safe reminders when runs in the current chat need input, newly finish, or remain active before stopping.
+
+Runs launched through `external-swarm` automatically inject the **9-tool** `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_wait`, `external_swarm_note`, `external_swarm_ask`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can collaborate cleanly as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
 
 ## Useful Options
 
 - `--model <id>`: Override model.
 - `--effort <low|medium|high|xhigh>`: Override reasoning effort.
 - `--title "<text>"`: Concise task title displayed on the **External Swarm** side-pane board.
+- `--worktree`: Run in an isolated managed Git worktree (`ext-swarm/<runId>` under `<swarmRoot>/worktrees/<runId>`) — recommended for parallel `--mode write` runs in the same Git repo.
+- `--wait <runId[,runId2]>` / `--wait-mode <any|all>`: Event-driven wait for runs to finish (or enter `Needs Input` in `any` mode) instead of tight polling loops.
+- `--answer <runId> --text "<reply>"` (or `-- "<reply>"`): Submit an answer to a run waiting on `external_swarm_ask`.
+- `--cleanup-worktree <runId> [--force]`: Remove a managed Git worktree and delete its branch.
+- `--export-md <runId>`: Print a Markdown summary report for the run tree.
 - `--parent-run-id <id>`: Attach run as a child of an existing `runId`.
 - `--conversation-id <id>`: Override host conversation ID (auto-detected from `ANTIGRAVITY_CONVERSATION_ID`).
 - `--this-chat`: Restrict `--list` or `--clear-finished` to the current Antigravity conversation.
 - `--clear-finished` / `--prune`: Clean up finished runs safely without touching active runs (combine with `--this-chat`, `--keep-latest <n>`, `--older-than-hours <n>`, or repeatable `--run-id <id>`).
 - `--caller <name>`: Override caller label (`antigravity`, `claude`, `codex`, `cli`, `panel`).
-- `--timeout <seconds|off>`: Subprocess timeout (default `3600` / 1 hour, overridable via `--auto-timeout`, `--default-timeout`, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Pass `--no-timeout` or `--timeout off` for unlimited runtime on a single run. For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts (or disable auto-timeout) or use `wait: false` with `external_swarm_status`.
+- `--timeout <seconds|off>`: Subprocess timeout (default `3600` / 1 hour, overridable via `--auto-timeout`, `--default-timeout`, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Pass `--no-timeout` or `--timeout off` for unlimited runtime on a single run. For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts (or disable auto-timeout) or use `wait: false` with `external_swarm_wait`.
 - `--no-timeout`: Disable automatic timeout for this run (run indefinitely until completion or manual kill).
 - `--config` / `--auto-timeout <on|off>` / `--default-timeout <sec>` / `--disable-timeout <runId>`: Inspect or persistently toggle auto-timeout globally, or remove the timeout on an active run.
 - `--prompt "<text>"`: Alternative to passing prompt after `--` (use `--prompt -` to read from stdin).

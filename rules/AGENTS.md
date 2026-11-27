@@ -23,7 +23,7 @@ node "$SETUP" --verify --json
 ```
 
 Then auto-repair whatever is missing:
-1. **Plugin, skills, or MCP bridge not registered (`ok: false`)**:
+1. **Plugin, hooks, skills, or MCP bridge not registered (`ok: false`)**:
    ```bash
    node "$SETUP" --yes
    ```
@@ -33,7 +33,7 @@ Then auto-repair whatever is missing:
      node "$SETUP" --yes --install-clis
      # Or install individually: --install-claude / --install-codex
      ```
-   - **Direct official platform installers** (if you need to install manually or retry with an alternate package manager):
+   - **Direct official platform installers** (if retrying with an alternate package manager):
      - **Claude Code (`claude`)**:
        - Windows (PowerShell): `irm https://claude.ai/install.ps1 | iex` (or `winget install Anthropic.ClaudeCode`)
        - macOS / Linux: `curl -fsSL https://claude.ai/install.sh | bash` (or macOS `brew install --cask claude-code`)
@@ -47,8 +47,8 @@ Then auto-repair whatever is missing:
      node "$SETUP" --verify --json
      ```
 3. **One-time authentication handoff**:
-   - You may install missing CLI binaries and register MCP configs automatically, but never fabricate credentials or bypass login prompts.
-   - If a newly installed CLI reports missing authentication, clearly ask the user to sign in once (`claude` for Claude Code or `codex login` for Codex, or configure `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`), then resume the task immediately once they confirm.
+   - Install missing CLI binaries and register MCP configs automatically, but never fabricate credentials or bypass login prompts.
+   - If a newly installed CLI reports missing authentication, ask the user to sign in once (`claude` for Claude Code or `codex login` for Codex, or configure `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`), then resume immediately once confirmed.
 
 ## 2. Standard Invocation Rules (`delegate.mjs`)
 
@@ -58,7 +58,8 @@ Then auto-repair whatever is missing:
   - `--cwd "<workspace-path>"`: point to the target repository.
   - `--title "<concise task title>"`: label the run clearly on the External Swarm board and tree.
   - `--mode readonly` (default) or `--mode review`: use read-only/review unless the user explicitly asks Claude or Codex to edit files (`--mode write`).
-  - `--json`: capture `runId`, `sessionId`, `text`, and `exitCode` cleanly.
+  - `--json`: capture `runId`, `sessionId`, `text`, `worktree`, `changedFiles`, and `exitCode` cleanly.
+- **Parallel write isolation (`--worktree`)**: Whenever launching parallel `--mode write` subagents in the same Git repository, pass `--worktree` (or `worktree: true` via MCP) so each subagent edits an isolated managed branch (`ext-swarm/<runId>`) outside the repo working tree. Clean up after review/merge with `--cleanup-worktree "<runId>"`.
 - **Examples**:
   ```bash
   # Read-only analysis or second opinion
@@ -68,50 +69,54 @@ Then auto-repair whatever is missing:
   # Uncommitted or branch diff review
   node "$DELEGATE" codex  --cwd "<repo>" --mode review --uncommitted --title "Codex diff review" --json
 
-  # Scoped edits (only when explicitly requested)
-  node "$DELEGATE" claude --cwd "<repo>" --mode write --title "Claude fix parser" --json -- "Fix the edge case and run unit tests."
+  # Scoped edits (add --worktree when running parallel write-mode subagents in the same git repo)
+  node "$DELEGATE" claude --cwd "<repo>" --mode write --worktree --title "Claude fix parser" --json -- "Fix the edge case and run unit tests."
 
-  # Multi-turn follow-up on an existing session
+  # Multi-turn follow-up on an existing session (automatically reuses an uncleaned managed worktree)
   node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Claude follow-up" --json -- "Verify edge case B."
+
+  # Event-driven wait, interactive Q&A answer, worktree cleanup, and Markdown report export
+  node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode any --timeout 300 --json
+  node "$DELEGATE" --answer "<runId>" --text "Use option B" --json
+  node "$DELEGATE" --cleanup-worktree "<runId>" --json
+  node "$DELEGATE" --export-md "<runId>"
   ```
+- **Event-driven waiting (no tight polling)**: When monitoring async runs, use `delegate.mjs --wait "<runIds>"` (CLI) or `external_swarm_wait` (MCP) instead of tight `--status` polling loops.
 - **Long-running & nested timeouts (default 1 hour / unlimited mode)**:
-  - Default auto-timeout is `3600s` (1 hour, overridable via `--timeout <sec>`, persisted settings, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Avoid passing artificially short timeouts for multi-step engineering, remote SSH, or full test-suite tasks.
-  - **Disabling auto-timeout (unlimited runtime)**: When the user asks to turn off auto-timeout or run indefinitely:
-    - Globally (persistent across runs, also stops pending default-timeout timers on active runs):
-      ```bash
-      node "$DELEGATE" --auto-timeout off --json
-      # Re-enable or change default duration (e.g. 1 hour = 3600s):
-      node "$DELEGATE" --auto-timeout on --default-timeout 3600 --json
-      # Inspect current timeout settings:
-      node "$DELEGATE" --config --json
-      ```
-    - For a single run: pass `--no-timeout` (or `--timeout off`).
-    - For an already-running subagent: `node "$DELEGATE" --disable-timeout "<runId>" --json` (or click **∞ No Limit** in the side pane).
-    - Inside Claude/Codex via MCP: call `external_swarm_settings` (`{ autoTimeoutEnabled: false }` or `{ runId, disableRunTimeout: true }`) or pass `noTimeout: true` to `external_swarm_spawn` / `external_swarm_followup`.
-  - When a parent run delegates to a child run (`Claude <-> Codex`), keep the parent timeout strictly longer than the child timeout (or disable auto-timeout), or launch long child tasks asynchronously (`wait: false`) and poll `external_swarm_status` instead of risking premature synchronous timeouts.
+  - Default auto-timeout is `3600s` (1 hour, overridable via `--timeout <sec>`, persisted settings, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Avoid artificially short timeouts for multi-step engineering, remote SSH, or full test suites.
+  - **Disabling auto-timeout (unlimited runtime)**:
+    - Globally: `node "$DELEGATE" --auto-timeout off --json` (re-enable with `--auto-timeout on --default-timeout 3600 --json`; inspect with `--config --json`).
+    - Single run: pass `--no-timeout` (or `--timeout off`).
+    - Active run: `node "$DELEGATE" --disable-timeout "<runId>" --json` (or click **∞ No Limit** in the side pane).
+    - Inside Claude/Codex via MCP: `external_swarm_settings` (`{ autoTimeoutEnabled: false }` or `{ runId, disableRunTimeout: true }`) or `noTimeout: true` on spawn/followup.
+  - For nested `Claude <-> Codex` chains, keep parent timeout longer than child timeouts (or disable auto-timeout), or launch async children (`wait: false`) and await them with `external_swarm_wait`.
 - For very large prompts, pipe via stdin with `--prompt -`.
 
-## 3. Bidirectional `claude <-> codex` Mutual Calls
+## 3. Bidirectional `claude <-> codex` Mutual Calls & Interactive Tools
 
 Runs started via `delegate.mjs` automatically inject the `external_swarm` stdio MCP server and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` (default max depth `4`).
 
-- Available MCP tools inside spawned `claude` / `codex` sessions:
-  - `external_swarm_spawn`
-  - `external_swarm_followup`
+- Available MCP tools inside spawned `claude` / `codex` sessions (9 tools):
+  - `external_swarm_spawn` (supports `wait`, `worktree: true`, `noTimeout`)
+  - `external_swarm_followup` (auto-reuses managed worktree when still present)
+  - `external_swarm_wait` (event-driven wait on `runIds` with `mode: "any" | "all"` instead of polling)
+  - `external_swarm_note` (post `info` / `warn` / `milestone` progress updates to the live timeline)
+  - `external_swarm_ask` (ask user/parent a question with optional `choices[]`; flags run `Needs Input` and awaits reply)
   - `external_swarm_status`
   - `external_swarm_list`
   - `external_swarm_kill`
   - `external_swarm_settings`
-- When you want Claude Code to delegate a subtask to Codex (or Codex to delegate to Claude Code) and show the full parent-child tree in the panel, instruct the spawned agent in its prompt to call `external_swarm_spawn` with the peer agent (`"codex"` or `"claude"`), a concise `title`, and the subtask prompt.
+- When instructing Claude Code or Codex to collaborate or run long subtasks, encourage them to emit milestone updates with `external_swarm_note`, request blocking user/parent decisions with `external_swarm_ask`, pass `worktree: true` for parallel write subtasks, and await async children with `external_swarm_wait`.
 
-## 4. Live Side-Pane Monitoring, Isolation & Cleanup
+## 4. Lifecycle Hooks, Live Side-Pane Monitoring & Cleanup
 
+- **Automatic lifecycle hooks (`hooks.json`)**: External Swarm registers `PreInvocation` and `Stop` Antigravity hooks (`hooks/swarm-hook.mjs`) that automatically surface safe, watermarked reminders when runs in the current chat enter `Needs Input`, newly finish, or remain active before stopping. Respond to `Needs Input` runs via `--answer "<runId>"` or guide the user to reply directly in the side pane.
 - **Side-pane shortcut**: Whenever dispatching external CLI subagents while this plugin is enabled, include the one-click pill in your reply (at most once per response):
   ```markdown
   [External Swarm](sidecar://external-swarm/board/)
   ```
 - **Per-conversation isolation**: Runs launched from Antigravity automatically inherit `ANTIGRAVITY_CONVERSATION_ID` and appear isolated under **This chat** in the side pane.
-- **Self-service cleanup**: After wrapping up a workflow or when old finished runs accumulate, you may proactively clean up finished runs without affecting active runs:
+- **Self-service cleanup**: After wrapping up a workflow or when old finished runs accumulate, clean up finished runs safely without affecting active runs (and remove any finished managed worktrees with `--cleanup-worktree`):
   ```bash
   node "$DELEGATE" --clear-finished --this-chat --json
   # Or retain the newest N finished runs / prune older than N hours:

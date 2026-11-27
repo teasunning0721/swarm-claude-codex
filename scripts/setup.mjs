@@ -15,8 +15,8 @@ import {
 } from "../lib/paths.mjs";
 import { writeJsonAtomic } from "../lib/store.mjs";
 
-const RUNTIME_DIRS = ["assets", "lib", "rules", "scripts", "sidecars", "skills"];
-const RUNTIME_FILES = ["plugin.json", "package.json", "README.md", "LICENSE"];
+const RUNTIME_DIRS = ["assets", "hooks", "lib", "rules", "scripts", "sidecars", "skills"];
+const RUNTIME_FILES = ["plugin.json", "hooks.json", "package.json", "README.md", "LICENSE"];
 const SKILL_NAMES = ["external-swarm", "delegate-claude-codex"];
 const EXCLUDED_NAMES = new Set([".git", "node_modules", ".agents", "tests"]);
 const EXCLUDED_EXT_RE = /\.(jsonl|log|tmp|bak)$/i;
@@ -121,7 +121,7 @@ export function printSetupUsage(stream = process.stderr) {
     "Options:",
     "  -y, --yes             Non-interactive install/uninstall confirmation (default behavior)",
     "  --dry-run             Preview planned changes without modifying any files",
-    "  --verify              Verify plugin, rules, sidecar, skills, and MCP registrations (read-only)",
+    "  --verify              Verify plugin, hooks, rules, sidecar, skills, and MCP registrations (read-only)",
     "  --uninstall           Remove external-swarm registrations and installed copies",
     "  --install-clis        Auto-install missing Claude Code and/or Codex CLIs (skips already installed)",
     "  --install-claude      Auto-install Claude Code CLI if missing",
@@ -1013,6 +1013,8 @@ export function runSetup(options = {}, context = {}) {
       const issues = [];
       const requiredFiles = [
         "plugin.json",
+        "hooks.json",
+        "hooks/swarm-hook.mjs",
         "rules/AGENTS.md",
         "lib/mcp-server.mjs",
         "scripts/delegate.mjs",
@@ -1022,6 +1024,14 @@ export function runSetup(options = {}, context = {}) {
         const p = path.join(installedPluginDir, rel);
         if (!fs.existsSync(p)) {
           issues.push(`Missing plugin file: ${p}`);
+        }
+      }
+      const hooksJsonPath = path.join(installedPluginDir, "hooks.json");
+      if (fs.existsSync(hooksJsonPath)) {
+        try {
+          readJsonStrict(hooksJsonPath);
+        } catch (err) {
+          issues.push(err instanceof Error ? err.message : String(err));
         }
       }
       if (!fs.existsSync(hostPaths.antigravityConfig)) {

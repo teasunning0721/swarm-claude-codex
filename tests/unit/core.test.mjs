@@ -1882,6 +1882,7 @@ test("Default timeout (3600s + EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC) and summarize
     done: 1,
     stopped: 3,
     failed: 1,
+    needsInput: 0,
     total: 7,
   });
 });

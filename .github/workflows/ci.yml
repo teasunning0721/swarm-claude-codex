@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Configure Git identity for worktree tests
+        run: |
+          git config --global user.name "External Swarm CI"
+          git config --global user.email "ci@external-swarm.local"
+
+      - name: Run unit and core integration tests
+        run: npm test
+
+      - name: Run v2.1 hooks and MCP integration tests
+        run: node --test tests/integration/v21-hooks-mcp.test.mjs
+
+      - name: Run Tier 5 adversarial security tests
+        run: node --test tests/integration/tier5-adversarial.test.mjs
+
+      - name: Check headless browser availability for CDP tests
+        id: browser
+        shell: bash
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          import { findBrowserBin, launchCdp } from "./tests/e2e/helpers/cdp.mjs";
+          const bin = findBrowserBin();
+          let ok = false;
+          if (bin) {
+            try {
+              const cdp = await launchCdp({ timeoutMs: 10000 });
+              await cdp.close();
+              ok = true;
+            } catch (err) {
+              console.warn("Headless browser launch check failed:", err?.message || err);
+            }
+          } else {
+            console.warn("No Chrome/Edge/Chromium binary detected on runner");
+          }
+          console.log(`Headless browser available: ${ok} (${bin || "none"})`);
+          if (process.env.GITHUB_OUTPUT) {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `available=${ok}\n`);
+          }
+          EOF
+
+      - name: Run Tier 2 E2E boundary and security suite (full with CDP)
+        if: steps.browser.outputs.available == 'true'
+        run: node tests/e2e/run.mjs --tier 2
+
+      - name: Run Tier 2 E2E boundary and security suite (non-CDP fallback)
+        if: steps.browser.outputs.available != 'true'
+        run: node tests/e2e/run.mjs --tier 2 --filter "T2-A[1-68]-"
+
+      - name: Run Sidecar API and v2.1 UI integration tests
+        if: steps.browser.outputs.available == 'true'
+        run: node --test tests/integration/sidecar-api.test.mjs tests/integration/v21-ui.test.mjs

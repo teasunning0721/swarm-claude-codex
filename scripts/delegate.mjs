@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { getSwarmRoot } from "../lib/paths.mjs";
 import {
   VALID_AGENTS,
   VALID_EFFORTS,
@@ -10,17 +11,23 @@ import {
   spawnRun,
 } from "../lib/runner.mjs";
 import {
+  answerRunQuestion,
+  buildTreeMarkdown,
   clearFinishedRunsDetailed,
   disableRunTimeout,
   isPidAlive,
   isValidConversationId,
+  isValidRunId,
   killRun,
   listRunsTree,
+  markWorktreeCleaned,
   readRun,
   readRunEvents,
   readSettings,
   updateSettings,
+  waitForRuns,
 } from "../lib/store.mjs";
+import { cleanupManagedWorktree } from "../lib/worktree.mjs";
 
 const CLI_DISABLE_TIMEOUT_WORDS = new Set([
   "off",
@@ -47,6 +54,11 @@ function printUsage() {
     "  node delegate.mjs <claude|codex> [options] -- <prompt>",
     "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
     "  node delegate.mjs --status <runId> [--json]",
+    "  node delegate.mjs --wait <runId[,runId2]> [--wait-mode any|all] [--timeout <sec>] [--json]",
+    "  node delegate.mjs --answer <runId> --text <reply> [--question-id <id>] [--json]",
+    "  node delegate.mjs --answer <runId> [--question-id <id>] [--json] -- <reply>",
+    "  node delegate.mjs --cleanup-worktree <runId> [--force] [--json]",
+    "  node delegate.mjs --export-md <runId> [--json]",
     "  node delegate.mjs --kill <runId> [--cascade] [--json]",
     "  node delegate.mjs --disable-timeout <runId> [--json]",
     "  node delegate.mjs --config [--auto-timeout <on|off>] [--default-timeout <sec>] [--reset-config] [--json]",
@@ -58,6 +70,7 @@ function printUsage() {
     "  --model <model>           Optional model override",
     "  --effort <level>          Optional effort: low | medium | high | xhigh",
     "  --title <text>            Short task title displayed in External Swarm panel",
+    "  --worktree                Isolate run in a managed git worktree branch (parallel-safe writes)",
     "  --resume <id>             Resume an existing session/thread ID",
     "  --parent-run-id <id>      Parent runId for task-tree lineage",
     "  --conversation-id <id>    Host conversation ID (auto-detected from ANTIGRAVITY_CONVERSATION_ID)",
@@ -76,6 +89,14 @@ function printUsage() {
     "  --danger-full-access      Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
     "  --list                    List runs in parent-child tree order",
     "  --status <runId>          Show run status and recent events",
+    "  --wait <runId[,runId2]>   Wait (event-driven) for one or more runs to finish or request input",
+    "  --wait-mode <any|all>     With --wait, resolve on first match ('any', default) or all runs ('all')",
+    "  --answer <runId>          Answer a pending question on a run that needs input",
+    "  --text <reply>            With --answer, reply text (or pass after `--`; use '-' for stdin)",
+    "  --question-id <id>        With --answer, optional target pending questionId",
+    "  --cleanup-worktree <id>   Remove a run's managed git worktree and branch",
+    "  --force                   With --cleanup-worktree, force removal even with uncommitted changes",
+    "  --export-md <runId>       Export the run and its descendant tree as a Markdown report",
     "  --kill <runId>            Terminate a running subagent",
     "  --cascade                 With --kill, also terminate child runs",
     "  --clear-finished, --prune Clean up finished/failed/killed/timeout runs (never touches active runs)",
@@ -123,10 +144,20 @@ function parseCliArgs(argv) {
     prompt: "",
     promptFromStdin: false,
     dangerFullAccess: false,
+    worktree: false,
     json: false,
     statusRunId: "",
     killRunId: "",
     cascade: false,
+    waitRunIds: [],
+    waitMode: "any",
+    answerRunId: "",
+    answerText: "",
+    answerFromStdin: false,
+    questionId: "",
+    cleanupWorktreeRunId: "",
+    force: false,
+    exportMdRunId: "",
     olderThanHours: null,
     keepLatest: null,
     targetRunIds: [],
@@ -155,6 +186,14 @@ function parseCliArgs(argv) {
     }
     if (arg === "--danger-full-access") {
       opts.dangerFullAccess = true;
+      continue;
+    }
+    if (arg === "--worktree") {
+      opts.worktree = true;
+      continue;
+    }
+    if (arg === "--force") {
+      opts.force = true;
       continue;
     }
     if (arg === "--uncommitted") {
@@ -307,12 +346,57 @@ function parseCliArgs(argv) {
           opts.action = "kill";
           opts.killRunId = value;
           break;
+        case "--wait": {
+          opts.action = "wait";
+          for (const part of String(value).split(",")) {
+            const trimmed = part.trim();
+            if (trimmed) opts.waitRunIds.push(trimmed);
+          }
+          break;
+        }
+        case "--wait-mode": {
+          const modeVal = String(value).trim().toLowerCase();
+          if (modeVal !== "any" && modeVal !== "all") {
+            throw new Error(`Invalid --wait-mode value: ${value} (expected any or all)`);
+          }
+          opts.waitMode = modeVal;
+          break;
+        }
+        case "--answer":
+          opts.action = "answer";
+          opts.answerRunId = value.trim();
+          break;
+        case "--text":
+          if (value === "-") {
+            opts.answerFromStdin = true;
+          } else {
+            opts.answerText = value;
+          }
+          break;
+        case "--question-id":
+          opts.questionId = value.trim();
+          break;
+        case "--cleanup-worktree":
+          opts.action = "cleanup-worktree";
+          opts.cleanupWorktreeRunId = value.trim();
+          break;
+        case "--export-md":
+          opts.action = "export-md";
+          opts.exportMdRunId = value.trim();
+          break;
         default:
           throw new Error(`Unknown option: ${arg}`);
       }
       continue;
     }
     positionals.push(arg);
+  }
+
+  if (opts.action === "answer") {
+    if (!opts.answerText && !opts.answerFromStdin && positionals.length > 0) {
+      opts.answerText = positionals.join(" ").trim();
+    }
+    return opts;
   }
 
   if (opts.action !== "run") {
@@ -563,6 +647,189 @@ async function main() {
     process.exit(res.ok ? 0 : 1);
   }
 
+  if (opts.action === "wait") {
+    const uniqueIds = [...new Set(opts.waitRunIds)];
+    if (uniqueIds.length === 0) {
+      throw new Error("--wait requires at least one runId.");
+    }
+    for (const id of uniqueIds) {
+      if (!isValidRunId(id)) {
+        throw new Error(`Invalid runId for --wait: ${id}`);
+      }
+    }
+    const timeoutMs =
+      opts.timeoutSec !== null ? Math.max(1, Math.round(opts.timeoutSec * 1000)) : 300000;
+    const res = await waitForRuns(uniqueIds, {
+      mode: opts.waitMode,
+      timeoutMs,
+    });
+    const out = {
+      ok: Boolean(res?.ok),
+      mode: opts.waitMode,
+      completed: Array.isArray(res?.completed) ? res.completed : [],
+      pending: Array.isArray(res?.pending) ? res.pending : [],
+      needsInput: Array.isArray(res?.needsInput) ? res.needsInput : [],
+      timedOut: Boolean(res?.timedOut),
+      ...(res?.reason ? { reason: res.reason } : {}),
+    };
+    if (opts.json) {
+      console.log(JSON.stringify(out, null, 2));
+    } else {
+      const completedIds = out.completed.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
+      const pendingIds = out.pending.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
+      const needsInputIds = out.needsInput.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
+      console.log(
+        `Wait (${out.mode}): timedOut=${out.timedOut} completed=${completedIds.length} needsInput=${needsInputIds.length} pending=${pendingIds.length}`,
+      );
+      if (completedIds.length > 0) console.log(`Completed: ${completedIds.join(", ")}`);
+      if (needsInputIds.length > 0) console.log(`Needs input: ${needsInputIds.join(", ")}`);
+      if (pendingIds.length > 0) console.log(`Pending: ${pendingIds.join(", ")}`);
+    }
+    process.exit(out.ok && !out.timedOut ? 0 : 1);
+  }
+
+  if (opts.action === "answer") {
+    if (!isValidRunId(opts.answerRunId)) {
+      throw new Error(`Invalid runId for --answer: ${opts.answerRunId}`);
+    }
+    if (opts.answerFromStdin) {
+      opts.answerText = (await readStdinText()).trim();
+    }
+    const reply = String(opts.answerText || "").trim();
+    if (!reply) {
+      throw new Error("--answer requires reply text (pass via --text \"...\" or after `--`).");
+    }
+    const res = answerRunQuestion(opts.answerRunId, {
+      answer: reply,
+      questionId: opts.questionId || "",
+      answeredBy: "cli",
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res?.ok) {
+      console.log(`Answered ${opts.answerRunId}${res.question?.id ? ` (${res.question.id})` : ""}.`);
+    } else {
+      console.error(`Failed to answer ${opts.answerRunId}: ${res?.reason || "unknown error"}`);
+    }
+    process.exit(res?.ok ? 0 : 1);
+  }
+
+  if (opts.action === "cleanup-worktree") {
+    if (!isValidRunId(opts.cleanupWorktreeRunId)) {
+      throw new Error(`Invalid runId for --cleanup-worktree: ${opts.cleanupWorktreeRunId}`);
+    }
+    const run = readRun(opts.cleanupWorktreeRunId, { reconcileStale: true });
+    if (!run) {
+      const payload = { ok: false, error: "Run not found", runId: opts.cleanupWorktreeRunId };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else {
+        console.error(`Run not found: ${opts.cleanupWorktreeRunId}`);
+      }
+      process.exit(1);
+    }
+    if (!run.worktree || !run.worktree.managed) {
+      const payload = {
+        ok: false,
+        error: "Run does not have a managed worktree",
+        runId: run.runId,
+      };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else {
+        console.error(`Run ${run.runId} does not have a managed worktree.`);
+      }
+      process.exit(1);
+    }
+    if (run.status === "running" || run.status === "starting") {
+      const payload = {
+        ok: false,
+        error: "Cannot clean worktree while run is active",
+        runId: run.runId,
+        status: run.status,
+      };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else {
+        console.error(
+          `Cannot clean worktree for ${run.runId}: run is currently ${run.status}.`,
+        );
+      }
+      process.exit(1);
+    }
+    if (run.worktree.cleaned) {
+      const out = {
+        ok: true,
+        alreadyCleaned: true,
+        removedWorktree: false,
+        deletedBranch: false,
+        reason: "Worktree already cleaned",
+        runId: run.runId,
+        run,
+      };
+      if (opts.json) {
+        console.log(JSON.stringify(out, null, 2));
+      } else {
+        console.log(`Worktree for ${run.runId} is already cleaned.`);
+      }
+      process.exit(0);
+    }
+    const cleanupRes = cleanupManagedWorktree({
+      repoRoot: run.worktree.repoRoot,
+      worktreePath: run.worktree.path,
+      branch: run.worktree.branch,
+      swarmRoot: getSwarmRoot(),
+      force: opts.force,
+    });
+    let updatedRun = run;
+    if (cleanupRes?.ok) {
+      const marked = markWorktreeCleaned(run.runId);
+      if (marked?.run) {
+        updatedRun = marked.run;
+      }
+    }
+    const out = {
+      ...cleanupRes,
+      runId: run.runId,
+      run: updatedRun,
+    };
+    if (opts.json) {
+      console.log(JSON.stringify(out, null, 2));
+    } else if (out.ok) {
+      console.log(
+        `Cleaned worktree for ${run.runId} (removedWorktree=${Boolean(out.removedWorktree)}, deletedBranch=${Boolean(out.deletedBranch)}).`,
+      );
+    } else {
+      console.error(
+        `Failed to clean worktree for ${run.runId}: ${out.reason || out.error || "unknown error"}`,
+      );
+    }
+    process.exit(out.ok ? 0 : 1);
+  }
+
+  if (opts.action === "export-md") {
+    if (!isValidRunId(opts.exportMdRunId)) {
+      throw new Error(`Invalid runId for --export-md: ${opts.exportMdRunId}`);
+    }
+    const run = readRun(opts.exportMdRunId, { reconcileStale: true });
+    if (!run) {
+      const payload = { ok: false, error: "Run not found", runId: opts.exportMdRunId };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else {
+        console.error(`Run not found: ${opts.exportMdRunId}`);
+      }
+      process.exit(1);
+    }
+    const markdown = buildTreeMarkdown(opts.exportMdRunId);
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: true, runId: opts.exportMdRunId, markdown }, null, 2));
+    } else {
+      process.stdout.write(markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+    }
+    process.exit(0);
+  }
+
   if (opts.promptFromStdin) {
     opts.prompt = (await readStdinText()).trim();
     if (!opts.prompt && opts.mode !== "review" && !opts.resume) {
@@ -587,6 +854,7 @@ async function main() {
     noTimeout: opts.noTimeout,
     prompt: opts.prompt,
     dangerFullAccess: opts.dangerFullAccess,
+    worktree: opts.worktree,
     wait: true,
   });
 
@@ -609,6 +877,12 @@ async function main() {
     durationMs: result.durationMs,
     usage: result.usage,
     costUsd: result.costUsd,
+    worktree: result.worktree ?? result.meta?.worktree ?? null,
+    changedFiles: Array.isArray(result.changedFiles)
+      ? result.changedFiles
+      : Array.isArray(result.meta?.changedFiles)
+        ? result.meta.changedFiles
+        : [],
     text: result.text,
     stderrTail: result.stderrTail,
   };
@@ -623,6 +897,8 @@ async function main() {
       `duration=${(payload.durationMs / 1000).toFixed(1)}s`,
       payload.model ? `model=${payload.model}` : "",
       payload.sessionId ? `sessionId=${payload.sessionId}` : "",
+      payload.worktree?.branch ? `branch=${payload.worktree.branch}` : "",
+      payload.changedFiles.length > 0 ? `changed=${payload.changedFiles.length}` : "",
       `runId=${payload.runId}`,
     ]
       .filter(Boolean)

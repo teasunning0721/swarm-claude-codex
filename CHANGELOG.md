@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to **External Swarm (`swarm-claude-codex`)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased] — v2.1.0
+
+### Added
+- **Antigravity Lifecycle Hooks (`hooks.json` & `hooks/swarm-hook.mjs`)**: Native `PreInvocation` and `Stop` plugin hooks with zero-HTTP local state checks, per-conversation watermarks, strict fail-open JSON output, and prompt-injection-safe templates to surface `Needs Input` alerts, newly completed runs, and active-run reminders automatically.
+- **Interactive Coordination MCP Tools (9 tools total)**:
+  - `external_swarm_wait` — event-driven (`fs.watch` + low-frequency fallback) wait for `"any"` or `"all"` async runs to finish or request input without tight polling loops.
+  - `external_swarm_note` — append structured `info`, `warn`, or `milestone` progress updates to a run's live timeline.
+  - `external_swarm_ask` — pause and request user/parent input with optional clickable choices (`Needs Input` status + interactive answer card in the side pane).
+- **Git Worktree Parallel Write Isolation (`lib/worktree.mjs`)**:
+  - Launch parallel write-mode subagents in isolated managed Git worktrees (`ext-swarm/<runId>` under `<swarmRoot>/worktrees/<runId>`, outside the repository working tree) via CLI `--worktree`, MCP `worktree: true`, or the Spawn Modal toggle.
+  - Automatic managed worktree reuse on follow-ups, post-run `git status --porcelain=v1` changed-files inspection, and one-click / CLI cleanup (`--cleanup-worktree <runId> [--force]`).
+- **New CLI Actions (`scripts/delegate.mjs`)**: Added `--worktree`, `--wait <runIds> [--wait-mode any|all]`, `--answer <runId> --text "<reply>"`, `--cleanup-worktree <runId> [--force]`, and `--export-md <runId>`.
+- **Side-Pane Board Enhancements**:
+  - **Needs Input Highlight & Inline Answer Box**: Amber `Needs Input` badges on Overview/Tree cards plus an inline Q&A reply card (`POST /api/runs/:runId/answer`) in Detail View.
+  - **Compact / Detailed Timeline Toggle**: Switch Detail View between concise high-signal milestones/messages/notes/questions and full granular tool output.
+  - **Changed Files Disclosure & Worktree Actions**: Collapsible changed-files summary (`M`/`A`/`D`/`??`) and `Clean Worktree` action (`POST /api/runs/:runId/worktree/cleanup`).
+  - **Export Tree Markdown**: One-click `Export MD` action (`GET /api/runs/:runId/export`) for sharing or archiving a full parent-child run report.
+  - **Local Model Auto-Discovery (`lib/models.mjs`)**: Automatic discovery of locally configured Claude and Codex models (`~/.claude/settings.json`, `~/.codex/config.toml`) powering Spawn Modal autocomplete (`GET /api/capabilities`).
+- **Open-Source Packaging & CI**: Added MIT `LICENSE`, `CHANGELOG.md`, and cross-platform GitHub Actions CI (`.github/workflows/ci.yml`) testing Windows, macOS, and Linux across Node.js 20 and 22.
+
+### Changed
+- **Timeout Controls & Unlimited Runtime**: Raised default subprocess timeout to `3600s` (1 hour) and added persistent global auto-timeout toggles (`--auto-timeout on|off`, `--default-timeout`, `--config`, `external_swarm_settings`, side-pane **Auto-stop** switch) as well as per-run `--no-timeout` / `--disable-timeout <runId>` (**∞ No Limit**).
+- **Stopped vs. Failed Status Separation**: Separated intentional/external stops (`killed`, `timeout`, `interrupted`) into a dedicated **Stopped** counter and filter distinct from genuine **Failed** runs.
+- **Bundled Always-On Rules & Auto-Installer**: Bundled `rules/AGENTS.md` and `setup.mjs --install-clis` / `--install-claude` / `--install-codex` for one-step CLI bootstrapping and verification, now also installing and verifying `hooks.json` and `hooks/swarm-hook.mjs`.
+- **Per-Conversation Isolation & Self-Service Cleanup**: Automatic `ANTIGRAVITY_CONVERSATION_ID` scoping (`This chat` / `All chats`), live active-run spinner banner in Detail View, and `--clear-finished` / `--prune` cleanup controls.
+
+### Security
+- **POSIX State Hardening & Symlink Protection (`lib/store.mjs`)**: Enforced `0o700` directory modes and `0o600` file modes on macOS and Linux for run store metadata and event logs, and rejected unsafe symlink targets inside `runsDir`/`swarmRoot` while preserving standard OS system symlinks.
+
+### Fixed
+- **Sidecar Connection Stability**: Replaced persistent `EventSource` usage in the side-pane client with conditional `/api/runs?sig=...` polling to prevent HTTP/1.1 6-socket exhaustion inside Antigravity webviews.
+
+---
+
+## [2.0.0]
+
+### Added
+- Initial cross-platform release of **External Swarm (`swarm-claude-codex`)** with zero external npm dependencies (pure Node.js >= 20 ESM) supporting Windows, macOS, and Linux.
+- Unified CLI delegation wrapper (`scripts/delegate.mjs`) and runner (`lib/runner.mjs`) for local Claude Code (`claude`) and OpenAI Codex (`codex`) CLIs with streaming JSONL parsing (`lib/parsers.mjs`) and recursion depth guards.
+- Bidirectional `claude <-> codex` stdio MCP bridge (`lib/mcp-server.mjs`) with parent-child lineage propagation (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `AGY_DELEGATION_DEPTH`).
+- Atomic run store (`lib/store.mjs`) with process-tree termination and rolled-up cost/token accounting across multi-level run trees.
+- Cross-platform installer and verifier (`scripts/setup.mjs`) registering the Antigravity plugin/sidecar, skills, `~/.claude.json`, and `~/.codex/config.toml`.
+- Native Antigravity side-pane UI (`sidecars/board/`) featuring `Overview`, `Tree`, interactive SVG `Graph` with timeline replay, `Raw` JSON inspection, and `Detail` view with follow-ups and cascade kill controls.
+- Bundled Antigravity skills (`skills/external-swarm` and `skills/delegate-claude-codex`) and multi-tier automated test suite (`tests/unit`, `tests/integration`, `tests/e2e`).

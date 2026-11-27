@@ -2,6 +2,7 @@
   "name": "external-swarm",
   "version": "2.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Self-contained cross-platform Antigravity plugin for orchestrating and monitoring Claude Code and Codex subagents",
   "homepage": "https://github.com/teasunning0721/swarm-claude-codex#readme",

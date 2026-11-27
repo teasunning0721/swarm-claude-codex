@@ -1264,7 +1264,7 @@ test("T1-A7-05: In-panel Send Follow-up and Kill workflows", async (t) => {
 // Area 8: Bidirectional Mutual Invocation & Stdio MCP Bridge (5 tests)
 // ===========================================================================
 
-test("T1-A8-01: MCP initialize and tools/list expose all 6 external_swarm_* tools", async (t) => {
+test("T1-A8-01: MCP initialize and tools/list expose all 9 external_swarm_* tools", async (t) => {
   const sandbox = createIsolatedConfigEnv("t1-a8-01-");
   const onCleanup = withSandboxCleanup(t, sandbox);
 
@@ -1284,6 +1284,9 @@ test("T1-A8-01: MCP initialize and tools/list expose all 6 external_swarm_* tool
     "external_swarm_list",
     "external_swarm_kill",
     "external_swarm_settings",
+    "external_swarm_wait",
+    "external_swarm_note",
+    "external_swarm_ask",
   ]) {
     assert.ok(names.includes(expected), `Missing MCP tool: ${expected} (got ${names.join(", ")})`);
   }

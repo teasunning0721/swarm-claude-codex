@@ -1,0 +1,18 @@
+{
+  "external-swarm-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/swarm-hook.mjs --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/swarm-hook.mjs --event Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

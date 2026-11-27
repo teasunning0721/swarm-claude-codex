@@ -45,7 +45,7 @@
     tree: [],
     roots: [],
     runsDir: "",
-    summary: { running: 0, done: 0, stopped: 0, failed: 0, total: 0 },
+    summary: { running: 0, done: 0, stopped: 0, failed: 0, needsInput: 0, total: 0 },
     statusFilter: "all", // "all" | "running" | "done" | "stopped" | "failed"
     search: "",
     collapsedNodes: new Set(),
@@ -57,8 +57,11 @@
     detailEvents: [],
     detailTotalEvents: 0,
     detailEventFilter: "all", // "all" | "think" | "tool" | "text" | "warn" | "child_spawn"
+    detailDensity: "detailed", // "compact" | "detailed"
     renderedFilteredSigs: [],
     renderedFilter: "all",
+    renderedDensity: "detailed",
+    renderedQuestionKey: "",
     autoFollow: true,
     expandedEvents: new Set(),
     detailKey: "",
@@ -75,6 +78,9 @@
     },
     workspaceUris: [],
     spawnModalOpen: false,
+    exportModalOpen: false,
+    exportMarkdownText: "",
+    exportRunId: "",
     graph: {
       selectedRootId: "all",
       zoom: 1,
@@ -362,10 +368,31 @@
     const kind = ev?.kind || "text";
     if (kind === "think") return "think";
     if (kind === "tool") return "tool";
-    if (kind === "text" || kind === "final") return "text";
-    if (kind === "warn" || kind === "error") return "warn";
+    if (kind === "text" || kind === "final" || kind === "note") return "text";
+    if (kind === "warn" || kind === "error" || kind === "question") return "warn";
     if (kind === "child_spawn") return "child_spawn";
     return "system";
+  }
+
+  function eventMatchesDensity(ev, density) {
+    if (density !== "compact") return true;
+    const kind = ev?.kind || "text";
+    if (
+      kind === "final" ||
+      kind === "text" ||
+      kind === "note" ||
+      kind === "question" ||
+      kind === "warn" ||
+      kind === "error" ||
+      kind === "child_spawn"
+    ) {
+      return true;
+    }
+    if (kind === "system") {
+      const label = String(ev?.label || "").toUpperCase();
+      return label === "ANSWER" || label === "NOTE" || label === "MILESTONE";
+    }
+    return false;
   }
 
   function eventMatchesFilter(ev, filter) {
@@ -508,13 +535,13 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
   }
 
-  async function copyText(text, label = "Copied") {
+  async function copyText(text, label = "Copied", { silent = false } = {}) {
     const str = String(text ?? "");
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(str);
-        toast(label);
-        return;
+        if (!silent) toast(label);
+        return true;
       }
     } catch {
       // Fall through to textarea fallback
@@ -528,9 +555,11 @@
       ta.select();
       const ok = document.execCommand("copy");
       ta.remove();
-      toast(ok ? label : "Clipboard unavailable");
+      if (!silent) toast(ok ? label : "Clipboard unavailable");
+      return Boolean(ok);
     } catch {
-      toast("Clipboard unavailable");
+      if (!silent) toast("Clipboard unavailable");
+      return false;
     }
   }
 
@@ -588,10 +617,17 @@
     state.detailTreeNode = null;
     state.detailEvents = [];
     state.detailTotalEvents = 0;
+    state.detailDensity = "detailed";
     state.renderedFilteredSigs = [];
     state.renderedFilter = "all";
+    state.renderedDensity = "detailed";
+    state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
+    if ($("timeline")) $("timeline").innerHTML = "";
+    $("timeline-empty")?.classList.add("hidden");
+    $("timeline-cap-banner")?.classList.add("hidden");
+    closeExportModal();
     $("view-detail").classList.add("hidden");
     $("view-board").classList.remove("hidden");
     $("btn-jump-latest").classList.add("hidden");
@@ -601,15 +637,26 @@
   async function openRunDetail(runId) {
     if (!runId) return;
     stopReplayPlayback();
+    closeExportModal();
     state.view = "detail";
     state.selectedRunId = runId;
     state.detailEventFilter = "all";
+    state.detailDensity = "detailed";
+    state.detailEvents = [];
+    state.detailTotalEvents = 0;
     state.renderedFilteredSigs = [];
     state.renderedFilter = "all";
+    state.renderedDensity = "detailed";
+    state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
+    if ($("timeline")) $("timeline").innerHTML = "";
+    $("timeline-empty")?.classList.add("hidden");
+    $("timeline-cap-banner")?.classList.add("hidden");
     $("prompt-section").open = false;
+    if ($("detail-changed-files")) $("detail-changed-files").open = false;
     $("followup-prompt").value = "";
+    if ($("question-answer-input")) $("question-answer-input").value = "";
 
     const cached = state.runsById.get(runId) || state.runs.find((r) => r.runId === runId);
     const isActive = cached ? ACTIVE_STATUSES.has(cached.status) : true;
@@ -712,13 +759,17 @@
     const rows = activeRuns.map((run) => {
       const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
       const route = `${callerLabel(run.caller)} -> ${String(run.agent || "CLI").toUpperCase()}`;
+      const needsInputBadge = run.needsInput
+        ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>`
+        : "";
       return `
-        <div class="active-row" data-run-id="${esc(run.runId)}" tabindex="0" role="button">
+        <div class="active-row ${run.needsInput ? "is-needs-input" : ""}" data-run-id="${esc(run.runId)}" tabindex="0" role="button">
           <div class="active-row-main">
             <div class="active-row-top">
               <span class="st-indicator"><span class="st-spinner"></span></span>
               <span class="badge badge-agent ${agentClass}">${esc(route)}</span>
               <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
+              ${needsInputBadge}
               <span class="active-row-title">${esc(run.title || run.runId)}</span>
             </div>
             <div class="card-activity animate-shimmer-text" ${shimmerStyle()}>${esc(run.lastEvent || statusLabel(run.status))}</div>
@@ -736,16 +787,28 @@
   function renderRunCardHtml(run) {
     const active = ACTIVE_STATUSES.has(run.status);
     const cat = statusCategory(run.status);
-    const cardClass = active
-      ? "is-active"
-      : cat === "failed"
-        ? "is-failed"
-        : cat === "stopped"
-          ? "is-stopped"
-          : "";
+    const cardClass = [
+      active
+        ? "is-active"
+        : cat === "failed"
+          ? "is-failed"
+          : cat === "stopped"
+            ? "is-stopped"
+            : "",
+      run.needsInput ? "is-needs-input" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     const statusPillHtml =
       cat === "stopped" || cat === "failed"
         ? `<span class="badge badge-status ${cat}">${esc(statusLabel(run.status))}</span>`
+        : "";
+    const needsInputPillHtml = run.needsInput
+      ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>`
+      : "";
+    const worktreePillHtml =
+      run.worktree?.branch && !run.worktree.cleaned
+        ? `<span class="badge badge-worktree" title="Worktree: ${esc(run.worktree.branch)}">wt</span>`
         : "";
     const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
     const modeClass = String(run.mode || "").includes("full")
@@ -795,6 +858,8 @@
             <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
             <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
             <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
+            ${needsInputPillHtml}
+            ${worktreePillHtml}
             ${statusPillHtml}
             ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
             ${finiteNumOrZero(run.depth) > 0 ? `<span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>` : ""}
@@ -956,7 +1021,10 @@
     const sig =
       `${state.scope}|${state.otherRunsCount}|${state.statusFilter}|${state.search}|` +
       visible
-        .map((r) => `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.lastEvent}:${(r.childRunIds || []).length}`)
+        .map(
+          (r) =>
+            `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
+        )
         .join(";");
 
     if (!force && sig === state.boardKey) return;
@@ -1018,16 +1086,28 @@
     const r = node.run;
     const active = ACTIVE_STATUSES.has(r.status);
     const cat = statusCategory(r.status);
-    const cardClass = active
-      ? "is-active"
-      : cat === "failed"
-        ? "is-failed"
-        : cat === "stopped"
-          ? "is-stopped"
-          : "";
+    const cardClass = [
+      active
+        ? "is-active"
+        : cat === "failed"
+          ? "is-failed"
+          : cat === "stopped"
+            ? "is-stopped"
+            : "",
+      r.needsInput ? "is-needs-input" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     const statusPillHtml =
       cat === "stopped" || cat === "failed"
         ? `<span class="badge badge-status ${cat}">${esc(statusLabel(r.status))}</span>`
+        : "";
+    const needsInputPillHtml = r.needsInput
+      ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>`
+      : "";
+    const worktreePillHtml =
+      r.worktree?.branch && !r.worktree.cleaned
+        ? `<span class="badge badge-worktree" title="Worktree: ${esc(r.worktree.branch)}">wt</span>`
         : "";
     const agentClass = r.agent === "codex" ? "codex" : r.agent === "claude" ? "claude" : "";
     const hasChildren = Array.isArray(node.children) && node.children.length > 0;
@@ -1088,6 +1168,8 @@
               <span class="badge badge-agent ${agentClass}">${esc(String(r.agent || "CLI").toUpperCase())}</span>
               ${r.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(r.caller))}</span>` : ""}
               <span class="badge badge-mode">${esc(r.mode || "readonly")}</span>
+              ${needsInputPillHtml}
+              ${worktreePillHtml}
               ${statusPillHtml}
             </div>
             <span class="card-right">${esc(rollupParts.join(" · "))}</span>
@@ -1107,8 +1189,14 @@
   function renderTree({ force = false } = {}) {
     const visibleRoots = state.tree.filter(nodeOrDescendantMatches);
     const collapsedSig = [...state.collapsedNodes].sort().join(",");
-    const sig = `${state.statusFilter}|${state.search}|${collapsedSig}|` +
-      state.runs.map((r) => `${r.runId}:${r.status}:${r.updatedAt}:${r.lastEvent}:${(r.childRunIds || []).length}`).join(";");
+    const sig =
+      `${state.statusFilter}|${state.search}|${collapsedSig}|` +
+      state.runs
+        .map(
+          (r) =>
+            `${r.runId}:${r.status}:${r.updatedAt}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
+        )
+        .join(";");
 
     if (!force && sig === state.treeKey) return;
     state.treeKey = sig;
@@ -1387,6 +1475,50 @@
       }
     }
 
+    // Pending Question / Needs Input Direct Answer Card
+    const qCard = $("detail-question-card");
+    const pq = run.needsInput && run.pendingQuestion && !run.pendingQuestion.answeredAt
+      ? run.pendingQuestion
+      : null;
+    if (qCard) {
+      if (pq) {
+        qCard.classList.remove("hidden");
+        const qChoices = Array.isArray(pq.choices)
+          ? pq.choices.map((c) => String(c ?? "")).filter(Boolean)
+          : [];
+        const qKey = `${run.runId}:${pq.id || ""}:${pq.prompt || ""}:${JSON.stringify(qChoices)}`;
+        if ($("question-meta")) {
+          $("question-meta").textContent = pq.createdAt
+            ? `Asked ${fmtStarted(pq.createdAt)}`
+            : "Awaiting response";
+        }
+        if (qKey !== state.renderedQuestionKey) {
+          state.renderedQuestionKey = qKey;
+          $("question-prompt").textContent = String(pq.prompt || "Subagent is waiting for your input.");
+          const choicesEl = $("question-choices");
+          if (qChoices.length > 0) {
+            choicesEl.classList.remove("hidden");
+            choicesEl.innerHTML = qChoices
+              .map(
+                (choice, idx) =>
+                  `<button type="button" class="choice-chip" data-choice-idx="${idx}">${esc(choice)}</button>`,
+              )
+              .join("");
+          } else {
+            choicesEl.classList.add("hidden");
+            choicesEl.innerHTML = "";
+          }
+          const ansInput = $("question-answer-input");
+          const ansBtn = $("btn-answer-question");
+          if (ansInput) ansInput.disabled = false;
+          if (ansBtn) ansBtn.disabled = false;
+        }
+      } else {
+        qCard.classList.add("hidden");
+        state.renderedQuestionKey = "";
+      }
+    }
+
     const liveFooter = $("timeline-live-footer");
     if (liveFooter) {
       liveFooter.classList.toggle("hidden", !active);
@@ -1438,6 +1570,8 @@
       <span class="badge badge-model">${esc(modelBadgeText(run))}</span>
       <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
       <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
+      ${run.needsInput ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>` : ""}
+      ${run.worktree?.branch ? `<span class="badge badge-worktree" data-testid="detail-worktree-badge" title="${esc(run.worktree.path || run.worktree.branch)}">wt: ${esc(run.worktree.branch)}${run.worktree.cleaned ? " (cleaned)" : ""}</span>` : ""}
       ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
       ${run.mcpInjected ? `<span class="badge">MCP Bridge</span>` : ""}
       ${run.exitCode !== null && run.exitCode !== undefined ? `<span class="badge">exit=${esc(run.exitCode)}</span>` : ""}
@@ -1502,7 +1636,67 @@
       `);
     }
 
+    if (run.worktree) {
+      const wt = run.worktree;
+      const canCleanWt = !active && Boolean(wt.managed) && !wt.cleaned;
+      const wtBranchText = wt.branch || "managed-worktree";
+      const wtStatusHtml = wt.cleaned
+        ? `<span class="badge" data-testid="worktree-cleaned-badge">Cleaned</span>`
+        : canCleanWt
+          ? `<button type="button" id="btn-clean-worktree" class="ghost-btn xs" data-clean-worktree="${esc(run.runId)}" data-testid="btn-clean-worktree" title="Remove managed git worktree and branch">Clean Worktree</button>`
+          : "";
+      cells.push(`
+        <div class="meta-cell wide">
+          <span class="meta-k">Git Worktree</span>
+          <div class="meta-worktree-row">
+            <span class="badge badge-worktree" title="${esc(wtBranchText)}">${esc(wtBranchText)}</span>
+            ${wt.path ? `<span class="meta-v mono meta-worktree-path" title="${esc(wt.path)}">${esc(wt.path)}</span>` : ""}
+            ${wtStatusHtml}
+          </div>
+        </div>
+      `);
+    }
+
     $("detail-meta").innerHTML = cells.join("");
+
+    // Collapsible Changed Files Summary
+    const changedSec = $("detail-changed-files");
+    const changedListEl = $("changed-files-list");
+    const changedCountEl = $("changed-files-count");
+    const changedFiles = Array.isArray(run.changedFiles) ? run.changedFiles : [];
+    if (changedSec && changedListEl && changedCountEl) {
+      if (changedFiles.length > 0) {
+        changedSec.classList.remove("hidden");
+        changedCountEl.textContent = String(changedFiles.length);
+        changedListEl.innerHTML = changedFiles
+          .map((item) => {
+            const rawStatus = String(item?.status || "M").trim() || "M";
+            const filePath = String(item?.path || "").trim();
+            const upper = rawStatus.toUpperCase();
+            const stClass =
+              upper === "??" || upper.includes("A")
+                ? "status-add"
+                : upper.includes("D")
+                  ? "status-del"
+                  : upper.includes("R") || upper.includes("C")
+                    ? "status-ren"
+                    : "status-mod";
+            return `
+              <li class="changed-file-item">
+                <span class="git-st ${stClass}">${esc(rawStatus)}</span>
+                <span class="changed-file-path mono" title="${esc(filePath)}">${esc(filePath)}</span>
+              </li>
+            `;
+          })
+          .join("");
+      } else {
+        changedSec.classList.add("hidden");
+        changedListEl.innerHTML = "";
+        changedCountEl.textContent = "0";
+      }
+    }
+
+    renderDensityToggle();
 
     // Children Strip
     const childrenSec = $("detail-children");
@@ -1610,6 +1804,8 @@
       }
     } else if (kind === "system" || kind === "final") {
       bodyHtml = `<div class="ev-body sys-body">${esc(text)}</div>`;
+    } else if (kind === "question" || kind === "note") {
+      bodyHtml = `<div class="ev-body">${esc(text)}</div>`;
     } else {
       bodyHtml = `<div class="ev-body"><pre class="ev-code">${esc(text)}</pre></div>`;
     }
@@ -1649,8 +1845,25 @@
     return `${ev.ts ?? ""}\x00${ev.kind ?? ""}\x00${ev.label ?? ""}\x00${ev.text ?? ""}\x00${ev.childRunId ?? ""}`;
   }
 
+  function renderDensityToggle() {
+    const toggle = $("detail-density-toggle");
+    if (!toggle) return;
+    toggle.querySelectorAll(".density-btn[data-density]").forEach((btn) => {
+      const on = btn.dataset.density === state.detailDensity;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  }
+
   function renderTimeline(events, { forceRebuild = false } = {}) {
-    updateEventFilterCounts(events);
+    renderDensityToggle();
+    const densityVisible = [];
+    for (let i = 0; i < events.length; i += 1) {
+      if (eventMatchesDensity(events[i], state.detailDensity)) {
+        densityVisible.push({ ev: events[i], idx: i });
+      }
+    }
+    updateEventFilterCounts(densityVisible.map((item) => item.ev));
 
     const capBanner = $("timeline-cap-banner");
     if (events.length >= MAX_DETAIL_EVENTS || state.detailTotalEvents > events.length) {
@@ -1664,11 +1877,12 @@
     }
 
     const container = $("timeline");
+    container.classList.toggle("is-compact", state.detailDensity === "compact");
     const emptyEl = $("timeline-empty");
     const filtered = [];
-    for (let i = 0; i < events.length; i += 1) {
-      if (eventMatchesFilter(events[i], state.detailEventFilter)) {
-        filtered.push({ ev: events[i], idx: i });
+    for (const item of densityVisible) {
+      if (eventMatchesFilter(item.ev, state.detailEventFilter)) {
+        filtered.push(item);
       }
     }
 
@@ -1676,6 +1890,7 @@
       container.innerHTML = "";
       state.renderedFilteredSigs = [];
       state.renderedFilter = state.detailEventFilter;
+      state.renderedDensity = state.detailDensity;
       emptyEl.classList.remove("hidden");
       return;
     }
@@ -1686,6 +1901,7 @@
     let canAppend =
       !forceRebuild &&
       state.renderedFilter === state.detailEventFilter &&
+      state.renderedDensity === state.detailDensity &&
       existingCount > 0 &&
       filtered.length >= existingCount &&
       state.renderedFilteredSigs.length === existingCount &&
@@ -1718,6 +1934,7 @@
 
     state.renderedFilteredSigs = nextSigs;
     state.renderedFilter = state.detailEventFilter;
+    state.renderedDensity = state.detailDensity;
 
     if (state.autoFollow) {
       scrollToBottom();
@@ -1749,6 +1966,22 @@
   // -------------------------------------------------------------------------
   // Spawn Modal
   // -------------------------------------------------------------------------
+  function updateSpawnModelList() {
+    const datalist = $("spawn-model-list");
+    const modelInput = $("spawn-model");
+    if (!datalist) return;
+    const agent = $("spawn-agent")?.value || "claude";
+    const models = state.capabilities?.models?.[agent];
+    const defaultModel = state.capabilities?.models?.defaults?.[agent];
+    const list = Array.isArray(models) ? models : [];
+    datalist.innerHTML = list
+      .map((m) => `<option value="${esc(m)}"></option>`)
+      .join("");
+    if (modelInput) {
+      modelInput.placeholder = defaultModel ? `default (${defaultModel})` : "default";
+    }
+  }
+
   function updateSpawnCapabilityHint() {
     const hintEl = $("spawn-cap-hint");
     if (!hintEl) return;
@@ -1776,6 +2009,9 @@
     if ($("spawn-timeout")) {
       $("spawn-timeout").value = "";
     }
+    if ($("spawn-worktree")) {
+      $("spawn-worktree").checked = false;
+    }
     renderTimeoutControl();
 
     const parentSel = $("spawn-parent");
@@ -1787,6 +2023,7 @@
     parentSel.value = parentRunId || "";
 
     updateSpawnCapabilityHint();
+    updateSpawnModelList();
     $("spawn-modal").classList.remove("hidden");
     $("spawn-prompt").focus();
   }
@@ -1810,6 +2047,7 @@
     const cwd = $("spawn-cwd").value.trim();
     const parentRunId = $("spawn-parent").value.trim();
     const timeoutChoice = $("spawn-timeout") ? $("spawn-timeout").value.trim() : "";
+    const worktree = Boolean($("spawn-worktree")?.checked);
     const prompt = $("spawn-prompt").value;
 
     if (!prompt.trim() && mode !== "review") {
@@ -1827,6 +2065,7 @@
       cwd: cwd || undefined,
       parentRunId: parentRunId || undefined,
       conversationId: state.conversationId || undefined,
+      worktree,
       prompt,
       caller: "panel",
     };
@@ -1870,6 +2109,7 @@
         applySettings(state.capabilities.settings);
       }
       updateSpawnCapabilityHint();
+      updateSpawnModelList();
     } catch {
       // Ignore transient capabilities errors
     }
@@ -1929,7 +2169,7 @@
         showBoard();
         return;
       }
-      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${data.epoch ?? ""}`;
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${data.epoch ?? ""}`;
       if (nextKey !== state.detailKey) {
         void fetchRunDetail(state.selectedRunId);
       }
@@ -1953,7 +2193,7 @@
       const prevLen = state.detailEvents.length;
       state.detailEvents = Array.isArray(data.events) ? data.events : [];
       state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
-      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}`;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
     } catch {
@@ -2085,6 +2325,132 @@
     } catch (err) {
       toast(`Follow-up failed: ${err.message}`);
       btn.disabled = false;
+    }
+  }
+
+  async function handleAnswerQuestion() {
+    const runId = state.selectedRunId;
+    if (!runId) return;
+    const inputEl = $("question-answer-input");
+    const btnEl = $("btn-answer-question");
+    const answer = String(inputEl?.value || "").trim();
+    if (!answer) {
+      toast("Enter an answer first");
+      inputEl?.focus();
+      return;
+    }
+    const questionId = state.detailRun?.pendingQuestion?.id || undefined;
+    const convScope = activeConversationScope();
+    if (btnEl) btnEl.disabled = true;
+    if (inputEl) inputEl.disabled = true;
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/answer`, {
+        method: "POST",
+        body: JSON.stringify({
+          answer,
+          questionId,
+          conversationId: convScope || undefined,
+        }),
+      });
+      if (inputEl) inputEl.value = "";
+      state.renderedQuestionKey = "";
+      if (Array.isArray(res.runs)) {
+        applyRunsSnapshot(res);
+      }
+      toast("Answer sent to subagent");
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        await fetchRunDetail(runId, { forceRender: true });
+      }
+    } catch (err) {
+      toast(`Answer failed: ${err.message}`);
+      if (btnEl) btnEl.disabled = false;
+      if (inputEl) inputEl.disabled = false;
+    }
+  }
+
+  async function handleCleanWorktree(runId) {
+    if (!runId) return;
+    const btn = $("btn-clean-worktree");
+    if (btn) btn.disabled = true;
+    try {
+      const convScope = activeConversationScope();
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/worktree/cleanup`, {
+        method: "POST",
+        body: JSON.stringify({
+          conversationId: convScope || undefined,
+        }),
+      });
+      if (Array.isArray(res.runs)) {
+        applyRunsSnapshot(res);
+      }
+      toast(res.alreadyCleaned ? "Worktree already cleaned" : "Managed worktree cleaned");
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        await fetchRunDetail(runId, { forceRender: true });
+      }
+    } catch (err) {
+      toast(`Worktree cleanup failed: ${err.message}`);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openExportModal(runId, markdown) {
+    state.exportModalOpen = true;
+    state.exportRunId = runId || "external-swarm";
+    state.exportMarkdownText = String(markdown || "");
+    const preview = $("export-md-preview");
+    if (preview) {
+      preview.value = state.exportMarkdownText;
+    }
+    $("export-modal")?.classList.remove("hidden");
+    preview?.focus();
+    preview?.select();
+  }
+
+  function closeExportModal() {
+    state.exportModalOpen = false;
+    $("export-modal")?.classList.add("hidden");
+  }
+
+  function downloadExportMarkdown() {
+    const text = state.exportMarkdownText || $("export-md-preview")?.value || "";
+    if (!text) return;
+    const filename = `${(state.exportRunId || "external-swarm").replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
+    try {
+      const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      toast(`Downloaded ${filename}`);
+    } catch {
+      toast("Download unavailable");
+    }
+  }
+
+  async function handleExportMarkdown(runId) {
+    if (!runId) return;
+    const btn = $("btn-export-md");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/export`, {
+        method: "GET",
+      });
+      const markdown = String(res?.markdown || "");
+      const copied = await copyText(markdown, "Markdown report copied", { silent: true });
+      if (copied) {
+        toast("Markdown report copied");
+      } else {
+        openExportModal(runId, markdown);
+        toast("Export ready (clipboard unavailable)");
+      }
+    } catch (err) {
+      toast(`Export failed: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -2220,7 +2586,10 @@
   $("btn-empty-spawn").addEventListener("click", () => openSpawnModal());
   $("btn-spawn-close").addEventListener("click", closeSpawnModal);
   $("btn-spawn-cancel").addEventListener("click", closeSpawnModal);
-  $("spawn-agent").addEventListener("change", updateSpawnCapabilityHint);
+  $("spawn-agent").addEventListener("change", () => {
+    updateSpawnCapabilityHint();
+    updateSpawnModelList();
+  });
 
   $("spawn-modal").addEventListener("click", (e) => {
     if (e.target === $("spawn-modal")) closeSpawnModal();
@@ -2485,6 +2854,43 @@
     if (state.selectedRunId) void handleDisableRunTimeout(state.selectedRunId);
   });
 
+  $("btn-export-md")?.addEventListener("click", () => {
+    if (state.selectedRunId) void handleExportMarkdown(state.selectedRunId);
+  });
+
+  $("btn-export-close")?.addEventListener("click", closeExportModal);
+  $("export-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("export-modal")) closeExportModal();
+  });
+  $("btn-export-copy")?.addEventListener("click", () => {
+    void copyText($("export-md-preview")?.value || state.exportMarkdownText, "Markdown report copied");
+  });
+  $("btn-export-download")?.addEventListener("click", downloadExportMarkdown);
+
+  $("question-choices")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".choice-chip[data-choice-idx]");
+    if (!chip) return;
+    const idx = Number.parseInt(chip.dataset.choiceIdx || "", 10);
+    const choices = state.detailRun?.pendingQuestion?.choices;
+    if (!Array.isArray(choices) || !Number.isInteger(idx) || idx < 0 || idx >= choices.length) {
+      return;
+    }
+    const val = String(choices[idx] ?? "");
+    const inputEl = $("question-answer-input");
+    if (inputEl) {
+      inputEl.value = val;
+      inputEl.focus();
+    }
+    $("question-choices")
+      .querySelectorAll(".choice-chip")
+      .forEach((btn) => btn.classList.toggle("selected", btn === chip));
+  });
+
+  $("question-answer-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void handleAnswerQuestion();
+  });
+
   $("btn-kill").addEventListener("click", () => {
     if (state.selectedRunId) void handleKillRun(state.selectedRunId, { cascade: false });
   });
@@ -2504,6 +2910,11 @@
   });
 
   $("detail-meta").addEventListener("click", (e) => {
+    const cleanBtn = e.target.closest("[data-clean-worktree]");
+    if (cleanBtn) {
+      void handleCleanWorktree(cleanBtn.dataset.cleanWorktree);
+      return;
+    }
     const copyBtn = e.target.closest("[data-copy]");
     if (copyBtn) {
       void copyText(copyBtn.dataset.copy, copyBtn.dataset.copyLabel || "Copied");
@@ -2535,6 +2946,15 @@
       state.detailEventFilter = btn.dataset.evFilter || "all";
       renderTimeline(state.detailEvents, { forceRebuild: true });
     });
+  });
+
+  $("detail-density-toggle")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".density-btn[data-density]");
+    if (!btn) return;
+    const next = btn.dataset.density === "compact" ? "compact" : "detailed";
+    if (state.detailDensity === next) return;
+    state.detailDensity = next;
+    renderTimeline(state.detailEvents, { forceRebuild: true });
   });
 
   $("toggle-follow").addEventListener("change", (e) => {
@@ -2598,6 +3018,10 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (state.exportModalOpen) {
+        closeExportModal();
+        return;
+      }
       if (state.spawnModalOpen) {
         closeSpawnModal();
         return;

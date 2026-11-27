@@ -1,0 +1,574 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { test } from "node:test";
+import {
+  askRunQuestion,
+  createRun,
+  readRun,
+  updateRun,
+} from "../../lib/store.mjs";
+import { createManagedWorktree } from "../../lib/worktree.mjs";
+import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
+import { waitForCondition } from "../e2e/helpers/cli.mjs";
+import { createCliStub, createIsolatedConfigEnv } from "../e2e/helpers/env.mjs";
+import { startSidecar } from "../e2e/helpers/sidecar.mjs";
+
+function withCleanup(t, sandbox) {
+  const closers = [];
+  t.after(async () => {
+    while (closers.length > 0) {
+      const fn = closers.pop();
+      try {
+        await fn();
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    sandbox.cleanup();
+  });
+  return (fn) => {
+    closers.push(fn);
+  };
+}
+
+function initTempGitRepo(repoDir) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test Bot",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Test Bot",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  execFileSync("git", ["init", "-q"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoDir, "README.md"), "# Test Repo\n", "utf8");
+  execFileSync("git", ["add", "README.md"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+  execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+  return repoDir;
+}
+
+function seedRunMetaAndEvents(runsDir, overrides = {}, events = []) {
+  const now = Date.now();
+  const runId = overrides.runId || `v21_${Math.random().toString(16).slice(2, 10)}`;
+  const dir = path.join(runsDir, runId);
+  fs.mkdirSync(dir, { recursive: true });
+  const meta = {
+    runId,
+    agent: "claude",
+    model: "claude-sonnet-stub",
+    resolvedModel: "claude-sonnet-stub",
+    effort: "",
+    mode: "readonly",
+    cwd: runsDir,
+    title: `Run ${runId}`,
+    prompt: "Test prompt",
+    resume: "",
+    status: "done",
+    pid: null,
+    parentPid: null,
+    parentRunId: null,
+    rootRunId: runId,
+    caller: "antigravity",
+    callerRunId: null,
+    depth: 0,
+    childRunIds: [],
+    mcpInjected: true,
+    sessionId: `sess-${runId}`,
+    startedAt: now - 5000,
+    updatedAt: now - 1000,
+    finishedAt: now - 500,
+    durationMs: 4500,
+    exitCode: 0,
+    timedOut: false,
+    eventCount: events.length,
+    toolCount: events.filter((e) => e.kind === "tool").length,
+    usage: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 40, reasoningTokens: 0 },
+    costUsd: 0.001,
+    lastEvent: "Completed",
+    finalTextPreview: "Completed",
+    stderrTail: "",
+    worktree: null,
+    changedFiles: [],
+    pendingQuestion: null,
+    needsInput: false,
+    ...overrides,
+  };
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+  const lines = events.map((ev, idx) =>
+    JSON.stringify({ ts: now - 4000 + idx * 100, kind: "text", label: "MSG", text: "", ...ev }),
+  );
+  fs.writeFileSync(path.join(dir, "events.jsonl"), lines.length ? `${lines.join("\n")}\n` : "", "utf8");
+  return meta;
+}
+
+test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, export, worktree cleanup, and runsSignature", async (t) => {
+  const sb = createIsolatedConfigEnv("ext-swarm-v21-api-");
+  const onCleanup = withCleanup(t, sb);
+
+  // Seed local Claude & Codex model configs inside isolated sandbox home
+  fs.mkdirSync(sb.claudeConfigDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sb.claudeConfigDir, "settings.json"),
+    JSON.stringify({ model: "claude-opus-local-v21" }),
+    "utf8",
+  );
+  sb.seedHostConfigs({
+    codexToml: 'model = "gpt-5-codex-local-v21"\nreview_model = "gpt-5-review-v21"\n',
+  });
+
+  const repoDir = initTempGitRepo(path.join(sb.root, "git-repo"));
+  const claudeBin = createCliStub(sb.binDir, "claude", {
+    agent: "claude",
+    responseText: "V21_WORKTREE_OK",
+  });
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin },
+  });
+  onCleanup(() => sidecar.stop());
+
+  // 1. Auth enforcement on new POST endpoints
+  for (const ep of ["/api/runs/run_0001/answer", "/api/runs/run_0001/worktree/cleanup"]) {
+    const unauth = await sidecar.fetchJson(ep, { method: "POST", body: "{}", useToken: false });
+    assert.equal(unauth.status, 401, `Expected 401 without token on ${ep}`);
+  }
+
+  // 2. GET /api/capabilities includes discovered local models
+  const cap = await sidecar.fetchJson("/api/capabilities");
+  assert.equal(cap.status, 200);
+  assert.ok(cap.json?.models && typeof cap.json.models === "object", "capabilities.models must exist");
+  assert.ok(Array.isArray(cap.json.models.claude), "models.claude must be an array");
+  assert.ok(Array.isArray(cap.json.models.codex), "models.codex must be an array");
+  assert.ok(
+    cap.json.models.claude.includes("claude-opus-local-v21"),
+    `Expected discovered claude model in ${JSON.stringify(cap.json.models.claude)}`,
+  );
+  assert.ok(
+    cap.json.models.codex.includes("gpt-5-codex-local-v21"),
+    `Expected discovered codex model in ${JSON.stringify(cap.json.models.codex)}`,
+  );
+
+  // 3. POST /api/runs/spawn validates worktree must be boolean
+  const badWt = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({ agent: "claude", prompt: "hi", cwd: repoDir, worktree: "yes" }),
+  });
+  assert.equal(badWt.status, 400);
+  assert.match(badWt.json?.error || "", /worktree/i);
+
+  // 4. Spawn real run with worktree: true -> completes -> cleanup via POST /api/runs/:id/worktree/cleanup
+  const spawned = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({
+      agent: "claude",
+      prompt: "worktree spawn check",
+      cwd: repoDir,
+      title: "Worktree Spawned Run",
+      worktree: true,
+    }),
+  });
+  assert.equal(spawned.status, 201, `Spawn with worktree failed: ${spawned.text}`);
+  const wtRunId = spawned.json.run.runId;
+
+  const doneWt = await waitForCondition(
+    async () => {
+      const r = await sidecar.fetchJson(`/api/runs/${wtRunId}`);
+      return r.json?.run?.status === "done" ? r.json.run : null;
+    },
+    { timeoutMs: 10000, label: "worktree spawned run completion" },
+  );
+  assert.ok(doneWt.worktree?.managed, "Expected managed worktree metadata on run");
+  assert.equal(doneWt.worktree.cleaned, false);
+  assert.ok(fs.existsSync(doneWt.worktree.path), "Expected worktree directory to exist before cleanup");
+
+  const sigBeforeClean = (await sidecar.fetchJson("/api/runs")).json.sig;
+
+  // Cleanup nonexistent run -> 404
+  const cleanMissing = await sidecar.fetchJson("/api/runs/missing_wt_run/worktree/cleanup", {
+    method: "POST",
+    body: "{}",
+  });
+  assert.equal(cleanMissing.status, 404);
+
+  // Cleanup invalid force type -> 400
+  const cleanBadForce = await sidecar.fetchJson(`/api/runs/${wtRunId}/worktree/cleanup`, {
+    method: "POST",
+    body: JSON.stringify({ force: "nope" }),
+  });
+  assert.equal(cleanBadForce.status, 400);
+
+  // Cleanup managed worktree -> 200
+  const cleanOk = await sidecar.fetchJson(`/api/runs/${wtRunId}/worktree/cleanup`, {
+    method: "POST",
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(cleanOk.status, 200, `Worktree cleanup failed: ${cleanOk.text}`);
+  assert.equal(cleanOk.json.ok, true);
+  assert.equal(cleanOk.json.run?.worktree?.cleaned, true);
+  assert.equal(fs.existsSync(doneWt.worktree.path), false, "Managed worktree path should be removed");
+  assert.notEqual(cleanOk.json.sig, sigBeforeClean, "runsSignature must change after worktree cleanup");
+
+  // 5. POST /api/runs/:id/answer + runsSignature detection
+  const askRun = createRun({
+    agent: "claude",
+    cwd: repoDir,
+    title: "Needs Input API Run",
+    prompt: "Ask question test",
+    runsDir: sb.runsDir,
+  });
+  updateRun(askRun.runId, { status: "running", pid: process.pid }, { runsDir: sb.runsDir });
+
+  // Non-worktree run cleanup -> 409 (active first, then non-managed)
+  const cleanActive = await sidecar.fetchJson(`/api/runs/${askRun.runId}/worktree/cleanup`, {
+    method: "POST",
+    body: "{}",
+  });
+  assert.equal(cleanActive.status, 409);
+
+  const sigBeforeAsk = (await sidecar.fetchJson("/api/runs")).json.sig;
+
+  // Answer when no pending question -> 409
+  const ansNoQ = await sidecar.fetchJson(`/api/runs/${askRun.runId}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ answer: "Premature" }),
+  });
+  assert.equal(ansNoQ.status, 409);
+
+  // Ask question via store API
+  const asked = askRunQuestion(
+    askRun.runId,
+    { prompt: "Choose deployment target?", choices: ["staging", "prod"] },
+    { runsDir: sb.runsDir },
+  );
+  assert.equal(asked.ok, true);
+
+  // Conditional poll with previous sig MUST detect needsInput transition immediately
+  const afterAskPoll = await sidecar.fetchJson(`/api/runs?sig=${encodeURIComponent(sigBeforeAsk)}`);
+  assert.equal(afterAskPoll.status, 200);
+  assert.notEqual(afterAskPoll.json.unchanged, true, "runsSignature must detect needsInput change");
+  assert.equal(afterAskPoll.json.summary?.needsInput, 1);
+  const polledAskRun = afterAskPoll.json.runs.find((r) => r.runId === askRun.runId);
+  assert.equal(polledAskRun?.needsInput, true);
+
+  // Validation errors on /answer -> 400 & 404
+  assert.equal(
+    (await sidecar.fetchJson(`/api/runs/${askRun.runId}/answer`, { method: "POST", body: JSON.stringify({ answer: "   " }) })).status,
+    400,
+  );
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/missing_ans_run/answer", { method: "POST", body: JSON.stringify({ answer: "hi" }) })).status,
+    404,
+  );
+
+  // Valid answer -> 200
+  const ansOk = await sidecar.fetchJson(`/api/runs/${askRun.runId}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ answer: "staging", questionId: asked.question.id }),
+  });
+  assert.equal(ansOk.status, 200, `Answer failed: ${ansOk.text}`);
+  assert.equal(ansOk.json.ok, true);
+  assert.equal(ansOk.json.run?.needsInput, false);
+  assert.equal(ansOk.json.run?.pendingQuestion?.answer, "staging");
+  assert.equal(ansOk.json.summary?.needsInput, 0);
+
+  // Re-answering already answered question -> 409
+  const ansAgain = await sidecar.fetchJson(`/api/runs/${askRun.runId}/answer`, {
+    method: "POST",
+    body: JSON.stringify({ answer: "prod" }),
+  });
+  assert.equal(ansAgain.status, 409);
+
+  // 6. GET /api/runs/:id/export (JSON & ?format=raw & 404 & 400)
+  assert.equal((await sidecar.fetchJson("/api/runs/ab/export")).status, 400);
+  assert.equal((await sidecar.fetchJson("/api/runs/missing_export_run/export")).status, 404);
+
+  const expJson = await sidecar.fetchJson(`/api/runs/${wtRunId}/export`);
+  assert.equal(expJson.status, 200);
+  assert.equal(expJson.json.ok, true);
+  assert.equal(expJson.json.runId, wtRunId);
+  assert.equal(typeof expJson.json.markdown, "string");
+  assert.match(expJson.json.markdown, /Worktree Spawned Run/);
+
+  const expRawRes = await sidecar.fetch(`/api/runs/${wtRunId}/export?format=raw`);
+  assert.equal(expRawRes.status, 200);
+  assert.match(expRawRes.headers.get("content-type") || "", /text\/markdown/i);
+  const expRawText = await expRawRes.text();
+  const stripExportedAt = (md) => md.replace(/^- \*\*Exported At\*\*: .*$/m, "- **Exported At**: <ts>");
+  assert.equal(stripExportedAt(expRawText), stripExportedAt(expJson.json.markdown));
+});
+
+test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Export MD, Model datalist, Worktree cleanup, and 320px/360px zero overflow", async (t) => {
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createIsolatedConfigEnv("ext-swarm-v21-cdp-");
+  const onCleanup = withCleanup(t, sb);
+
+  // Seed local models for datalist test
+  fs.mkdirSync(sb.claudeConfigDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sb.claudeConfigDir, "settings.json"),
+    JSON.stringify({ model: "claude-datalist-model-1" }),
+    "utf8",
+  );
+  sb.seedHostConfigs({
+    codexToml: 'model = "codex-datalist-model-1"\n',
+  });
+
+  // Create real temp git repo + managed worktree for live UI cleanup test
+  const repoDir = initTempGitRepo(path.join(sb.root, "ui-git-repo"));
+  const wtRunId = "v21_detail_run";
+  const wtCreated = createManagedWorktree({
+    repoDir,
+    runId: wtRunId,
+    swarmRoot: sb.swarmDir,
+  });
+  assert.equal(wtCreated.ok, true, `Failed creating temp managed worktree: ${wtCreated.error}`);
+
+  // Seed active run needing user input (with XSS test payload in prompt & choices)
+  const askRun = createRun({
+    agent: "claude",
+    cwd: repoDir,
+    title: "UI Needs Input Run",
+    prompt: "Wait for answer",
+    runsDir: sb.runsDir,
+  });
+  updateRun(askRun.runId, { status: "running", pid: process.pid }, { runsDir: sb.runsDir });
+  const asked = askRunQuestion(
+    askRun.runId,
+    {
+      prompt: `Select strategy for <img src=x onerror="window.__xss_v21=1"> rollout?`,
+      choices: [
+        "Proceed with canary rollout",
+        `<script>window.__xss_v21=2</script> Manual review`,
+      ],
+    },
+    { runsDir: sb.runsDir },
+  );
+  assert.equal(asked.ok, true);
+
+  // Seed completed run with worktree, changedFiles (including long unbroken path + XSS payload), and rich timeline events
+  const longChangedPath = `packages/subagent/${"segment_".repeat(14)}handler.mjs`;
+  seedRunMetaAndEvents(
+    sb.runsDir,
+    {
+      runId: wtRunId,
+      agent: "codex",
+      caller: "antigravity",
+      title: "UI Rich Detail Run",
+      status: "done",
+      cwd: wtCreated.worktreePath,
+      worktree: {
+        path: wtCreated.worktreePath,
+        branch: wtCreated.branch,
+        baseBranch: wtCreated.baseBranch,
+        repoRoot: wtCreated.repoRoot,
+        managed: true,
+        cleaned: false,
+      },
+      changedFiles: [
+        { status: "M", path: "src/index.mjs" },
+        { status: "A", path: longChangedPath },
+        { status: "??", path: `<img src=x onerror="window.__xss_v21=3">.txt` },
+      ],
+    },
+    [
+      { kind: "system", label: "START", text: "Started codex subprocess" },
+      { kind: "think", label: "THINK", text: "Internal hidden reasoning chatter" },
+      { kind: "tool", label: "TOOL", text: "Read src/index.mjs\nline1\nline2" },
+      { kind: "note", label: "NOTE", text: "Milestone note kept in compact mode" },
+      { kind: "question", label: "ASK", text: "Compact question event" },
+      { kind: "warn", label: "WARN", text: "Compact warning event" },
+      { kind: "child_spawn", label: "SPAWN", text: "Spawned helper child", childRunId: askRun.runId, childAgent: "claude" },
+      { kind: "text", label: "MSG", text: "Final assistant summary visible in compact mode" },
+      { kind: "final", label: "DONE", text: "Run finished cleanly" },
+    ],
+  );
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+  });
+  onCleanup(() => sidecar.stop());
+
+  const cdp = await launchCdp({ url: sidecar.uiUrl(), width: 1000, height: 820 });
+  onCleanup(() => cdp.close());
+
+  // 1. Spawn Modal: Model datalist dynamically updates per agent + Git Worktree checkbox
+  await cdp.waitForSelector("#runs-list .run-card");
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+
+  const claudeDatalist = await cdp.evaluate(`({
+    listAttr: document.querySelector('#spawn-model')?.getAttribute('list'),
+    options: [...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value),
+    hasWorktreeCheckbox: Boolean(document.querySelector('#spawn-worktree')),
+    worktreeCheckedInitially: Boolean(document.querySelector('#spawn-worktree')?.checked),
+  })`);
+  assert.equal(claudeDatalist.listAttr, "spawn-model-list");
+  assert.ok(
+    claudeDatalist.options.includes("claude-datalist-model-1"),
+    `Expected claude model in datalist: ${JSON.stringify(claudeDatalist.options)}`,
+  );
+  assert.equal(claudeDatalist.hasWorktreeCheckbox, true);
+  assert.equal(claudeDatalist.worktreeCheckedInitially, false);
+
+  // Switch agent to codex -> datalist updates
+  await cdp.evaluate(`(() => {
+    const sel = document.querySelector('#spawn-agent');
+    sel.value = 'codex';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const codexOptions = await cdp.evaluate(
+    `[...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value)`,
+  );
+  assert.ok(
+    codexOptions.includes("codex-datalist-model-1"),
+    `Expected codex model in datalist after switching agent: ${JSON.stringify(codexOptions)}`,
+  );
+
+  // Check overflow on Spawn Modal at 320px later; close modal now
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 2. Overview & Tree cards show Needs Input badge
+  const overviewNeedsInput = await cdp.evaluate(
+    `Boolean(document.querySelector('#runs-list .run-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]'))`,
+  );
+  assert.equal(overviewNeedsInput, true, "Overview card must display Needs Input badge");
+
+  await cdp.click("#tabbtn-tree");
+  await cdp.waitForSelector(`#tree-list .tree-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]`);
+
+  // 3. Responsive 320x640 & 360x720 overflow check across Dark & Light themes BEFORE answering (so Needs Input card is tested too!)
+  async function assertNoOverflow(label) {
+    const m = await cdp.evaluate(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
+    assert.ok(m.sw <= m.cw, `Horizontal overflow in ${label}: scrollWidth=${m.sw} > clientWidth=${m.cw}`);
+  }
+
+  // Open detail view for askRun first to inspect Needs Input card at narrow widths
+  await cdp.click(`#tree-list .tree-card[data-run-id="${askRun.runId}"]`);
+  await cdp.waitForSelector("#detail-question-card");
+
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      await assertNoOverflow(`${vw}x${vh}/${theme}/detail-needs-input`);
+    }
+  }
+
+  // Restore desktop width and submit answer via Choice Chip + Send Answer button
+  await cdp.resize(1000, 820);
+  await cdp.click('#question-choices .choice-chip[data-choice-idx="0"]');
+  const filledVal = await cdp.evaluate(`document.querySelector('#question-answer-input').value`);
+  assert.equal(filledVal, "Proceed with canary rollout");
+  await cdp.click("#btn-answer-question");
+  await cdp.waitForFunction(() => document.querySelector("#detail-question-card").classList.contains("hidden"));
+
+  const answeredRun = readRun(askRun.runId, { reconcileStale: false, runsDir: sb.runsDir });
+  assert.equal(answeredRun?.needsInput, false);
+  assert.equal(answeredRun?.pendingQuestion?.answer, "Proceed with canary rollout");
+
+  // 4. Open rich detail run -> Compact/Detailed toggle, Changed Files, Export MD, Clean Worktree, and narrow overflow
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+  await cdp.click("#tabbtn-overview");
+  await cdp.click(`#runs-list .run-card[data-run-id="${wtRunId}"]`);
+  await cdp.waitForSelector("#view-detail");
+  await cdp.waitForSelector("#detail-changed-files");
+  await cdp.waitForFunction(() => document.querySelector("#timeline").textContent.includes("Read src/index.mjs"));
+
+  // Default density is Detailed -> shows tool and think events
+  const detailedCheck = await cdp.evaluate(`({
+    detailedOn: document.querySelector('#detail-density-toggle [data-density="detailed"]').classList.contains('on'),
+    timelineText: document.querySelector('#timeline').textContent,
+  })`);
+  assert.equal(detailedCheck.detailedOn, true);
+  assert.match(detailedCheck.timelineText, /Internal hidden reasoning chatter/);
+  assert.match(detailedCheck.timelineText, /Read src\/index\.mjs/);
+
+  // Flip to Compact -> hides tool, think, routine START; keeps note, question, warn, child_spawn, text, final
+  await cdp.click('#detail-density-toggle [data-density="compact"]');
+  await cdp.waitForFunction(() =>
+    document.querySelector('#detail-density-toggle [data-density="compact"]').classList.contains("on") &&
+    document.querySelector("#timeline").classList.contains("is-compact"),
+  );
+  const compactText = await cdp.evaluate(`document.querySelector('#timeline').textContent`);
+  assert.equal(compactText.includes("Internal hidden reasoning chatter"), false, "Compact mode must hide think chatter");
+  assert.equal(compactText.includes("Read src/index.mjs"), false, "Compact mode must hide tool chatter");
+  assert.equal(compactText.includes("Started codex subprocess"), false, "Compact mode must hide routine START");
+  assert.match(compactText, /Milestone note kept in compact mode/);
+  assert.match(compactText, /Compact question event/);
+  assert.match(compactText, /Compact warning event/);
+  assert.match(compactText, /Spawned helper child/);
+  assert.match(compactText, /Final assistant summary visible in compact mode/);
+  assert.match(compactText, /Run finished cleanly/);
+
+  // Flip back to Detailed
+  await cdp.click('#detail-density-toggle [data-density="detailed"]');
+  await cdp.waitForFunction(() => document.querySelector("#timeline").textContent.includes("Read src/index.mjs"));
+
+  // 5. Changed Files disclosure
+  const changedCount = await cdp.text("#changed-files-count");
+  assert.equal(changedCount?.trim(), "3");
+  await cdp.click("#detail-changed-files summary");
+  await cdp.waitForFunction(() => document.querySelector("#detail-changed-files").open === true);
+  const changedFilesHtml = await cdp.evaluate(`document.querySelector('#changed-files-list').textContent`);
+  assert.match(changedFilesHtml, /src\/index\.mjs/);
+  assert.match(changedFilesHtml, /\?\?/);
+
+  // Narrow 320x640 & 360x720 overflow check on rich detail view (with expanded changed files, worktree badge, Clean Worktree, Export MD, density toggle)
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      await assertNoOverflow(`${vw}x${vh}/${theme}/detail-rich-expanded`);
+    }
+  }
+  await cdp.resize(1000, 820);
+
+  // 6. Export MD button (verify fallback preview modal when clipboard API is unavailable, plus live fetch)
+  await cdp.evaluate(`(() => {
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: () => Promise.reject(new Error('blocked')) },
+      });
+    } catch {}
+    document.execCommand = () => false;
+  })()`);
+  await cdp.click("#btn-export-md");
+  await cdp.waitForSelector("#export-modal");
+  const exportPreview = await cdp.evaluate(`document.querySelector('#export-md-preview').value`);
+  assert.match(exportPreview, /UI Rich Detail Run/);
+  assert.match(exportPreview, /src\/index\.mjs/);
+  await cdp.click("#btn-export-close");
+  await cdp.waitForFunction(() => document.querySelector("#export-modal").classList.contains("hidden"));
+
+  // 7. Worktree badge & Clean Worktree button -> removes real managed worktree
+  await cdp.waitForSelector('[data-testid="detail-worktree-badge"]');
+  await cdp.waitForSelector("#btn-clean-worktree");
+  await cdp.click("#btn-clean-worktree");
+  await cdp.waitForSelector('[data-testid="worktree-cleaned-badge"]');
+  assert.equal(fs.existsSync(wtCreated.worktreePath), false, "Managed worktree must be removed after clicking Clean Worktree");
+
+  // 8. Verify zero XSS execution across all new UI surfaces
+  const xssVal = await cdp.evaluate("window.__xss_v21");
+  assert.equal(xssVal, undefined, "XSS payload executed in v2.1 UI!");
+
+  // 9. Verify zero console/page errors
+  cdp.assertNoRuntimeErrors();
+});

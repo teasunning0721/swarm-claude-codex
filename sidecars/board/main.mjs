@@ -11,6 +11,8 @@ import {
   getSwarmRoot,
 } from "../../lib/paths.mjs";
 import {
+  answerRunQuestion,
+  buildTreeMarkdown,
   clearFinishedRunsDetailed,
   countRunEvents,
   disableRunTimeout,
@@ -20,11 +22,14 @@ import {
   killRun,
   listRuns,
   listRunsTree,
+  markWorktreeCleaned,
   readRun,
   readRunEvents,
   readSettings,
   updateSettings,
 } from "../../lib/store.mjs";
+import { discoverLocalModels } from "../../lib/models.mjs";
+import { cleanupManagedWorktree } from "../../lib/worktree.mjs";
 import {
   DEFAULT_TIMEOUT_SEC,
   followUpRun,
@@ -314,7 +319,12 @@ function runsSignature(payload) {
   const runsSig = payload.runs
     .map((r) => {
       const childLen = Array.isArray(r.childRunIds) ? r.childRunIds.length : 0;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${r.lastEvent || ""}`;
+      const changedLen = Array.isArray(r.changedFiles) ? r.changedFiles.length : 0;
+      const wtSig = r.worktree
+        ? `${r.worktree.branch || ""}:${r.worktree.cleaned ? 1 : 0}`
+        : "";
+      const qSig = `${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.pendingQuestion?.answeredAt || ""}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${qSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
     })
     .join("|");
   return `${settingsSig}#${runsSig}`;
@@ -522,6 +532,11 @@ const server = http.createServer(async (req, res) => {
       defaultTimeoutSec: settings.defaultTimeoutSec ?? DEFAULT_TIMEOUT_SEC,
       autoTimeoutEnabled: settings.autoTimeoutEnabled,
       settings,
+      models: discoverLocalModels({
+        env: process.env,
+        platform: process.platform,
+        homeDir: os.homedir(),
+      }),
       modes: ["readonly", "write", "review"],
       efforts: ["low", "medium", "high", "xhigh"],
     });
@@ -696,6 +711,9 @@ const server = http.createServer(async (req, res) => {
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
+      if (body.worktree !== undefined && typeof body.worktree !== "boolean") {
+        throw new HttpError(400, "Invalid worktree (expected boolean)");
+      }
 
       const conversationId = parseOptionalConversationId(body.conversationId);
 
@@ -719,6 +737,7 @@ const server = http.createServer(async (req, res) => {
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
+        worktree: Boolean(body.worktree),
         dangerFullAccess: Boolean(body.dangerFullAccess),
         conversationId: conversationId || undefined,
         parentRunId: parentRunId || undefined,
@@ -915,6 +934,162 @@ const server = http.createServer(async (req, res) => {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    return;
+  }
+
+  // POST /api/runs/:runId/answer
+  const answerMatch = pathname.match(/^\/api\/runs\/([^/]+)\/answer$/);
+  if (method === "POST" && answerMatch) {
+    try {
+      const runId = decodeRunIdParam(answerMatch[1]);
+      const body = await readJsonBody(req, { required: true });
+      if (typeof body.answer !== "string" || !body.answer.trim()) {
+        throw new HttpError(400, "answer must be a non-empty string");
+      }
+      if (
+        body.questionId !== undefined &&
+        body.questionId !== null &&
+        typeof body.questionId !== "string"
+      ) {
+        throw new HttpError(400, "Invalid questionId");
+      }
+      const conversationId = parseOptionalConversationId(body.conversationId);
+      const runsDir = getRunsDir();
+      const result = answerRunQuestion(
+        runId,
+        {
+          answer: body.answer.trim(),
+          questionId: typeof body.questionId === "string" ? body.questionId.trim() : "",
+          answeredBy: "panel",
+        },
+        { runsDir },
+      );
+      if (!result?.ok) {
+        const reason = result?.reason || "Unable to answer question";
+        const status = /not found/i.test(reason) ? 404 : 409;
+        sendJson(res, status, { ok: false, error: reason, run: result?.run || null });
+        return;
+      }
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      const payload = buildRunsPayload(200, { conversationId });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, 200, { ok: true, ...result, ...payload, sig });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/:runId/worktree/cleanup
+  const worktreeCleanupMatch = pathname.match(/^\/api\/runs\/([^/]+)\/worktree\/cleanup$/);
+  if (method === "POST" && worktreeCleanupMatch) {
+    try {
+      const runId = decodeRunIdParam(worktreeCleanupMatch[1]);
+      const body = await readJsonBody(req, { required: false });
+      if (body.force !== undefined && typeof body.force !== "boolean") {
+        throw new HttpError(400, "Invalid force (expected boolean)");
+      }
+      const conversationId = parseOptionalConversationId(body.conversationId);
+      const runsDir = getRunsDir();
+      const swarmRoot = getSwarmRoot();
+      const run = readRun(runId, { reconcileStale: true, runsDir });
+      if (!run) {
+        sendJson(res, 404, { ok: false, error: "Run not found" });
+        return;
+      }
+      if (run.status === "running" || run.status === "starting") {
+        sendJson(res, 409, { ok: false, error: "Cannot clean worktree while run is active", run });
+        return;
+      }
+      if (!run.worktree || !run.worktree.managed) {
+        sendJson(res, 409, { ok: false, error: "Run does not have a managed worktree", run });
+        return;
+      }
+      if (run.worktree.cleaned) {
+        const payload = buildRunsPayload(200, { conversationId });
+        const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+        sendJson(res, 200, {
+          ok: true,
+          alreadyCleaned: true,
+          run,
+          ...payload,
+          sig,
+        });
+        return;
+      }
+      const cleanupResult = cleanupManagedWorktree({
+        repoRoot: run.worktree.repoRoot,
+        worktreePath: run.worktree.path,
+        branch: run.worktree.branch,
+        swarmRoot,
+        force: Boolean(body.force),
+      });
+      if (!cleanupResult?.ok) {
+        sendJson(res, 409, {
+          ok: false,
+          error: cleanupResult?.reason || "Failed to clean managed worktree",
+          cleanup: cleanupResult || null,
+          run,
+        });
+        return;
+      }
+      const marked = markWorktreeCleaned(runId, { runsDir });
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      const payload = buildRunsPayload(200, { conversationId });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, 200, {
+        ok: true,
+        cleanup: cleanupResult,
+        run: marked?.run || readRun(runId, { reconcileStale: false, runsDir }),
+        ...payload,
+        sig,
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // GET /api/runs/:runId/export
+  const exportMatch = pathname.match(/^\/api\/runs\/([^/]+)\/export$/);
+  if (method === "GET" && exportMatch) {
+    let runId;
+    try {
+      runId = decodeRunIdParam(exportMatch[1]);
+    } catch (err) {
+      sendJson(res, err instanceof HttpError ? err.status : 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid runId",
+      });
+      return;
+    }
+    const runsDir = getRunsDir();
+    const run = readRun(runId, { reconcileStale: true, runsDir });
+    if (!run) {
+      sendJson(res, 404, { ok: false, error: "Run not found" });
+      return;
+    }
+    const markdown = String(buildTreeMarkdown(runId, { runsDir }) || "");
+    if (url.searchParams.get("format") === "raw") {
+      res.writeHead(200, {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(markdown);
+      return;
+    }
+    sendJson(res, 200, { ok: true, runId, markdown });
     return;
   }
 

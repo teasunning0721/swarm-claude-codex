@@ -393,13 +393,34 @@ test("F6: setup.mjs --dry-run, --yes, --verify, idempotency, corrupt JSON safety
   assert.equal(extracted.found, true);
   assert.equal(/env\s*=/.test(extracted.body), false, "config.toml must not bake static env");
 
-  // 5) --verify passes
+  // 5) --verify passes & hooks.json + hooks/swarm-hook.mjs are packaged
+  const installedPluginDir = path.join(sb.home, ".gemini", "config", "plugins", "external-swarm");
+  assert.equal(fs.existsSync(path.join(installedPluginDir, "hooks.json")), true);
+  assert.equal(fs.existsSync(path.join(installedPluginDir, "hooks", "swarm-hook.mjs")), true);
+
   const verifyOk = spawnSync(process.execPath, [SETUP_SCRIPT, "--verify", "--json"], {
     env: sb.env,
     encoding: "utf8",
   });
   assert.equal(verifyOk.status, 0, verifyOk.stdout);
   assert.equal(JSON.parse(verifyOk.stdout).ok, true);
+
+  // Missing hooks.json causes --verify to fail, repaired by --yes
+  const hooksJsonInstalled = path.join(installedPluginDir, "hooks.json");
+  fs.unlinkSync(hooksJsonInstalled);
+  const verifyMissingHooks = spawnSync(process.execPath, [SETUP_SCRIPT, "--verify", "--json"], {
+    env: sb.env,
+    encoding: "utf8",
+  });
+  assert.notEqual(verifyMissingHooks.status, 0);
+  const verifyMissingJson = JSON.parse(verifyMissingHooks.stdout);
+  assert.equal(verifyMissingJson.verification.antigravity.ok, false);
+  const repairHooks = spawnSync(process.execPath, [SETUP_SCRIPT, "--yes"], {
+    env: sb.env,
+    encoding: "utf8",
+  });
+  assert.equal(repairHooks.status, 0, repairHooks.stderr);
+  assert.equal(fs.existsSync(hooksJsonInstalled), true);
 
   // 6) Installed MCP commands from .claude.json and .codex/config.toml both launch working MCP server
   const claudeMcp = claudeAfter.mcpServers.external_swarm;
@@ -709,10 +730,10 @@ test("F6 regression: parseCodexSectionVerify rejects unquoted non-string scalars
 });
 
 // ---------------------------------------------------------------------------
-// F5: Stdio MCP server handshake, 5 tools, progress, lineage, shutdown
+// F5: Stdio MCP server handshake, 9 tools, progress, lineage, shutdown
 // ---------------------------------------------------------------------------
 
-test("F5: mcp-server.mjs JSON-RPC stdio lifecycle, 5 tools, progress notifications, lineage & clean shutdown", async (t) => {
+test("F5: mcp-server.mjs JSON-RPC stdio lifecycle, 9 tools, progress notifications, lineage & clean shutdown", async (t) => {
   const sb = makeSandboxEnv(t, "mcp-bridge-");
 
   const mockClaudeBin = createMockCli(
@@ -795,6 +816,9 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
     "external_swarm_list",
     "external_swarm_kill",
     "external_swarm_settings",
+    "external_swarm_wait",
+    "external_swarm_note",
+    "external_swarm_ask",
   ]);
 
   // 1b) external_swarm_settings read/update/reset round-trip via MCP
