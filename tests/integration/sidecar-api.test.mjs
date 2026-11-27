@@ -1195,3 +1195,67 @@ test("CDP regression: replay scrubber, tree & active-row keyboard nav, and 360x7
   assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
   assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
 });
+
+test("Sidecar conditional /api/runs?sig polling and SSE client cap prevent HTTP/1.1 socket starvation", async (t) => {
+  const sb = createTempSandbox("ext-swarm-http-pool-");
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.baseEnv,
+    extraEnv: { EXTERNAL_SWARM_MAX_SSE_CLIENTS: "3" },
+  });
+  onCleanup(() => sidecar.stop());
+
+  // 1. Conditional /api/runs?sig= returns unchanged when state hasn't mutated, and full payload on mutation
+  const first = await sidecar.fetchJson("/api/runs");
+  assert.equal(first.status, 200);
+  assert.equal(typeof first.json.sig, "string");
+  assert.ok(first.json.sig.length > 0);
+  assert.deepEqual(first.json.runs, []);
+
+  const unchanged = await sidecar.fetchJson(`/api/runs?sig=${encodeURIComponent(first.json.sig)}`);
+  assert.equal(unchanged.status, 200);
+  assert.equal(unchanged.json.unchanged, true);
+  assert.equal(unchanged.json.sig, first.json.sig);
+  assert.equal(unchanged.json.runs, undefined);
+
+  seedRun(sb.runsDir, { runId: "sig_run_1", agent: "claude", title: "Sig Check", status: "done" });
+  const changed = await sidecar.fetchJson(`/api/runs?sig=${encodeURIComponent(first.json.sig)}`);
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.json.unchanged, true);
+  assert.equal(changed.json.runs.length, 1);
+  assert.notEqual(changed.json.sig, first.json.sig);
+
+  // 2. Opening more than MAX_SSE_CLIENTS evicts oldest SSE streams cleanly instead of piling up unbounded sockets
+  const readers = [];
+  for (let i = 0; i < 5; i += 1) {
+    const ac = new AbortController();
+    onCleanup(() => ac.abort());
+    const res = await fetch(`${sidecar.baseUrl}/api/events`, {
+      signal: ac.signal,
+      headers: { Accept: "text/event-stream" },
+    });
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+    readers.push({ ac, reader });
+  }
+
+  // The first two SSE streams (0 and 1) must have been evicted and closed cleanly by the server
+  for (const idx of [0, 1]) {
+    const next = await Promise.race([
+      readers[idx].reader.read(),
+      new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000)),
+    ]);
+    assert.equal(next.done, true, `Expected evicted SSE client #${idx} to close cleanly`);
+  }
+
+  // Document and API endpoints remain fast and responsive
+  const htmlRes = await fetch(`${sidecar.baseUrl}/`);
+  assert.equal(htmlRes.status, 200);
+  const runsRes = await sidecar.fetchJson("/api/runs");
+  assert.equal(runsRes.status, 200);
+  assert.equal(runsRes.json.runs.length, 1);
+});

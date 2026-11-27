@@ -285,6 +285,10 @@ function mapFollowUpErrorStatus(err) {
 // SSE live broadcast with recursive fs.watch + signature fallback
 // ---------------------------------------------------------------------------
 const sseClients = new Map();
+const MAX_SSE_CLIENTS = (() => {
+  const parsed = Number.parseInt(process.env.EXTERNAL_SWARM_MAX_SSE_CLIENTS || "4", 10);
+  return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 32) : 4;
+})();
 let fsWatcher = null;
 let broadcastTimer = null;
 let changeEpoch = 0;
@@ -457,12 +461,32 @@ const server = http.createServer(async (req, res) => {
         limit = Math.min(parsed, 1000);
       }
     }
-    sendJson(res, 200, buildRunsPayload(limit));
+    const payload = buildRunsPayload(limit);
+    const sig = `${changeEpoch}#${runsSignature(payload)}`;
+    const clientSig = url.searchParams.get("sig");
+    if (clientSig && clientSig === sig) {
+      sendJson(res, 200, { unchanged: true, sig, updatedAt: payload.updatedAt });
+      return;
+    }
+    sendJson(res, 200, { ...payload, sig });
     return;
   }
 
   // GET /api/events (SSE)
   if (method === "GET" && pathname === "/api/events") {
+    // Cap concurrent SSE streams below Chromium's 6-connection HTTP/1.1 per-origin limit
+    // so stale or excessive streams can never starve document/API requests.
+    while (sseClients.size >= MAX_SSE_CLIENTS) {
+      const oldest = sseClients.keys().next().value;
+      if (!oldest) break;
+      sseClients.delete(oldest);
+      try {
+        oldest.end();
+      } catch {
+        // ignore
+      }
+    }
+
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
@@ -482,6 +506,7 @@ const server = http.createServer(async (req, res) => {
       sseClients.delete(res);
     };
     req.on("close", cleanup);
+    req.socket?.on("close", cleanup);
     res.on("close", cleanup);
     res.on("error", cleanup);
     return;

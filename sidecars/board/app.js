@@ -3,7 +3,9 @@
 
   const ACTIVE_STATUSES = new Set(["running", "starting"]);
   const VALID_TABS = new Set(["overview", "tree", "graph", "raw"]);
-  const POLL_FALLBACK_MS = 1500;
+  const POLL_ACTIVE_MS = 700;
+  const POLL_IDLE_MS = 1500;
+  const POLL_STALE_MS = 6000;
   const MAX_DETAIL_EVENTS = 1500;
   const SHIMMER_CYCLE_MS = 1900;
 
@@ -44,7 +46,7 @@
     detailKey: "",
     boardKey: "",
     treeKey: "",
-    sseConnected: false,
+    lastSig: "",
     lastOk: 0,
     capabilities: null,
     workspaceUris: [],
@@ -103,22 +105,30 @@
   // -------------------------------------------------------------------------
   // Network & Path helpers
   // -------------------------------------------------------------------------
+  const activeControllers = new Set();
+
   async function apiFetch(url, options = {}) {
     const fetcher = window.sidecar?.fetch
       ? window.sidecar.fetch.bind(window.sidecar)
       : fetch;
-    const res = await fetcher(url, options);
-    if (!res.ok) {
-      let msg = `${res.status}`;
-      try {
-        const body = await res.json();
-        if (body?.error || body?.reason) msg = body.error || body.reason;
-      } catch {
-        // ignore
+    const ac = typeof AbortController !== "undefined" && !options.signal ? new AbortController() : null;
+    if (ac) activeControllers.add(ac);
+    try {
+      const res = await fetcher(url, ac ? { ...options, signal: ac.signal } : options);
+      if (!res.ok) {
+        let msg = `${res.status}`;
+        try {
+          const body = await res.json();
+          if (body?.error || body?.reason) msg = body.error || body.reason;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
       }
-      throw new Error(msg);
+      return res.json();
+    } finally {
+      if (ac) activeControllers.delete(ac);
     }
-    return res.json();
   }
 
   function uriToFsPath(uri) {
@@ -489,15 +499,10 @@
   function updateLiveIndicator() {
     const pill = $("live-pill");
     const label = $("live-label");
-    if (state.sseConnected) {
+    if (state.lastOk > 0 && Date.now() - state.lastOk <= POLL_STALE_MS) {
       pill.classList.remove("stale", "polling");
       label.textContent = "Live";
-      pill.title = "Real-time SSE stream connected";
-    } else if (Date.now() - state.lastOk <= POLL_FALLBACK_MS * 3) {
-      pill.classList.remove("stale");
-      pill.classList.add("polling");
-      label.textContent = "Live";
-      pill.title = "Auto-refreshing every 1.5s";
+      pill.title = "Live updates active";
     } else {
       pill.classList.remove("polling");
       pill.classList.add("stale");
@@ -1583,7 +1588,8 @@
       });
       closeSpawnModal();
       toast(`Spawned ${agent}: ${res.run?.title || res.run?.runId || "started"}`);
-      await fetchRuns();
+      await fetchRuns({ force: true });
+      scheduleNextPoll();
       if (state.view === "detail" && state.selectedRunId) {
         await fetchRunDetail(state.selectedRunId, { forceRender: true });
       }
@@ -1596,7 +1602,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Data fetching & SSE synchronization
+  // Data fetching & conditional live polling
   // -------------------------------------------------------------------------
   async function fetchCapabilities() {
     try {
@@ -1607,18 +1613,33 @@
     }
   }
 
-  async function fetchRuns() {
+  let runsPollInFlight = false;
+  async function fetchRuns({ force = false } = {}) {
+    if (runsPollInFlight && !force) return;
+    runsPollInFlight = true;
     try {
-      const data = await apiFetch("/api/runs", { method: "GET" });
+      const query = !force && state.lastSig
+        ? `/api/runs?sig=${encodeURIComponent(state.lastSig)}`
+        : "/api/runs";
+      const data = await apiFetch(query, { method: "GET" });
+      if (data && data.unchanged === true) {
+        state.lastOk = Date.now();
+        if (typeof data.sig === "string") state.lastSig = data.sig;
+        updateLiveIndicator();
+        return;
+      }
       applyRunsSnapshot(data);
     } catch {
       updateLiveIndicator();
+    } finally {
+      runsPollInFlight = false;
     }
   }
 
   function applyRunsSnapshot(data) {
     if (!data || !Array.isArray(data.runs)) return;
     state.lastOk = Date.now();
+    state.lastSig = typeof data.sig === "string" ? data.sig : "";
     state.runs = data.runs;
     state.runsById = new Map(data.runs.map((r) => [r.runId, r]));
     state.tree = Array.isArray(data.tree) ? data.tree : [];
@@ -1680,7 +1701,7 @@
       if (Array.isArray(res.runs)) {
         applyRunsSnapshot(res);
       } else {
-        await fetchRuns();
+        await fetchRuns({ force: true });
       }
       toast(res.reason || (cascade ? "Terminated run tree" : "Terminated subagent"));
       if (state.view === "detail" && state.selectedRunId === runId) {
@@ -1731,7 +1752,8 @@
       });
       promptEl.value = "";
       toast(`Follow-up started: ${res.run?.runId || "ok"}`);
-      await fetchRuns();
+      await fetchRuns({ force: true });
+      scheduleNextPoll();
       if (state.view === "detail" && state.selectedRunId === runId) {
         if (res.run?.runId) {
           await openRunDetail(res.run.runId);
@@ -1745,33 +1767,71 @@
     }
   }
 
-  // Persistent SSE stream
-  let eventSource = null;
-  function connectSse() {
-    if (typeof EventSource === "undefined") return;
-    try {
-      eventSource = new EventSource("/api/events");
-      eventSource.addEventListener("open", () => {
-        state.sseConnected = true;
-        updateLiveIndicator();
-      });
-      eventSource.addEventListener("runs", (ev) => {
-        try {
-          const payload = JSON.parse(ev.data);
-          state.sseConnected = true;
-          applyRunsSnapshot(payload);
-        } catch {
-          // ignore malformed SSE frame
-        }
-      });
-      eventSource.addEventListener("error", () => {
-        state.sseConnected = false;
-        updateLiveIndicator();
-      });
-    } catch {
-      state.sseConnected = false;
+  // Visibility-aware conditional polling (matches official Swarm Board and avoids
+  // exhausting Chromium's 6-connection-per-origin HTTP/1.1 pool across host panes).
+  let pollTimer = null;
+  function clearPollTimer() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
     }
   }
+
+  function currentPollDelay() {
+    const hasActive =
+      (state.summary?.running || 0) > 0 ||
+      (state.view === "detail" && ACTIVE_STATUSES.has(state.detailRun?.status));
+    return hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+  }
+
+  function scheduleNextPoll() {
+    clearPollTimer();
+    if (document.hidden) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      void runPollTick();
+    }, currentPollDelay());
+  }
+
+  async function runPollTick({ force = false } = {}) {
+    if (document.hidden) return;
+    await fetchRuns({ force });
+    if (state.view === "detail" && state.selectedRunId && ACTIVE_STATUSES.has(state.detailRun?.status)) {
+      await fetchRunDetail(state.selectedRunId);
+    }
+    scheduleNextPoll();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearPollTimer();
+    } else {
+      clearPollTimer();
+      void runPollTick();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (!document.hidden && !runsPollInFlight) {
+      clearPollTimer();
+      void runPollTick();
+    }
+  });
+
+  function abortActiveRequests() {
+    clearPollTimer();
+    for (const ac of [...activeControllers]) {
+      try {
+        ac.abort();
+      } catch {
+        // ignore
+      }
+    }
+    activeControllers.clear();
+  }
+
+  window.addEventListener("pagehide", abortActiveRequests);
+  window.addEventListener("beforeunload", abortActiveRequests);
 
   setInterval(() => {
     document.querySelectorAll(".live-duration[data-started-at]").forEach((el) => {
@@ -1781,16 +1841,6 @@
       }
     });
   }, 1000);
-
-  setInterval(() => {
-    if (document.hidden) return;
-    if (!state.sseConnected) {
-      void fetchRuns();
-    }
-    if (state.view === "detail" && state.selectedRunId && ACTIVE_STATUSES.has(state.detailRun?.status)) {
-      void fetchRunDetail(state.selectedRunId);
-    }
-  }, POLL_FALLBACK_MS);
 
   // -------------------------------------------------------------------------
   // DOM Event Wiring
@@ -2249,6 +2299,7 @@
   // Boot
   switchTab(state.activeTab);
   void fetchCapabilities();
-  void fetchRuns();
-  connectSse();
+  void fetchRuns({ force: true }).finally(() => {
+    scheduleNextPoll();
+  });
 })();
