@@ -67,6 +67,12 @@
     lastSig: "",
     lastOk: 0,
     capabilities: null,
+    settings: {
+      autoTimeoutEnabled: true,
+      defaultTimeoutSec: 3600,
+      effectiveTimeoutSec: 3600,
+      envOverrides: { autoTimeout: null, defaultTimeoutSec: null },
+    },
     workspaceUris: [],
     spawnModalOpen: false,
     graph: {
@@ -260,6 +266,19 @@
     const hrs = Math.floor(mins / 60);
     const remMins = mins % 60;
     return `${hrs}h ${String(remMins).padStart(2, "0")}m`;
+  }
+
+  function fmtTimeoutSec(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return "—";
+    if (n >= 3600 && n % 3600 === 0) return `${n / 3600}h`;
+    if (n >= 3600) {
+      const h = Math.floor(n / 3600);
+      const m = Math.round((n % 3600) / 60);
+      return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    }
+    if (n >= 60 && n % 60 === 0) return `${n / 60}m`;
+    return `${Math.round(n)}s`;
   }
 
   function runElapsedMs(run) {
@@ -837,8 +856,77 @@
     });
   }
 
+  function applySettings(settings) {
+    if (!settings || typeof settings !== "object") return;
+    state.settings = {
+      autoTimeoutEnabled: settings.autoTimeoutEnabled !== false,
+      defaultTimeoutSec:
+        Number.isFinite(Number(settings.defaultTimeoutSec)) && Number(settings.defaultTimeoutSec) > 0
+          ? Number(settings.defaultTimeoutSec)
+          : 3600,
+      effectiveTimeoutSec: settings.effectiveTimeoutSec ?? null,
+      envOverrides: settings.envOverrides || { autoTimeout: null, defaultTimeoutSec: null },
+    };
+    renderTimeoutControl();
+  }
+
+  function renderTimeoutControl() {
+    const toggle = $("toggle-auto-timeout");
+    const select = $("select-default-timeout");
+    const badge = $("timeout-unlimited-badge");
+    if (!toggle || !select || !badge) return;
+
+    const s = state.settings;
+    const enabled = s.autoTimeoutEnabled !== false;
+    const sec = s.defaultTimeoutSec || 3600;
+    const envLockedToggle = s.envOverrides?.autoTimeout !== null && s.envOverrides?.autoTimeout !== undefined;
+    const envLockedDuration = s.envOverrides?.defaultTimeoutSec !== null && s.envOverrides?.defaultTimeoutSec !== undefined;
+
+    toggle.checked = enabled;
+    toggle.disabled = envLockedToggle;
+
+    const presets = [1800, 3600, 7200, 14400];
+    const hasCustom = !presets.includes(sec);
+    const existingCustom = select.querySelector("option[data-custom='1']");
+    if (hasCustom) {
+      if (existingCustom) {
+        existingCustom.value = String(sec);
+        existingCustom.textContent = fmtTimeoutSec(sec);
+      } else {
+        const opt = document.createElement("option");
+        opt.value = String(sec);
+        opt.textContent = fmtTimeoutSec(sec);
+        opt.dataset.custom = "1";
+        select.appendChild(opt);
+      }
+    } else if (existingCustom) {
+      existingCustom.remove();
+    }
+    select.value = String(sec);
+    select.disabled = !enabled || envLockedDuration;
+    select.classList.toggle("hidden", !enabled);
+    badge.classList.toggle("hidden", enabled);
+
+    const switchLabel = toggle.closest(".timeout-switch");
+    if (switchLabel) {
+      switchLabel.title = envLockedToggle
+        ? "Controlled by EXTERNAL_SWARM_AUTO_TIMEOUT environment variable"
+        : enabled
+          ? `Auto-stop active (${fmtTimeoutSec(sec)}). Turn off for unlimited runtime.`
+          : "Auto-stop disabled (unlimited runtime). Turn on to re-enable auto-stop.";
+    }
+
+    const spawnTimeoutSel = $("spawn-timeout");
+    if (spawnTimeoutSel && spawnTimeoutSel.options[0]) {
+      spawnTimeoutSel.options[0].textContent = enabled
+        ? `Default (${fmtTimeoutSec(sec)})`
+        : "Default (∞ Unlimited)";
+    }
+  }
+
   function renderHeaderCountsAndButtons() {
     renderScopeBar();
+    renderTimeoutControl();
     const s = state.summary;
     $("count-total").textContent = String(s.total ?? 0);
     $("count-running").textContent = String(s.running ?? 0);
@@ -1312,6 +1400,12 @@
       }
     }
 
+    const canDisableTimeout =
+      active && !run.noTimeout && Number.isFinite(Number(run.timeoutSec)) && Number(run.timeoutSec) > 0;
+    const disableTimeoutBtn = $("btn-disable-timeout");
+    if (disableTimeoutBtn) {
+      disableTimeoutBtn.classList.toggle("hidden", !canDisableTimeout);
+    }
     $("btn-kill").classList.toggle("hidden", !active);
     $("btn-kill-tree").classList.toggle("hidden", !showKillTree);
 
@@ -1354,8 +1448,15 @@
       ? `<span class="meta-v mono live-duration" data-started-at="${esc(finiteNumOrEmpty(run.startedAt))}">${fmtDuration(runElapsedMs(run))}</span>`
       : `<span class="meta-v mono">${fmtDuration(runElapsedMs(run))}</span>`;
 
+    const timeoutText = run.noTimeout
+      ? "∞ Unlimited"
+      : Number.isFinite(Number(run.timeoutSec)) && Number(run.timeoutSec) > 0
+        ? fmtTimeoutSec(run.timeoutSec)
+        : "—";
+
     const cells = [
       `<div class="meta-cell"><span class="meta-k">Duration</span>${durationCell}</div>`,
+      `<div class="meta-cell"><span class="meta-k">Auto-stop</span><span class="meta-v mono" data-testid="ext-swarm-detail-timeout">${esc(timeoutText)}</span></div>`,
       `<div class="meta-cell"><span class="meta-k">Tools / Events</span><span class="meta-v mono">${esc(finiteNumOrZero(run.toolCount))} tools · ${esc(finiteNumOrZero(run.eventCount))} ev</span></div>`,
       `<div class="meta-cell"><span class="meta-k">PID</span><span class="meta-v mono">${run.pid ? esc(run.pid) : "—"}</span></div>`,
       `<div class="meta-cell"><span class="meta-k">Started</span><span class="meta-v mono" title="${esc(fmtFull(run.startedAt))}">${esc(fmtStarted(run.startedAt) || "—")}</span></div>`,
@@ -1672,6 +1773,10 @@
     $("spawn-effort").value = "";
     $("spawn-mode").value = "readonly";
     $("spawn-cwd").value = cwd || resolveDefaultCwd();
+    if ($("spawn-timeout")) {
+      $("spawn-timeout").value = "";
+    }
+    renderTimeoutControl();
 
     const parentSel = $("spawn-parent");
     const opts = [`<option value="">None (Root / Antigravity)</option>`];
@@ -1704,6 +1809,7 @@
     const title = $("spawn-title").value.trim();
     const cwd = $("spawn-cwd").value.trim();
     const parentRunId = $("spawn-parent").value.trim();
+    const timeoutChoice = $("spawn-timeout") ? $("spawn-timeout").value.trim() : "";
     const prompt = $("spawn-prompt").value;
 
     if (!prompt.trim() && mode !== "review") {
@@ -1712,22 +1818,32 @@
       return;
     }
 
+    const spawnPayload = {
+      agent,
+      mode,
+      model: model || undefined,
+      effort: effort || undefined,
+      title: title || undefined,
+      cwd: cwd || undefined,
+      parentRunId: parentRunId || undefined,
+      conversationId: state.conversationId || undefined,
+      prompt,
+      caller: "panel",
+    };
+    if (timeoutChoice === "none") {
+      spawnPayload.noTimeout = true;
+    } else if (timeoutChoice) {
+      const parsedSec = Number(timeoutChoice);
+      if (Number.isFinite(parsedSec) && parsedSec > 0) {
+        spawnPayload.timeoutSec = parsedSec;
+      }
+    }
+
     submitBtn.disabled = true;
     try {
       const res = await apiFetch("/api/runs/spawn", {
         method: "POST",
-        body: JSON.stringify({
-          agent,
-          mode,
-          model: model || undefined,
-          effort: effort || undefined,
-          title: title || undefined,
-          cwd: cwd || undefined,
-          parentRunId: parentRunId || undefined,
-          conversationId: state.conversationId || undefined,
-          prompt,
-          caller: "panel",
-        }),
+        body: JSON.stringify(spawnPayload),
       });
       closeSpawnModal();
       toast(`Spawned ${agent}: ${res.run?.title || res.run?.runId || "started"}`);
@@ -1750,6 +1866,9 @@
   async function fetchCapabilities() {
     try {
       state.capabilities = await apiFetch("/api/capabilities", { method: "GET" });
+      if (state.capabilities?.settings) {
+        applySettings(state.capabilities.settings);
+      }
       updateSpawnCapabilityHint();
     } catch {
       // Ignore transient capabilities errors
@@ -1796,6 +1915,7 @@
     state.tree = Array.isArray(data.tree) ? data.tree : [];
     state.roots = Array.isArray(data.roots) ? data.roots : [];
     if (data.runsDir) state.runsDir = data.runsDir;
+    if (data.settings) applySettings(data.settings);
     state.summary = data.summary || { running: 0, done: 0, stopped: 0, failed: 0, total: data.runs.length };
     updateLiveIndicator();
     renderHeaderCountsAndButtons();
@@ -1809,7 +1929,7 @@
         showBoard();
         return;
       }
-      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${data.epoch ?? ""}`;
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${data.epoch ?? ""}`;
       if (nextKey !== state.detailKey) {
         void fetchRunDetail(state.selectedRunId);
       }
@@ -1833,13 +1953,57 @@
       const prevLen = state.detailEvents.length;
       state.detailEvents = Array.isArray(data.events) ? data.events : [];
       state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
-      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}`;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
     } catch {
       // Ignore transient poll errors
     } finally {
       detailInFlight = false;
+    }
+  }
+
+  async function handleUpdateSettings(patch) {
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify(patch),
+      });
+      if (res?.settings) {
+        applySettings(res.settings);
+        const s = res.settings;
+        toast(
+          s.autoTimeoutEnabled
+            ? `Auto-stop enabled (${fmtTimeoutSec(s.defaultTimeoutSec)})`
+            : "Auto-stop disabled (∞ Unlimited)",
+        );
+      }
+    } catch (err) {
+      renderTimeoutControl();
+      toast(`Settings update failed: ${err.message}`);
+    }
+  }
+
+  async function handleDisableRunTimeout(runId) {
+    if (!runId) return;
+    try {
+      const convScope = activeConversationScope();
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/timeout`, {
+        method: "POST",
+        body: JSON.stringify({
+          noTimeout: true,
+          conversationId: convScope || undefined,
+        }),
+      });
+      if (Array.isArray(res.runs)) {
+        applyRunsSnapshot(res);
+      }
+      toast("Auto-stop disabled for this run (∞ Unlimited)");
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        await fetchRunDetail(runId, { forceRender: true });
+      }
+    } catch (err) {
+      toast(`Disable timeout failed: ${err.message}`);
     }
   }
 
@@ -2027,6 +2191,17 @@
 
   $("btn-empty-view-all")?.addEventListener("click", () => {
     switchScope("all");
+  });
+
+  $("toggle-auto-timeout")?.addEventListener("change", (e) => {
+    void handleUpdateSettings({ autoTimeoutEnabled: Boolean(e.target.checked) });
+  });
+
+  $("select-default-timeout")?.addEventListener("change", (e) => {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val) && val > 0) {
+      void handleUpdateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: val });
+    }
   });
 
   document.querySelectorAll(".stat-pill").forEach((btn) => {
@@ -2304,6 +2479,10 @@
       parentRunId: state.selectedRunId,
       cwd: state.detailRun?.cwd || "",
     });
+  });
+
+  $("btn-disable-timeout")?.addEventListener("click", () => {
+    if (state.selectedRunId) void handleDisableRunTimeout(state.selectedRunId);
   });
 
   $("btn-kill").addEventListener("click", () => {

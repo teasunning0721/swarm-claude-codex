@@ -794,7 +794,36 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
     "external_swarm_status",
     "external_swarm_list",
     "external_swarm_kill",
+    "external_swarm_settings",
   ]);
+
+  // 1b) external_swarm_settings read/update/reset round-trip via MCP
+  const getCfgRes = await mcp.request("tools/call", {
+    name: "external_swarm_settings",
+    arguments: {},
+  });
+  const getCfgPayload = JSON.parse(getCfgRes.result.content[0].text);
+  assert.equal(getCfgPayload.ok, true);
+  assert.equal(getCfgPayload.settings.autoTimeoutEnabled, true);
+  assert.equal(getCfgPayload.settings.defaultTimeoutSec, 3600);
+
+  const offCfgRes = await mcp.request("tools/call", {
+    name: "external_swarm_settings",
+    arguments: { autoTimeoutEnabled: false },
+  });
+  const offCfgPayload = JSON.parse(offCfgRes.result.content[0].text);
+  assert.equal(offCfgPayload.ok, true);
+  assert.equal(offCfgPayload.settings.autoTimeoutEnabled, false);
+  assert.equal(offCfgPayload.settings.effectiveTimeoutSec, null);
+
+  const resetCfgRes = await mcp.request("tools/call", {
+    name: "external_swarm_settings",
+    arguments: { reset: true },
+  });
+  const resetCfgPayload = JSON.parse(resetCfgRes.result.content[0].text);
+  assert.equal(resetCfgPayload.ok, true);
+  assert.equal(resetCfgPayload.settings.autoTimeoutEnabled, true);
+  assert.equal(resetCfgPayload.settings.defaultTimeoutSec, 3600);
 
   // 2) Unknown tool & invalid JSON error handling
   const parseErr = await mcp.sendRawLine("{not json");

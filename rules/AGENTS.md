@@ -74,9 +74,21 @@ Then auto-repair whatever is missing:
   # Multi-turn follow-up on an existing session
   node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Claude follow-up" --json -- "Verify edge case B."
   ```
-- **Long-running & nested timeouts**:
-  - Default timeout is `1800s` (30 minutes, overridable via `--timeout <sec>` or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Avoid passing artificially short timeouts for multi-step engineering, remote SSH, or full test-suite tasks.
-  - When a parent run delegates to a child run (`Claude <-> Codex`), keep the parent timeout strictly longer than the child timeout, or launch long child tasks asynchronously (`wait: false`) and poll `external_swarm_status` instead of risking premature synchronous timeouts.
+- **Long-running & nested timeouts (default 1 hour / unlimited mode)**:
+  - Default auto-timeout is `3600s` (1 hour, overridable via `--timeout <sec>`, persisted settings, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Avoid passing artificially short timeouts for multi-step engineering, remote SSH, or full test-suite tasks.
+  - **Disabling auto-timeout (unlimited runtime)**: When the user asks to turn off auto-timeout or run indefinitely:
+    - Globally (persistent across runs, also stops pending default-timeout timers on active runs):
+      ```bash
+      node "$DELEGATE" --auto-timeout off --json
+      # Re-enable or change default duration (e.g. 1 hour = 3600s):
+      node "$DELEGATE" --auto-timeout on --default-timeout 3600 --json
+      # Inspect current timeout settings:
+      node "$DELEGATE" --config --json
+      ```
+    - For a single run: pass `--no-timeout` (or `--timeout off`).
+    - For an already-running subagent: `node "$DELEGATE" --disable-timeout "<runId>" --json` (or click **∞ No Limit** in the side pane).
+    - Inside Claude/Codex via MCP: call `external_swarm_settings` (`{ autoTimeoutEnabled: false }` or `{ runId, disableRunTimeout: true }`) or pass `noTimeout: true` to `external_swarm_spawn` / `external_swarm_followup`.
+  - When a parent run delegates to a child run (`Claude <-> Codex`), keep the parent timeout strictly longer than the child timeout (or disable auto-timeout), or launch long child tasks asynchronously (`wait: false`) and poll `external_swarm_status` instead of risking premature synchronous timeouts.
 - For very large prompts, pipe via stdin with `--prompt -`.
 
 ## 3. Bidirectional `claude <-> codex` Mutual Calls
@@ -89,6 +101,7 @@ Runs started via `delegate.mjs` automatically inject the `external_swarm` stdio 
   - `external_swarm_status`
   - `external_swarm_list`
   - `external_swarm_kill`
+  - `external_swarm_settings`
 - When you want Claude Code to delegate a subtask to Codex (or Codex to delegate to Claude Code) and show the full parent-child tree in the panel, instruct the spawned agent in its prompt to call `external_swarm_spawn` with the peer agent (`"codex"` or `"claude"`), a concise `title`, and the subtask prompt.
 
 ## 4. Live Side-Pane Monitoring, Isolation & Cleanup

@@ -104,9 +104,12 @@ node scripts/delegate.mjs codex --cwd "<repo>" --mode review --uncommitted --tit
 # Multi-turn follow-up using sessionId
 node scripts/delegate.mjs claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Follow-up" --json -- "Summarize remaining risks."
 
-# Inspect tree, run status, terminate a run tree, or clean up finished runs
+# Inspect tree, run status, toggle auto-timeout (default 1h / off = unlimited), terminate a run tree, or clean up finished runs
 node scripts/delegate.mjs --list --this-chat --json
 node scripts/delegate.mjs --status "<runId>" --json
+node scripts/delegate.mjs --config --json
+node scripts/delegate.mjs --auto-timeout off --json
+node scripts/delegate.mjs --disable-timeout "<runId>" --json
 node scripts/delegate.mjs --kill "<runId>" --cascade --json
 node scripts/delegate.mjs --clear-finished --this-chat --json
 ```
@@ -115,13 +118,14 @@ Large prompts can be piped via stdin using `--prompt -`.
 
 ### 2. Bidirectional `claude <-> codex` Mutual Calls (Stdio MCP Bridge)
 
-`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing 5 tools (prefixed `external_swarm_*` to avoid collisions with built-in plugins):
+`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing 6 tools (prefixed `external_swarm_*` to avoid collisions with built-in plugins):
 
-- `external_swarm_spawn` — Spawn a `claude` or `codex` child run (`wait: true` by default; `wait: false` for async background execution).
+- `external_swarm_spawn` — Spawn a `claude` or `codex` child run (`wait: true` by default; `wait: false` for async background execution; `noTimeout: true` for unlimited runtime).
 - `external_swarm_followup` — Resume an existing run's `sessionId` with a follow-up prompt.
 - `external_swarm_status` — Read run metadata and recent timeline events.
 - `external_swarm_list` — List runs and parent-child call trees (filterable by `rootRunId` or `status`).
 - `external_swarm_kill` — Kill an active run (and optionally all descendant runs via `cascade: true`).
+- `external_swarm_settings` — Read or update persistent auto-timeout settings (`autoTimeoutEnabled: false` for unlimited runtime, `defaultTimeoutSec` default `3600`), or disable timeout on a specific active run.
 
 When `scripts/delegate.mjs` or `lib/runner.mjs` spawns `claude` or `codex`, it automatically injects inline MCP overrides (`--mcp-config` / `--allowedTools` for Claude; `-c mcp_servers.external_swarm.*` with `tool_timeout_sec >= 600` and `default_tools_approval_mode="auto"` for Codex) and propagates lineage environment variables:
 
@@ -158,7 +162,8 @@ Environment overrides:
 - `CLAUDE_CONFIG_PATH` — Custom `.claude.json` path
 - `CODEX_HOME` — Custom `.codex` directory
 - `CLAUDE_BIN` / `CODEX_BIN` — Explicit CLI binary overrides
-- `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Override default subprocess timeout in seconds (default `1800`)
+- `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Override default subprocess timeout in seconds (default `3600`, or `"off"` / `"infinite"` to disable)
+- `EXTERNAL_SWARM_AUTO_TIMEOUT` — Force auto-timeout on/off via environment (`on`/`true`/`1` or `off`/`false`/`0` for unlimited runtime)
 - `AGY_MAX_DELEGATION_DEPTH` — Override max recursion depth (default `4`)
 
 ---
@@ -177,7 +182,7 @@ external-swarm/
 │   ├── store.mjs                # Atomic meta.json / events.jsonl, tree rollup, process-tree kill
 │   ├── parsers.mjs              # Streaming Claude & Codex JSONL parsers
 │   ├── runner.mjs               # Unified CLI spawn/resume runner + MCP injection + depth guard
-│   └── mcp-server.mjs           # Dependency-free stdio MCP server (5 external_swarm_* tools)
+│   └── mcp-server.mjs           # Dependency-free stdio MCP server (6 external_swarm_* tools)
 ├── scripts/
 │   ├── delegate.mjs             # CLI entrypoint
 │   └── setup.mjs                # Cross-platform installer, registration & verifier

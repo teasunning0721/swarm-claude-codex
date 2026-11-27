@@ -35,9 +35,26 @@
         </div>
       </div>
 
-      <div id="scope-bar" class="scope-bar hidden" role="group" aria-label="Conversation scope" data-testid="ext-swarm-scope">
-        <button type="button" class="scope-btn active" data-scope="chat" aria-pressed="true" data-testid="ext-swarm-scope-chat">This chat</button>
-        <button type="button" class="scope-btn" data-scope="all" aria-pressed="false" data-testid="ext-swarm-scope-all">All chats <span id="scope-other-badge" class="scope-badge hidden"></span></button>
+      <div class="header-controls">
+        <div id="scope-bar" class="scope-bar hidden" role="group" aria-label="Conversation scope" data-testid="ext-swarm-scope">
+          <button type="button" class="scope-btn active" data-scope="chat" aria-pressed="true" data-testid="ext-swarm-scope-chat">This chat</button>
+          <button type="button" class="scope-btn" data-scope="all" aria-pressed="false" data-testid="ext-swarm-scope-all">All chats <span id="scope-other-badge" class="scope-badge hidden"></span></button>
+        </div>
+
+        <div id="timeout-control" class="timeout-control" data-testid="ext-swarm-timeout-control">
+          <label class="switch timeout-switch" title="Automatically stop subagents after the timeout. Turn off for unlimited runtime.">
+            <input id="toggle-auto-timeout" type="checkbox" checked data-testid="ext-swarm-timeout-toggle">
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>Auto-stop</span>
+          </label>
+          <select id="select-default-timeout" class="timeout-select" aria-label="Default auto-stop timeout" data-testid="ext-swarm-timeout-select">
+            <option value="1800">30m</option>
+            <option value="3600" selected>1h</option>
+            <option value="7200">2h</option>
+            <option value="14400">4h</option>
+          </select>
+          <span id="timeout-unlimited-badge" class="timeout-unlimited hidden" data-testid="ext-swarm-timeout-unlimited" title="Auto-stop disabled: subagents run indefinitely until completion or manual kill">∞ Unlimited</span>
+        </div>
       </div>
 
       <div class="summary-bar" role="group" aria-label="Filter runs by status" data-testid="ext-swarm-summary">
@@ -238,6 +255,7 @@
         </button>
         <div class="detail-actions">
           <span id="detail-status-badge" class="status-badge"></span>
+          <button id="btn-disable-timeout" type="button" class="ghost-btn sm hidden" data-testid="ext-swarm-detail-disable-timeout" title="Disable auto-timeout for this active run (unlimited runtime)">∞ No Limit</button>
           <button id="btn-spawn-child" type="button" class="ghost-btn sm" data-testid="ext-swarm-detail-spawn-child" title="Spawn a child subagent under this run">+ Child</button>
           <button id="btn-kill" type="button" class="danger-btn sm hidden" data-testid="ext-swarm-detail-kill" title="Terminate this running subagent">
             <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
@@ -432,6 +450,17 @@
           <span class="field-label">Parent Run (lineage)</span>
           <select id="spawn-parent" name="parentRunId">
             <option value="">None (Root / Antigravity)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Auto-stop Timeout</span>
+          <select id="spawn-timeout" name="timeout" data-testid="spawn-timeout">
+            <option value="">Default (1h)</option>
+            <option value="none">∞ No timeout (Unlimited)</option>
+            <option value="1800">30 minutes</option>
+            <option value="3600">1 hour</option>
+            <option value="7200">2 hours</option>
+            <option value="14400">4 hours</option>
           </select>
         </label>
         <label class="field">

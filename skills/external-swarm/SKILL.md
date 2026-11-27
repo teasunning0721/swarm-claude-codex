@@ -29,6 +29,7 @@ Available MCP tools:
 - `external_swarm_status`: Inspect a run's metadata and recent timeline events.
 - `external_swarm_list`: List runs and parent-child call trees (filterable by `rootRunId` or `status`).
 - `external_swarm_kill`: Terminate an active run (and optionally its descendants with `cascade: true`).
+- `external_swarm_settings`: Read or update auto-timeout settings (`autoTimeoutEnabled: false` for unlimited runtime, `defaultTimeoutSec` default `3600`), or disable timeout on a running subagent (`runId` + `disableRunTimeout: true`).
 
 ## Live Side-Pane Board & Controls
 
@@ -36,7 +37,8 @@ The `external-swarm/board` sidecar watches the run store and serves conditional 
 
 - **Per-Conversation Isolation**: Runs automatically capture `ANTIGRAVITY_CONVERSATION_ID` (and propagate `EXTERNAL_SWARM_CONVERSATION_ID` to child MCP/CLI runs). Inside Antigravity, the side pane defaults to **This chat** so different conversations never bleed into each other, with an optional **All chats** switch.
 - **Board Tabs**: `Overview` (live cards and filters), `Tree` (nested parent-child hierarchy), `Graph` (interactive SVG call graph with replay), and `Raw` (JSON tree payload).
-- **Detail Inspector**: Active-run spinner banner + live streaming footer, full metadata, collapsible prompt, filterable reasoning/tool/message timeline, parent/child navigation, **Send Follow-up**, and **Kill / Kill Tree**.
+- **Detail Inspector**: Active-run spinner banner + live streaming footer, full metadata, collapsible prompt, filterable reasoning/tool/message timeline, parent/child navigation, **Send Follow-up**, **∞ No Limit** (disable timeout on an active run), and **Kill / Kill Tree**.
+- **Auto-Stop Timeout Controls**: Defaults to `3600s` (1 hour). Toggle **Auto-stop** off directly in the side-pane header (or via CLI `--auto-timeout off` / API `POST /api/settings` / MCP `external_swarm_settings`) for unlimited runtime, or pass `--no-timeout` / `noTimeout: true` per run.
 - **Spawn Modal**: Launch new `claude` or `codex` runs directly from the side pane (tagged to the active chat).
 
 ## Agent Guidelines

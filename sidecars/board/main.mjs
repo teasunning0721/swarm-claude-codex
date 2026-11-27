@@ -8,10 +8,12 @@ import {
   findClaudeBin,
   findCodexBin,
   getRunsDir,
+  getSwarmRoot,
 } from "../../lib/paths.mjs";
 import {
   clearFinishedRunsDetailed,
   countRunEvents,
+  disableRunTimeout,
   ensureDirs,
   isValidConversationId,
   isValidRunId,
@@ -20,8 +22,11 @@ import {
   listRunsTree,
   readRun,
   readRunEvents,
+  readSettings,
+  updateSettings,
 } from "../../lib/store.mjs";
 import {
+  DEFAULT_TIMEOUT_SEC,
   followUpRun,
   getMaxDelegationDepth,
   spawnRun,
@@ -268,6 +273,8 @@ function parseOptionalConversationId(raw) {
 
 function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
   const runsDir = getRunsDir();
+  const swarmRoot = getSwarmRoot();
+  const settings = readSettings({ swarmRoot, runsDir });
   const validConvId = isValidConversationId(conversationId)
     ? conversationId.trim()
     : "";
@@ -291,6 +298,7 @@ function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
     roots: data.roots,
     tree: data.tree,
     summary: data.summary,
+    settings,
     conversationId: validConvId || null,
     otherRunsCount,
     runsDir,
@@ -299,12 +307,17 @@ function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
 }
 
 function runsSignature(payload) {
-  return payload.runs
+  const s = payload.settings;
+  const settingsSig = s
+    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.persisted?.updatedAt || 0}`
+    : "";
+  const runsSig = payload.runs
     .map((r) => {
       const childLen = Array.isArray(r.childRunIds) ? r.childRunIds.length : 0;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.lastEvent || ""}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${r.lastEvent || ""}`;
     })
     .join("|");
+  return `${settingsSig}#${runsSig}`;
 }
 
 function mapFollowUpErrorStatus(err) {
@@ -324,6 +337,7 @@ const MAX_SSE_CLIENTS = (() => {
   return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 32) : 4;
 })();
 let fsWatcher = null;
+let settingsWatcher = null;
 let broadcastTimer = null;
 let changeEpoch = 0;
 
@@ -381,6 +395,7 @@ function scheduleBroadcast(bumpEpoch = false) {
 function startRunsWatcher() {
   ensureDirs();
   const runsDir = getRunsDir();
+  const swarmRoot = getSwarmRoot();
   try {
     fsWatcher = fs.watch(runsDir, { recursive: true }, () => {
       scheduleBroadcast(true);
@@ -390,6 +405,18 @@ function startRunsWatcher() {
     });
   } catch {
     fsWatcher = null;
+  }
+  try {
+    settingsWatcher = fs.watch(swarmRoot, { recursive: false }, (_ev, filename) => {
+      if (!filename || String(filename).startsWith("settings.json")) {
+        scheduleBroadcast(true);
+      }
+    });
+    settingsWatcher.on("error", () => {
+      // Ignore watcher errors; polling keeps settings synchronized.
+    });
+  } catch {
+    settingsWatcher = null;
   }
 }
 
@@ -474,10 +501,12 @@ const server = http.createServer(async (req, res) => {
   if (method === "GET" && pathname === "/api/capabilities") {
     const claude = findClaudeBin(process.env);
     const codex = findCodexBin(process.env);
+    const runsDir = getRunsDir();
+    const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir });
     sendJson(res, 200, {
       platform: process.platform,
       defaultCwd: process.cwd(),
-      runsDir: getRunsDir(),
+      runsDir,
       version: PKG_VERSION,
       claude: {
         available: Boolean(claude),
@@ -490,9 +519,66 @@ const server = http.createServer(async (req, res) => {
         source: codex?.source || null,
       },
       maxDelegationDepth: getMaxDelegationDepth(process.env),
+      defaultTimeoutSec: settings.defaultTimeoutSec ?? DEFAULT_TIMEOUT_SEC,
+      autoTimeoutEnabled: settings.autoTimeoutEnabled,
+      settings,
       modes: ["readonly", "write", "review"],
       efforts: ["low", "medium", "high", "xhigh"],
     });
+    return;
+  }
+
+  // GET /api/settings
+  if (method === "GET" && pathname === "/api/settings") {
+    const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir: getRunsDir() });
+    sendJson(res, 200, { ok: true, settings });
+    return;
+  }
+
+  // POST /api/settings
+  if (method === "POST" && pathname === "/api/settings") {
+    try {
+      const body = await readJsonBody(req, { required: true });
+      if (
+        body.autoTimeoutEnabled !== undefined &&
+        typeof body.autoTimeoutEnabled !== "boolean"
+      ) {
+        throw new HttpError(400, "Invalid autoTimeoutEnabled (expected boolean)");
+      }
+      if (body.reset !== undefined && typeof body.reset !== "boolean") {
+        throw new HttpError(400, "Invalid reset (expected boolean)");
+      }
+      if (body.defaultTimeoutSec !== undefined) {
+        if (
+          body.defaultTimeoutSec === null ||
+          body.defaultTimeoutSec === "" ||
+          typeof body.defaultTimeoutSec === "boolean"
+        ) {
+          throw new HttpError(400, "Invalid defaultTimeoutSec");
+        }
+        const parsed = Number(body.defaultTimeoutSec);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new HttpError(400, "Invalid defaultTimeoutSec (must be > 0)");
+        }
+      }
+      const settings = updateSettings(
+        {
+          autoTimeoutEnabled: body.autoTimeoutEnabled,
+          defaultTimeoutSec: body.defaultTimeoutSec,
+          reset: body.reset === true,
+        },
+        { swarmRoot: getSwarmRoot(), runsDir: getRunsDir() },
+      );
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      sendJson(res, 200, { ok: true, settings });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 400;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return;
   }
 
@@ -607,6 +693,9 @@ const server = http.createServer(async (req, res) => {
       if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
         throw new HttpError(400, "Invalid effort");
       }
+      if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
+        throw new HttpError(400, "Invalid noTimeout");
+      }
 
       const conversationId = parseOptionalConversationId(body.conversationId);
 
@@ -629,6 +718,7 @@ const server = http.createServer(async (req, res) => {
         effort: typeof body.effort === "string" ? body.effort : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
+        noTimeout: body.noTimeout,
         dangerFullAccess: Boolean(body.dangerFullAccess),
         conversationId: conversationId || undefined,
         parentRunId: parentRunId || undefined,
@@ -724,6 +814,9 @@ const server = http.createServer(async (req, res) => {
       if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
         throw new HttpError(400, "Invalid effort");
       }
+      if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
+        throw new HttpError(400, "Invalid noTimeout");
+      }
       const resolvedCaller =
         typeof body.caller === "string" && body.caller.trim()
           ? body.caller.trim()
@@ -736,6 +829,7 @@ const server = http.createServer(async (req, res) => {
         effort: typeof body.effort === "string" ? body.effort : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
+        noTimeout: body.noTimeout,
         dangerFullAccess: body.dangerFullAccess,
         caller: resolvedCaller,
         wait: false,
@@ -755,6 +849,37 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 201, { ok: true, run: spawned.meta });
     } catch (err) {
       const status = mapFollowUpErrorStatus(err);
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/:runId/timeout
+  const timeoutMatch = pathname.match(/^\/api\/runs\/([^/]+)\/timeout$/);
+  if (method === "POST" && timeoutMatch) {
+    try {
+      const runId = decodeRunIdParam(timeoutMatch[1]);
+      const body = await readJsonBody(req, { required: false });
+      if (body.noTimeout !== undefined && body.noTimeout !== true) {
+        throw new HttpError(400, "Only disabling timeout (noTimeout: true) is supported for active runs");
+      }
+      const conversationId = parseOptionalConversationId(body.conversationId);
+      const result = disableRunTimeout(runId, { runsDir: getRunsDir() });
+      if (!result.ok) {
+        const status = result.reason === "Run not found" ? 404 : 409;
+        sendJson(res, status, { ok: false, error: result.reason, run: result.run || null });
+        return;
+      }
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      const payload = buildRunsPayload(200, { conversationId });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, 200, { ...result, ...payload, sig });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
       sendJson(res, status, {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
@@ -870,6 +995,13 @@ function shutdown() {
   if (fsWatcher) {
     try {
       fsWatcher.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (settingsWatcher) {
+    try {
+      settingsWatcher.close();
     } catch {
       // ignore
     }

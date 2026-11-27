@@ -547,7 +547,7 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
   assert.deepEqual(metaRes.json, {});
 
   // Token auth enforcement
-  for (const ep of ["/api/runs/spawn", "/api/runs/clear", "/api/runs/run_0001/kill", "/api/runs/run_0001/followup"]) {
+  for (const ep of ["/api/runs/spawn", "/api/runs/clear", "/api/runs/run_0001/kill", "/api/runs/run_0001/followup", "/api/runs/run_0001/timeout", "/api/settings"]) {
     const noTok = await sidecar.fetchJson(ep, { method: "POST", body: "{}", useToken: false });
     assert.equal(noTok.status, 401);
     assert.equal(noTok.json?.error, "unauthorized");
@@ -1404,6 +1404,136 @@ test("Conversation isolation (This chat vs All chats) and active detail running 
   });
   const allText = await page.evaluate("document.querySelector('#runs-list').textContent");
   assert.match(allText, /Beta Isolated Worker/);
+
+  assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
+  assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
+});
+
+test("Sidecar settings API (/api/settings, /api/runs/:id/timeout) and UI auto-stop toggle + active run ∞ No Limit", async (t) => {
+  const sb = createTempSandbox("ext-swarm-timeout-ui-");
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const cleanEnv = { ...sb.env };
+  delete cleanEnv.EXTERNAL_SWARM_AUTO_TIMEOUT;
+  delete cleanEnv.EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC;
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: cleanEnv,
+  });
+  onCleanup(() => sidecar.stop());
+
+  // 1. Default GET /api/settings -> enabled, 3600s
+  const initCfg = await sidecar.fetchJson("/api/settings");
+  assert.equal(initCfg.status, 200);
+  assert.equal(initCfg.json.ok, true);
+  assert.equal(initCfg.json.settings.autoTimeoutEnabled, true);
+  assert.equal(initCfg.json.settings.defaultTimeoutSec, 3600);
+
+  // 2. Validation errors -> 400
+  assert.equal(
+    (await sidecar.fetchJson("/api/settings", { method: "POST", body: JSON.stringify({ autoTimeoutEnabled: "yes" }) })).status,
+    400,
+  );
+  assert.equal(
+    (await sidecar.fetchJson("/api/settings", { method: "POST", body: JSON.stringify({ defaultTimeoutSec: 0 }) })).status,
+    400,
+  );
+
+  // 3. Disable global auto-timeout via API, verify persisted
+  const offRes = await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ autoTimeoutEnabled: false }),
+  });
+  assert.equal(offRes.status, 200);
+  assert.equal(offRes.json.settings.autoTimeoutEnabled, false);
+  assert.equal(offRes.json.settings.effectiveTimeoutSec, null);
+
+  // Re-enable with 2h (7200s)
+  const on2h = await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ autoTimeoutEnabled: true, defaultTimeoutSec: 7200 }),
+  });
+  assert.equal(on2h.status, 200);
+  assert.equal(on2h.json.settings.defaultTimeoutSec, 7200);
+
+  // 4. Seed active run with 3600s timeout and a finished run -> test /api/runs/:id/timeout
+  seedRun(sb.runsDir, {
+    runId: "to_active_1",
+    agent: "claude",
+    title: "Timed Active Run",
+    status: "running",
+    pid: process.pid,
+    timeoutSec: 3600,
+    noTimeout: false,
+    startedAt: Date.now() - 1000,
+    updatedAt: Date.now(),
+    finishedAt: null,
+  });
+  seedRun(sb.runsDir, {
+    runId: "to_done_1",
+    agent: "claude",
+    title: "Finished Run",
+    status: "done",
+    timeoutSec: 3600,
+    noTimeout: false,
+  });
+
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/missing_to_run/timeout", { method: "POST", body: JSON.stringify({ noTimeout: true }) })).status,
+    404,
+  );
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/to_done_1/timeout", { method: "POST", body: JSON.stringify({ noTimeout: true }) })).status,
+    409,
+  );
+
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    // Still verify API disable works without browser
+    const disApi = await sidecar.fetchJson("/api/runs/to_active_1/timeout", {
+      method: "POST",
+      body: JSON.stringify({ noTimeout: true }),
+    });
+    assert.equal(disApi.status, 200);
+    assert.equal(disApi.json.run.noTimeout, true);
+    assert.equal(disApi.json.run.timeoutSec, null);
+    return;
+  }
+
+  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  onCleanup(() => page.close());
+
+  await waitFor(() => page.evaluate("document.querySelector('#select-default-timeout').value === '7200'"), {
+    label: "UI synced default timeout 7200",
+  });
+
+  // Toggle Auto-stop OFF in UI -> persists & shows ∞ Unlimited badge
+  await page.evaluate("document.querySelector('#toggle-auto-timeout').click()");
+  await waitFor(
+    () =>
+      page.evaluate(
+        "!document.querySelector('#timeout-unlimited-badge').classList.contains('hidden') && document.querySelector('#select-default-timeout').classList.contains('hidden')",
+      ),
+    { label: "UI displays ∞ Unlimited badge after toggling off" },
+  );
+  const afterToggle = await sidecar.fetchJson("/api/settings");
+  assert.equal(afterToggle.json.settings.autoTimeoutEnabled, false);
+
+  // Open detail view for to_active_1 -> click ∞ No Limit button
+  await page.evaluate(`document.querySelector('#runs-list .run-card[data-run-id="to_active_1"]').click()`);
+  await waitFor(
+    () => page.evaluate("!document.querySelector('#btn-disable-timeout').classList.contains('hidden')"),
+    { label: "∞ No Limit button visible on timed active run" },
+  );
+  await page.evaluate("document.querySelector('#btn-disable-timeout').click()");
+  await waitFor(
+    () =>
+      page.evaluate(
+        "document.querySelector('#btn-disable-timeout').classList.contains('hidden') && document.querySelector('[data-testid=\"ext-swarm-detail-timeout\"]').textContent.includes('Unlimited')",
+      ),
+    { label: "Active run switched to ∞ Unlimited in detail view" },
+  );
 
   assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
   assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);

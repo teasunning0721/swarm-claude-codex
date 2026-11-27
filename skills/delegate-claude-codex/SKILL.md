@@ -69,13 +69,19 @@ node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<
 node "$DELEGATE" codex  --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Codex follow-up" --json -- "Explain why approach B is safer."
 ```
 
-### 5. Inspect, List, Kill, and Clean Up Finished Runs
+### 5. Inspect, List, Timeout Controls, Kill, and Clean Up Finished Runs
 
 ```bash
 node "$DELEGATE" --list --this-chat --json
 node "$DELEGATE" --list --json
 node "$DELEGATE" --status "<runId>" --json
 node "$DELEGATE" --kill "<runId>" --cascade --json
+
+# Inspect or toggle global auto-timeout (default: 3600s / 1 hour; off = unlimited)
+node "$DELEGATE" --config --json
+node "$DELEGATE" --auto-timeout off --json
+node "$DELEGATE" --auto-timeout on --default-timeout 3600 --json
+node "$DELEGATE" --disable-timeout "<runId>" --json
 
 # Self-service cleanup of finished/failed/killed/timeout runs (active runs are never deleted)
 node "$DELEGATE" --clear-finished --this-chat --json
@@ -91,7 +97,7 @@ Issue two tool calls in the same turn (one for `claude`, one for `codex`, both w
 
 Runs launched inside Antigravity automatically record `ANTIGRAVITY_CONVERSATION_ID` (and propagate `EXTERNAL_SWARM_CONVERSATION_ID` to all child runs and follow-ups), keeping each Antigravity conversation isolated by default in the External Swarm panel.
 
-Runs launched through `external-swarm` automatically inject the `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can spawn each other as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
+Runs launched through `external-swarm` automatically inject the `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can spawn each other as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
 
 ## Useful Options
 
@@ -103,7 +109,9 @@ Runs launched through `external-swarm` automatically inject the `external_swarm`
 - `--this-chat`: Restrict `--list` or `--clear-finished` to the current Antigravity conversation.
 - `--clear-finished` / `--prune`: Clean up finished runs safely without touching active runs (combine with `--this-chat`, `--keep-latest <n>`, `--older-than-hours <n>`, or repeatable `--run-id <id>`).
 - `--caller <name>`: Override caller label (`antigravity`, `claude`, `codex`, `cli`, `panel`).
-- `--timeout <seconds>`: Subprocess timeout (default `1800`, overridable via `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts or use `wait: false` with `external_swarm_status`.
+- `--timeout <seconds|off>`: Subprocess timeout (default `3600` / 1 hour, overridable via `--auto-timeout`, `--default-timeout`, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Pass `--no-timeout` or `--timeout off` for unlimited runtime on a single run. For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts (or disable auto-timeout) or use `wait: false` with `external_swarm_status`.
+- `--no-timeout`: Disable automatic timeout for this run (run indefinitely until completion or manual kill).
+- `--config` / `--auto-timeout <on|off>` / `--default-timeout <sec>` / `--disable-timeout <runId>`: Inspect or persistently toggle auto-timeout globally, or remove the timeout on an active run.
 - `--prompt "<text>"`: Alternative to passing prompt after `--` (use `--prompt -` to read from stdin).
 - `--danger-full-access`: Opt-in unsandboxed mode (only when explicitly required).
 

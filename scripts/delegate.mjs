@@ -11,13 +11,35 @@ import {
 } from "../lib/runner.mjs";
 import {
   clearFinishedRunsDetailed,
+  disableRunTimeout,
   isPidAlive,
   isValidConversationId,
   killRun,
   listRunsTree,
   readRun,
   readRunEvents,
+  readSettings,
+  updateSettings,
 } from "../lib/store.mjs";
+
+const CLI_DISABLE_TIMEOUT_WORDS = new Set([
+  "off",
+  "none",
+  "false",
+  "disabled",
+  "disable",
+  "infinite",
+  "infinity",
+  "unlimited",
+]);
+const CLI_ENABLE_TIMEOUT_WORDS = new Set([
+  "on",
+  "true",
+  "1",
+  "yes",
+  "enabled",
+  "enable",
+]);
 
 function printUsage() {
   const usage = [
@@ -26,6 +48,8 @@ function printUsage() {
     "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
     "  node delegate.mjs --status <runId> [--json]",
     "  node delegate.mjs --kill <runId> [--cascade] [--json]",
+    "  node delegate.mjs --disable-timeout <runId> [--json]",
+    "  node delegate.mjs --config [--auto-timeout <on|off>] [--default-timeout <sec>] [--reset-config] [--json]",
     "  node delegate.mjs --clear-finished [--this-chat | --conversation-id <id>] [--older-than-hours <n>] [--keep-latest <n>] [--run-id <id>...] [--json]",
     "",
     "Options:",
@@ -41,7 +65,13 @@ function printUsage() {
     "  --caller <name>           Caller label (antigravity | claude | codex | cli | panel)",
     "  --base <branch>           Base branch/ref for review mode",
     "  --uncommitted             Review uncommitted changes (review mode)",
-    "  --timeout <sec>           Timeout in seconds (default: 1800, or EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC)",
+    "  --timeout <sec|off>       Timeout in seconds (default: 3600, or 'off'/'infinite' for no timeout)",
+    "  --no-timeout              Disable automatic timeout for this run (unlimited runtime)",
+    "  --config, --settings      Show or update persistent External Swarm timeout settings",
+    "  --auto-timeout <on|off>   Persistently enable or disable global auto-timeout (off = unlimited)",
+    "  --default-timeout <sec>   Persistently set default auto-timeout duration in seconds (default: 3600)",
+    "  --reset-config            Reset persistent timeout settings back to defaults (on, 3600s)",
+    "  --disable-timeout <runId> Disable auto-timeout for an active running subagent",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
     "  --danger-full-access      Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
     "  --list                    List runs in parent-child tree order",
@@ -85,6 +115,11 @@ function parseCliArgs(argv) {
     base: "",
     uncommitted: false,
     timeoutSec: null,
+    noTimeout: false,
+    configAutoTimeout: undefined,
+    configDefaultTimeoutSec: undefined,
+    configReset: false,
+    disableTimeoutRunId: "",
     prompt: "",
     promptFromStdin: false,
     dangerFullAccess: false,
@@ -140,6 +175,19 @@ function parseCliArgs(argv) {
     }
     if (arg === "--cascade") {
       opts.cascade = true;
+      continue;
+    }
+    if (arg === "--no-timeout") {
+      opts.noTimeout = true;
+      continue;
+    }
+    if (arg === "--config" || arg === "--settings") {
+      opts.action = "config";
+      continue;
+    }
+    if (arg === "--reset-config") {
+      opts.action = "config";
+      opts.configReset = true;
       continue;
     }
 
@@ -204,13 +252,46 @@ function parseCliArgs(argv) {
           opts.base = value;
           break;
         case "--timeout": {
-          const parsed = Number.parseFloat(value);
-          if (!Number.isFinite(parsed) || parsed <= 0) {
-            throw new Error(`Invalid --timeout value: ${value}`);
+          const lower = String(value).trim().toLowerCase();
+          if (CLI_DISABLE_TIMEOUT_WORDS.has(lower)) {
+            opts.noTimeout = true;
+            opts.timeoutSec = null;
+          } else {
+            const parsed = Number.parseFloat(value);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+              throw new Error(
+                `Invalid --timeout value: ${value} (use a positive number of seconds, or --no-timeout / --timeout off to disable)`,
+              );
+            }
+            opts.timeoutSec = parsed;
           }
-          opts.timeoutSec = parsed;
           break;
         }
+        case "--auto-timeout": {
+          const lower = String(value).trim().toLowerCase();
+          if (lower === "0" || CLI_DISABLE_TIMEOUT_WORDS.has(lower)) {
+            opts.configAutoTimeout = false;
+          } else if (CLI_ENABLE_TIMEOUT_WORDS.has(lower)) {
+            opts.configAutoTimeout = true;
+          } else {
+            throw new Error(`Invalid --auto-timeout value: ${value} (expected on or off)`);
+          }
+          opts.action = "config";
+          break;
+        }
+        case "--default-timeout": {
+          const parsed = Number.parseFloat(value);
+          if (!Number.isFinite(parsed) || parsed <= 0) {
+            throw new Error(`Invalid --default-timeout value: ${value}`);
+          }
+          opts.configDefaultTimeoutSec = parsed;
+          opts.action = "config";
+          break;
+        }
+        case "--disable-timeout":
+          opts.action = "disable-timeout";
+          opts.disableTimeoutRunId = value;
+          break;
         case "--prompt":
           if (value === "-") {
             opts.promptFromStdin = true;
@@ -295,6 +376,51 @@ async function main() {
   if (opts.action === "help") {
     printUsage();
     process.exit(0);
+  }
+
+  if (opts.action === "config") {
+    const hasUpdate =
+      opts.configAutoTimeout !== undefined ||
+      opts.configDefaultTimeoutSec !== undefined ||
+      opts.configReset;
+    const settings = hasUpdate
+      ? updateSettings({
+          autoTimeoutEnabled: opts.configAutoTimeout,
+          defaultTimeoutSec: opts.configDefaultTimeoutSec,
+          reset: opts.configReset,
+        })
+      : readSettings();
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: true, settings }, null, 2));
+    } else {
+      const modeText = settings.autoTimeoutEnabled
+        ? `ON (${settings.defaultTimeoutSec}s)`
+        : "OFF (unlimited)";
+      console.log(`External Swarm auto-timeout: ${modeText}`);
+      console.log(`Default timeout: ${settings.defaultTimeoutSec}s`);
+      console.log(`Settings file: ${settings.settingsPath}`);
+      if (
+        settings.envOverrides.autoTimeout !== null ||
+        settings.envOverrides.defaultTimeoutSec !== null
+      ) {
+        console.log(
+          `Active env overrides: ${JSON.stringify(settings.envOverrides)}`,
+        );
+      }
+    }
+    process.exit(0);
+  }
+
+  if (opts.action === "disable-timeout") {
+    const res = disableRunTimeout(opts.disableTimeoutRunId);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log(`${opts.disableTimeoutRunId}: ${res.reason}`);
+    } else {
+      console.error(`Failed to disable timeout for ${opts.disableTimeoutRunId}: ${res.reason}`);
+    }
+    process.exit(res.ok ? 0 : 1);
   }
 
   if (opts.action === "list") {
@@ -458,6 +584,7 @@ async function main() {
     base: opts.base,
     uncommitted: opts.uncommitted,
     timeoutSec: opts.timeoutSec,
+    noTimeout: opts.noTimeout,
     prompt: opts.prompt,
     dangerFullAccess: opts.dangerFullAccess,
     wait: true,
@@ -477,6 +604,8 @@ async function main() {
     sessionId: result.sessionId,
     exitCode: result.exitCode,
     timedOut: result.timedOut,
+    timeoutSec: result.timeoutSec ?? result.meta?.timeoutSec ?? null,
+    noTimeout: Boolean(result.noTimeout ?? result.meta?.noTimeout),
     durationMs: result.durationMs,
     usage: result.usage,
     costUsd: result.costUsd,

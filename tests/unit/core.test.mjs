@@ -22,6 +22,7 @@ import { createStreamParser } from "../../lib/parsers.mjs";
 import {
   DEFAULT_MAX_DELEGATION_DEPTH,
   DEFAULT_TIMEOUT_SEC,
+  UNLIMITED_MCP_TOOL_TIMEOUT_SEC,
   buildClaudeInvocation,
   buildCodexInvocation,
   buildMcpInjectionArgs,
@@ -29,6 +30,7 @@ import {
   getDefaultTimeoutSec,
   getMaxDelegationDepth,
   resolveCodexReviewModelFromHostConfig,
+  resolveRunTimeout,
   spawnRun,
 } from "../../lib/runner.mjs";
 
@@ -1716,6 +1718,7 @@ test("Regression (F4b): buildClaudeInvocation uses dontAsk, disallowedTools, and
       "mcp__external_swarm__external_swarm_status",
       "mcp__external_swarm__external_swarm_list",
       "mcp__external_swarm__external_swarm_kill",
+      "mcp__external_swarm__external_swarm_settings",
     ]) {
       assert.ok(allowedList.includes(tool), `Missing ${tool} in --allowedTools for ${mode}`);
     }
@@ -1859,11 +1862,11 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(store.listRunsTree({ runsDir, conversationId: "conv-alpha-1" }).runs.length, 2);
 });
 
-test("Default timeout (1800s + EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC) and summarizeRuns stopped vs failed separation", () => {
-  assert.equal(DEFAULT_TIMEOUT_SEC, 1800);
-  assert.equal(getDefaultTimeoutSec({}), 1800);
+test("Default timeout (3600s + EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC) and summarizeRuns stopped vs failed separation", () => {
+  assert.equal(DEFAULT_TIMEOUT_SEC, 3600);
+  assert.equal(getDefaultTimeoutSec({}), 3600);
   assert.equal(getDefaultTimeoutSec({ EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "2400" }), 2400);
-  assert.equal(getDefaultTimeoutSec({ EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "-5" }), 1800);
+  assert.equal(getDefaultTimeoutSec({ EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "-5" }), 3600);
 
   const summary = store.summarizeRuns([
     { status: "running" },
@@ -1881,4 +1884,179 @@ test("Default timeout (1800s + EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC) and summarize
     failed: 1,
     total: 7,
   });
+});
+
+test("Persistent timeout settings, unlimited mode (--no-timeout / --auto-timeout off), and mid-run timeout disable", async (t) => {
+  const root = makeTempDir(t, "timeout-settings-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const cleanEnv = { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot };
+  delete cleanEnv.EXTERNAL_SWARM_AUTO_TIMEOUT;
+  delete cleanEnv.EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC;
+
+  // 1) Defaults: enabled, 3600s (1 hour)
+  const initial = store.readSettings({ swarmRoot, env: cleanEnv });
+  assert.equal(initial.autoTimeoutEnabled, true);
+  assert.equal(initial.defaultTimeoutSec, 3600);
+  assert.equal(initial.effectiveTimeoutSec, 3600);
+
+  // 2) Persistent toggle off -> unlimited, then custom duration, then reset
+  const disabled = store.updateSettings({ autoTimeoutEnabled: false }, { swarmRoot, env: cleanEnv });
+  assert.equal(disabled.autoTimeoutEnabled, false);
+  assert.equal(disabled.effectiveTimeoutSec, null);
+  assert.deepEqual(resolveRunTimeout({}, cleanEnv, swarmRoot), {
+    timeoutSec: null,
+    noTimeout: true,
+    timeoutSource: "default",
+  });
+
+  // Env overrides take precedence over persisted settings
+  const envEnabled = store.readSettings({
+    swarmRoot,
+    env: { ...cleanEnv, EXTERNAL_SWARM_AUTO_TIMEOUT: "on", EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "7200" },
+  });
+  assert.equal(envEnabled.autoTimeoutEnabled, true);
+  assert.equal(envEnabled.defaultTimeoutSec, 7200);
+
+  const envDisabledByDefault = store.readSettings({
+    swarmRoot,
+    env: { ...cleanEnv, EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "infinite" },
+  });
+  assert.equal(envDisabledByDefault.autoTimeoutEnabled, false);
+  assert.equal(envDisabledByDefault.effectiveTimeoutSec, null);
+
+  // Conflict check: timeoutSec + noTimeout throws
+  assert.throws(
+    () => resolveRunTimeout({ timeoutSec: 60, noTimeout: true }, cleanEnv, swarmRoot),
+    /Cannot specify both/,
+  );
+
+  // Codex MCP injection uses UNLIMITED_MCP_TOOL_TIMEOUT_SEC when noTimeout=true
+  const mockMcp = path.join(root, "mcp-server.mjs");
+  fs.writeFileSync(mockMcp, "// stub\n", "utf8");
+  const codexUnlimitedArgs = buildMcpInjectionArgs("codex", {
+    mcpServerPath: mockMcp,
+    swarmRoot,
+    noTimeout: true,
+    env: cleanEnv,
+  });
+  assert.ok(
+    codexUnlimitedArgs.includes(`mcp_servers.external_swarm.tool_timeout_sec=${UNLIMITED_MCP_TOOL_TIMEOUT_SEC}`),
+  );
+
+  // 3) Mock Claude CLI sleeping 700ms
+  const mockJs = path.join(binDir, "mock-claude-timeout.mjs");
+  fs.writeFileSync(
+    mockJs,
+    `
+for await (const _ of process.stdin) {}
+const ms = Number(process.env.MOCK_SLEEP_MS || "0");
+if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-to-1" }));
+console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "SURVIVED" }] } }));
+console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+`,
+    "utf8",
+  );
+  const mockClaude = createMockCli(binDir, "claude", mockJs);
+  const runEnv = { ...cleanEnv, CLAUDE_BIN: mockClaude };
+
+  // 3a) Explicit noTimeout: true succeeds without timeout
+  store.updateSettings({ reset: true }, { swarmRoot, env: runEnv });
+  const unlimitedRes = await spawnRun({
+    agent: "claude",
+    cwd: workDir,
+    prompt: "run unlimited",
+    noTimeout: true,
+    injectMcp: false,
+    env: { ...runEnv, MOCK_SLEEP_MS: "200" },
+    runsDir,
+    swarmRoot,
+  });
+  assert.equal(unlimitedRes.ok, true, unlimitedRes.stderrTail);
+  assert.equal(unlimitedRes.noTimeout, true);
+  assert.equal(unlimitedRes.timeoutSec, null);
+  assert.equal(unlimitedRes.meta.noTimeout, true);
+
+  // 3b) Mid-run disableRunTimeout prevents killing a run with explicit 0.35s timeout
+  const handleExplicit = await spawnRun({
+    agent: "claude",
+    cwd: workDir,
+    prompt: "disable mid-run",
+    timeoutSec: 0.35,
+    wait: false,
+    injectMcp: false,
+    env: { ...runEnv, MOCK_SLEEP_MS: "750" },
+    runsDir,
+    swarmRoot,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const disRes = store.disableRunTimeout(handleExplicit.runId, { runsDir });
+  assert.equal(disRes.ok, true);
+  assert.equal(disRes.run.noTimeout, true);
+  const resExplicit = await handleExplicit.promise;
+  assert.equal(resExplicit.ok, true, resExplicit.stderrTail);
+  assert.equal(resExplicit.timedOut, false);
+  assert.equal(resExplicit.meta.status, "done");
+
+  // 3c) Mid-run global autoTimeoutEnabled=false prevents killing a run using default timeout
+  store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 0.35 }, { swarmRoot, env: runEnv });
+  const handleGlobal = await spawnRun({
+    agent: "claude",
+    cwd: workDir,
+    prompt: "disable globally mid-run",
+    wait: false,
+    injectMcp: false,
+    env: { ...runEnv, MOCK_SLEEP_MS: "750" },
+    runsDir,
+    swarmRoot,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  store.updateSettings({ autoTimeoutEnabled: false }, { swarmRoot, env: runEnv });
+  const resGlobal = await handleGlobal.promise;
+  assert.equal(resGlobal.ok, true, resGlobal.stderrTail);
+  assert.equal(resGlobal.timedOut, false);
+  assert.equal(resGlobal.meta.status, "done");
+  assert.equal(resGlobal.meta.noTimeout, true);
+
+  // 4) CLI delegate.mjs --config, --auto-timeout, --default-timeout, --reset-config, --no-timeout
+  const cliOff = spawnSync(process.execPath, [DELEGATE_SCRIPT, "--auto-timeout", "off", "--json"], {
+    env: runEnv,
+    encoding: "utf8",
+  });
+  assert.equal(cliOff.status, 0, cliOff.stderr);
+  assert.equal(JSON.parse(cliOff.stdout).settings.autoTimeoutEnabled, false);
+
+  const cliSet = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--auto-timeout", "on", "--default-timeout", "5400", "--json"],
+    { env: runEnv, encoding: "utf8" },
+  );
+  assert.equal(cliSet.status, 0, cliSet.stderr);
+  const setJson = JSON.parse(cliSet.stdout);
+  assert.equal(setJson.settings.autoTimeoutEnabled, true);
+  assert.equal(setJson.settings.defaultTimeoutSec, 5400);
+
+  const cliRunNoTimeout = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "claude", "--cwd", workDir, "--no-timeout", "--json", "--", "hello"],
+    { env: runEnv, encoding: "utf8" },
+  );
+  assert.equal(cliRunNoTimeout.status, 0, cliRunNoTimeout.stderr);
+  const cliRunJson = JSON.parse(cliRunNoTimeout.stdout);
+  assert.equal(cliRunJson.ok, true);
+  assert.equal(cliRunJson.noTimeout, true);
+  assert.equal(cliRunJson.timeoutSec, null);
+
+  const cliReset = spawnSync(process.execPath, [DELEGATE_SCRIPT, "--reset-config", "--json"], {
+    env: runEnv,
+    encoding: "utf8",
+  });
+  assert.equal(cliReset.status, 0, cliReset.stderr);
+  assert.equal(JSON.parse(cliReset.stdout).settings.defaultTimeoutSec, 3600);
 });

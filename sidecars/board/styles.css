@@ -740,6 +740,60 @@ pre {
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* Header Controls Row (Scope Switcher + Auto-stop Timeout) */
+.header-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.timeout-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.timeout-switch {
+  font-size: var(--text-2xs);
+  gap: 5px;
+}
+.timeout-select {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--sw-line);
+  background: var(--sw-card);
+  color: var(--sw-fg);
+  font-family: var(--sw-mono);
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+.timeout-select:focus {
+  border-color: color-mix(in srgb, var(--sw-primary) 55%, transparent);
+}
+.timeout-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.timeout-unlimited {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sw-primary) 30%, transparent);
+  background: color-mix(in srgb, var(--sw-primary) 12%, transparent);
+  color: var(--sw-primary);
+  font-family: var(--sw-mono);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 /* Scope Switcher (This chat vs All chats) */
 .scope-bar {
   display: inline-flex;
