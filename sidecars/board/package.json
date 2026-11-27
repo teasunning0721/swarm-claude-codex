@@ -1,0 +1,7 @@
+{
+  "name": "external-swarm-board",
+  "version": "2.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Antigravity sidecar UI board for external CLI subagents"
+}

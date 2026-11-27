@@ -1,0 +1,1197 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, "..", "..");
+const SIDECAR_MAIN = path.join(PLUGIN_ROOT, "sidecars", "board", "main.mjs");
+const LIVE_SIDECAR_PORT = 3846;
+
+const FETCH_BAD_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+  548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697,
+  10080,
+]);
+
+function withSandboxCleanup(t, sb) {
+  const closers = [];
+  t.after(async () => {
+    while (closers.length > 0) {
+      const fn = closers.pop();
+      try {
+        await fn();
+      } catch {
+        // Best-effort teardown before removing temp dir
+      }
+    }
+    sb.cleanup();
+  });
+  return (fn) => {
+    closers.push(fn);
+  };
+}
+
+function createTempSandbox(prefix = "ext-swarm-m3-") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const swarmDir = path.join(root, "swarm");
+  const runsDir = path.join(swarmDir, "runs");
+  const binDir = path.join(root, "bin");
+  const cwd = path.join(root, "workspace");
+  const home = path.join(root, "home");
+  const localAppData = path.join(root, "localappdata");
+  const xdgState = path.join(root, "xdgstate");
+
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(localAppData, { recursive: true });
+  fs.mkdirSync(xdgState, { recursive: true });
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
+    XDG_STATE_HOME: xdgState,
+    AGY_SWARM_CONSOLE_DIR: swarmDir,
+  };
+  delete env.CLAUDE_BIN;
+  delete env.CODEX_BIN;
+
+  function cleanup() {
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+    } catch {
+      // Best-effort cleanup on Windows when transient handles linger
+    }
+  }
+
+  return { root, swarmDir, runsDir, binDir, cwd, env, cleanup };
+}
+
+function createCliStub(binDir, name, {
+  agent = "claude",
+  sessionId = "sess-stub-1",
+  responseText = "STUB_OK",
+  sleepMs = 0,
+  exitCode = 0,
+} = {}) {
+  const implPath = path.join(binDir, `${name}.impl.mjs`);
+  const implSource = `
+import process from "node:process";
+
+const cfg = ${JSON.stringify({ agent, sessionId, responseText, sleepMs, exitCode })};
+let stdinData = "";
+if (!process.stdin.isTTY) {
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) stdinData += chunk;
+}
+const allArgs = process.argv.slice(2).join(" ") + " " + stdinData;
+const sleepMatch = allArgs.match(/__STUB_SLEEP_MS__=(\\d+)/);
+const waitMs = sleepMatch ? Number.parseInt(sleepMatch[1], 10) : cfg.sleepMs;
+
+if (cfg.agent === "claude") {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: cfg.sessionId, model: "claude-sonnet-stub" }));
+  console.log(JSON.stringify({
+    type: "assistant",
+    message: {
+      model: "claude-sonnet-stub",
+      content: [
+        { type: "thinking", thinking: "Analyzing stub request" },
+        { type: "tool_use", id: "tool_1", name: "Read", input: { path: "index.mjs" } },
+        { type: "text", text: cfg.responseText },
+      ],
+    },
+  }));
+} else {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: cfg.sessionId }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "Codex stub thinking" } }));
+  console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: cfg.responseText } }));
+}
+
+if (waitMs > 0) {
+  await new Promise((r) => setTimeout(r, waitMs));
+}
+
+if (cfg.agent === "claude") {
+  console.log(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: cfg.exitCode !== 0,
+    result: cfg.responseText,
+    session_id: cfg.sessionId,
+    total_cost_usd: 0.0012,
+    usage: { input_tokens: 120, output_tokens: 45 },
+  }));
+} else {
+  console.log(JSON.stringify({
+    type: "turn.completed",
+    usage: { input_tokens: 100, output_tokens: 40 },
+  }));
+}
+process.exit(cfg.exitCode);
+`;
+  fs.writeFileSync(implPath, implSource, "utf8");
+
+  if (process.platform === "win32") {
+    const cmdPath = path.join(binDir, `${name}.cmd`);
+    fs.writeFileSync(
+      cmdPath,
+      `@echo off\r\n"${process.execPath}" "${implPath}" %*\r\n`,
+      "utf8",
+    );
+    return cmdPath;
+  }
+
+  const shPath = path.join(binDir, name);
+  fs.writeFileSync(
+    shPath,
+    `#!/usr/bin/env sh\nexec "${process.execPath}" "${implPath}" "$@"\n`,
+    { mode: 0o755 },
+  );
+  return shPath;
+}
+
+function killPidTree(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function seedRun(runsDir, metaOverrides = {}, events = []) {
+  const now = Date.now();
+  const runId = metaOverrides.runId || `seed_${crypto.randomBytes(4).toString("hex")}`;
+  const dir = path.join(runsDir, runId);
+  fs.mkdirSync(dir, { recursive: true });
+  const meta = {
+    runId,
+    agent: "claude",
+    model: "claude-sonnet-stub",
+    resolvedModel: "claude-sonnet-stub",
+    effort: "",
+    mode: "readonly",
+    cwd: runsDir,
+    title: `Seed ${runId}`,
+    prompt: "Seeded prompt",
+    resume: "",
+    status: "done",
+    pid: null,
+    parentPid: null,
+    parentRunId: null,
+    rootRunId: runId,
+    caller: "antigravity",
+    callerRunId: null,
+    depth: 0,
+    childRunIds: [],
+    mcpInjected: true,
+    sessionId: `sess-${runId}`,
+    startedAt: now - 5000,
+    updatedAt: now - 1000,
+    finishedAt: now - 500,
+    durationMs: 4500,
+    exitCode: 0,
+    timedOut: false,
+    eventCount: events.length,
+    toolCount: events.filter((e) => e.kind === "tool").length,
+    usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 50, reasoningTokens: 0 },
+    costUsd: 0.002,
+    lastEvent: "Completed",
+    finalTextPreview: "Completed",
+    stderrTail: "",
+    ...metaOverrides,
+  };
+  fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+  const lines = events.map((ev, idx) =>
+    JSON.stringify({ ts: now - 4000 + idx * 100, kind: "text", label: "MSG", text: "", ...ev }),
+  );
+  fs.writeFileSync(path.join(dir, "events.jsonl"), lines.length ? `${lines.join("\n")}\n` : "", "utf8");
+  return meta;
+}
+
+async function waitFor(predicate, { timeoutMs = 8000, intervalMs = 80, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  assert.fail(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
+}
+
+async function startIsolatedSidecar({
+  swarmDir,
+  baseEnv,
+  extraEnv = {},
+  token = crypto.randomBytes(10).toString("hex"),
+} = {}) {
+  const childEnv = {
+    ...baseEnv,
+    ...extraEnv,
+    AGY_SWARM_CONSOLE_DIR: swarmDir,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: "0",
+    EXTERNAL_SWARM_PORT: "0",
+    PORT: "0",
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: token,
+  };
+
+  async function spawnOnce() {
+    const child = spawn(process.execPath, [SIDECAR_MAIN], {
+      cwd: path.dirname(SIDECAR_MAIN),
+      env: childEnv,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let exited = false;
+
+    const port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (child.pid) killPidTree(child.pid);
+        reject(new Error(`Sidecar timeout. stdout=${stdout} stderr=${stderr}`));
+      }, 8000);
+      timer.unref();
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (c) => {
+        stdout += c;
+        const m = stdout.match(/\[sidecar\]\s+listening on\s+127\.0\.0\.1:(\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number.parseInt(m[1], 10));
+        }
+      });
+      child.stderr.on("data", (c) => { stderr += c; });
+      child.on("close", (code) => {
+        exited = true;
+        clearTimeout(timer);
+        reject(new Error(`Sidecar exited ${code}. stderr=${stderr}`));
+      });
+    });
+
+    child.on("close", () => { exited = true; });
+
+    async function stop() {
+      if (exited || !child.pid) return;
+      const closed = new Promise((resolve) => {
+        if (exited) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 1500);
+        timer.unref();
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      killPidTree(child.pid);
+      await closed;
+    }
+
+    return { port, stop };
+  }
+
+  let instance = null;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const candidate = await spawnOnce();
+    if (
+      Number.isInteger(candidate.port) &&
+      candidate.port > 0 &&
+      candidate.port !== LIVE_SIDECAR_PORT &&
+      !FETCH_BAD_PORTS.has(candidate.port)
+    ) {
+      instance = candidate;
+      break;
+    }
+    await candidate.stop();
+  }
+  assert.ok(instance, "Failed to bind safe ephemeral sidecar port");
+  const { port, stop } = instance;
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  async function fetchJson(p, opts = {}) {
+    const { useToken = true, headers: customHeaders = {}, ...rest } = opts;
+    const headers = new Headers(customHeaders);
+    if (useToken && token && !headers.has("X-Sidecar-Token")) {
+      headers.set("X-Sidecar-Token", token);
+    }
+    if (rest.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const res = await fetch(`${baseUrl}${p}`, { ...rest, headers });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, headers: res.headers, text, json };
+  }
+
+  return { port, token, baseUrl, uiUrl: `${baseUrl}/?token=${encodeURIComponent(token)}`, fetchJson, stop };
+}
+
+function findBrowserBin() {
+  for (const key of ["CHROME_BIN", "EDGE_BIN", "BROWSER_BIN"]) {
+    const val = (process.env[key] || "").trim();
+    if (val && fs.existsSync(val)) return val;
+  }
+  const candidates = [];
+  if (process.platform === "win32") {
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pfx86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    candidates.push(
+      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    );
+  } else {
+    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+      if (!dir) continue;
+      for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"]) {
+        candidates.push(path.join(dir, name));
+      }
+    }
+    candidates.push("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser");
+  }
+  return candidates.find((p) => {
+    try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
+  }) || "";
+}
+
+async function openCdpPage(browserBin, url, { width = 1100, height = 820 } = {}) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ext-swarm-cdp-int-"));
+  let stderr = "";
+  const child = spawn(
+    browserBin,
+    [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--remote-debugging-port=0",
+      `--window-size=${width},${height}`,
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
+  );
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (c) => { stderr += c; });
+
+  const port = await waitFor(() => {
+    const m = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
+    if (m) return Number.parseInt(m[1], 10);
+    const portFile = path.join(userDataDir, "DevToolsActivePort");
+    if (fs.existsSync(portFile)) {
+      const p = Number.parseInt(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0] || "", 10);
+      if (Number.isInteger(p) && p > 0) return p;
+    }
+    return 0;
+  }, { timeoutMs: 12000, label: "browser DevTools port" });
+
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  let pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+  if (!pageTarget) {
+    pageTarget = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+  }
+
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map();
+  const consoleErrors = [];
+  const pageExceptions = [];
+
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result || {});
+      return;
+    }
+    if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+      consoleErrors.push((msg.params.args || []).map((a) => a.value ?? a.description).join(" "));
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      pageExceptions.push(msg.params?.exceptionDetails?.text || "exception");
+    } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
+      if (!String(msg.params.entry.url || "").endsWith("/favicon.ico")) {
+        consoleErrors.push(msg.params.entry.text);
+      }
+    }
+  });
+
+  function send(method, params = {}) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async function evaluate(expr) {
+    const res = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+    }
+    return res.result?.value;
+  }
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  await send("Page.navigate", { url });
+  await waitFor(() => evaluate("document.readyState === 'complete'"), { label: "page load" });
+
+  async function close() {
+    try { await send("Browser.close"); } catch {}
+    try { ws.close(); } catch {}
+    if (child.pid && child.exitCode === null) {
+      const closed = new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        timer.unref();
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      killPidTree(child.pid);
+      await closed;
+    }
+    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
+  }
+
+  return { send, evaluate, consoleErrors, pageExceptions, close };
+}
+
+test("Static assets, preload, auth, capabilities, and error handling (400/401/404/409/413)", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const claudeBin = createCliStub(sb.binDir, "claude", { agent: "claude" });
+  const codexBin = createCliStub(sb.binDir, "codex", { agent: "codex" });
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin, CODEX_BIN: codexBin },
+  });
+  onCleanup(() => sidecar.stop());
+
+  for (const p of ["/", "/index.html", "/styles.css", "/app.js", "/graph.js", "/preload.js"]) {
+    const res = await fetch(`${sidecar.baseUrl}${p}`);
+    assert.equal(res.status, 200, `GET ${p} failed`);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    const body = await res.text();
+    assert.ok(body.length > 0);
+  }
+
+  const metaRes = await sidecar.fetchJson("/_sidecar/get-conversation-metadata", {
+    method: "POST",
+    body: JSON.stringify({ conversationId: "c1" }),
+  });
+  assert.equal(metaRes.status, 200);
+  assert.deepEqual(metaRes.json, {});
+
+  // Token auth enforcement
+  for (const ep of ["/api/runs/spawn", "/api/runs/clear", "/api/runs/run_0001/kill", "/api/runs/run_0001/followup"]) {
+    const noTok = await sidecar.fetchJson(ep, { method: "POST", body: "{}", useToken: false });
+    assert.equal(noTok.status, 401);
+    assert.equal(noTok.json?.error, "unauthorized");
+  }
+
+  const queryAuth = await sidecar.fetchJson(`/api/runs/clear?token=${sidecar.token}`, {
+    method: "POST",
+    body: "{}",
+    useToken: false,
+  });
+  assert.equal(queryAuth.status, 200);
+
+  // Capabilities
+  const cap = await sidecar.fetchJson("/api/capabilities");
+  assert.equal(cap.status, 200);
+  assert.equal(cap.json.claude?.available, true);
+  assert.equal(cap.json.codex?.available, true);
+  assert.equal(path.resolve(cap.json.runsDir), path.resolve(sb.runsDir));
+  assert.ok(Array.isArray(cap.json.modes) && cap.json.modes.includes("readonly"));
+
+  // 400 invalid runId / malformed JSON / 413 payload
+  assert.equal((await sidecar.fetchJson("/api/runs/..%2F..%2Fetc")).status, 400);
+  assert.equal((await sidecar.fetchJson("/api/runs/%ZZ")).status, 400);
+  assert.equal((await sidecar.fetchJson("/api/runs/ab")).status, 400);
+  assert.equal((await sidecar.fetchJson("/api/runs/spawn", { method: "POST", body: "{not-json" })).status, 400);
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/spawn", { method: "POST", body: JSON.stringify({ prompt: "x".repeat(70 * 1024) }) })).status,
+    413,
+  );
+
+  // 404 nonexistent runId
+  assert.equal((await sidecar.fetchJson("/api/runs/missing_run_1234")).status, 404);
+  assert.equal((await sidecar.fetchJson("/api/runs/missing_run_1234/kill", { method: "POST", body: "{}" })).status, 404);
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/missing_run_1234/followup", { method: "POST", body: JSON.stringify({ prompt: "hi" }) })).status,
+    404,
+  );
+
+  // 409 follow-up on active run & 400 on missing sessionId
+  seedRun(sb.runsDir, { runId: "active_run_01", status: "running", pid: process.pid });
+  seedRun(sb.runsDir, { runId: "nosess_run_01", status: "done", sessionId: "" });
+  const conflict = await sidecar.fetchJson("/api/runs/active_run_01/followup", {
+    method: "POST",
+    body: JSON.stringify({ prompt: "hi" }),
+  });
+  assert.equal(conflict.status, 409);
+
+  const noSess = await sidecar.fetchJson("/api/runs/nosess_run_01/followup", {
+    method: "POST",
+    body: JSON.stringify({ prompt: "hi" }),
+  });
+  assert.equal(noSess.status, 400);
+
+  // Server still healthy
+  assert.equal((await sidecar.fetchJson("/api/runs")).status, 200);
+});
+
+test("Multi-level tree API enrichment, SSE live updates, spawn -> followup -> cascade kill -> clear", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const claudeBin = createCliStub(sb.binDir, "claude", {
+    agent: "claude",
+    sessionId: "sess-int-1",
+    responseText: "INT_CLAUDE_OK",
+  });
+
+  seedRun(sb.runsDir, {
+    runId: "tree_r0",
+    agent: "claude",
+    caller: "antigravity",
+    title: "Tree Root",
+    rootRunId: "tree_r0",
+    parentRunId: null,
+    depth: 0,
+    childRunIds: ["tree_r1"],
+  });
+  seedRun(sb.runsDir, {
+    runId: "tree_r1",
+    agent: "codex",
+    caller: "claude",
+    title: "Tree Child",
+    rootRunId: "tree_r0",
+    parentRunId: "tree_r0",
+    depth: 1,
+    childRunIds: ["tree_r2"],
+  });
+  seedRun(sb.runsDir, {
+    runId: "tree_r2",
+    agent: "claude",
+    caller: "codex",
+    title: "Tree Grandchild",
+    rootRunId: "tree_r0",
+    parentRunId: "tree_r1",
+    depth: 2,
+    childRunIds: [],
+  }, [{ kind: "text", label: "MSG", text: "Grandchild result" }]);
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin },
+  });
+  onCleanup(() => sidecar.stop());
+
+  const treeRes = await sidecar.fetchJson("/api/runs");
+  assert.equal(treeRes.status, 200);
+  assert.equal(treeRes.json.tree.length, 1);
+  assert.equal(treeRes.json.tree[0].descendantCount, 2);
+  assert.ok(treeRes.json.tree[0].totalTokens > 0);
+  assert.ok(treeRes.json.tree[0].totalCostUsd > 0);
+
+  const midDetail = await sidecar.fetchJson("/api/runs/tree_r1");
+  assert.equal(midDetail.status, 200);
+  assert.equal(midDetail.json.parent?.runId, "tree_r0");
+  assert.equal(midDetail.json.children?.[0]?.runId, "tree_r2");
+  assert.equal(midDetail.json.treeNode?.descendantCount, 1);
+
+  // Open SSE stream
+  const sseAc = new AbortController();
+  onCleanup(() => sseAc.abort());
+  const sseRes = await fetch(`${sidecar.baseUrl}/api/events`, {
+    signal: sseAc.signal,
+    headers: { Accept: "text/event-stream" },
+  });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuf = "";
+  async function nextSseRunCount(predicate) {
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += decoder.decode(value, { stream: true });
+      const frames = sseBuf.split(/\r?\n\r?\n/);
+      sseBuf = frames.pop() ?? "";
+      for (const f of frames) {
+        const dataLine = f.split(/\r?\n/).find((l) => l.startsWith("data:"));
+        if (!dataLine) continue;
+        const parsed = JSON.parse(dataLine.slice(5).trim());
+        if (predicate(parsed)) return parsed;
+      }
+    }
+    assert.fail("Timed out waiting for matching SSE runs event");
+  }
+
+  const initialFrame = await nextSseRunCount((d) => Array.isArray(d.runs) && d.runs.length === 3);
+  assert.equal(initialFrame.runs.length, 3);
+
+  // Spawn -> Follow-up
+  const sp = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({ agent: "claude", prompt: "hello", cwd: sb.cwd, title: "API Live Spawn" }),
+  });
+  assert.equal(sp.status, 201);
+  const spawnedId = sp.json.run.runId;
+
+  await nextSseRunCount((d) => d.runs.some((r) => r.runId === spawnedId && r.status === "done"));
+
+  const fu = await sidecar.fetchJson(`/api/runs/${spawnedId}/followup`, {
+    method: "POST",
+    body: JSON.stringify({ prompt: "continue" }),
+  });
+  assert.equal(fu.status, 201);
+  const followId = fu.json.run.runId;
+  assert.equal(fu.json.run.parentRunId, spawnedId);
+  assert.equal(fu.json.run.rootRunId, spawnedId);
+  assert.equal(fu.json.run.depth, 1);
+
+  await waitFor(async () => {
+    const r = await sidecar.fetchJson(`/api/runs/${followId}`);
+    return r.json?.run?.status === "done";
+  }, { label: "follow-up completion" });
+
+  // Slow parent + slow child -> cascade kill
+  const slowParent = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({ agent: "claude", prompt: "__STUB_SLEEP_MS__=30000", cwd: sb.cwd, title: "Slow Parent" }),
+  });
+  assert.equal(slowParent.status, 201);
+  const pId = slowParent.json.run.runId;
+
+  const slowChild = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({
+      agent: "claude",
+      prompt: "__STUB_SLEEP_MS__=30000",
+      cwd: sb.cwd,
+      title: "Slow Child",
+      parentRunId: pId,
+      caller: "claude",
+    }),
+  });
+  assert.equal(slowChild.status, 201);
+  const cId = slowChild.json.run.runId;
+
+  const pMeta = await waitFor(async () => {
+    const r = await sidecar.fetchJson(`/api/runs/${pId}`);
+    return r.json?.run?.pid ? r.json.run : null;
+  }, { label: "slow parent pid" });
+  const cMeta = await waitFor(async () => {
+    const r = await sidecar.fetchJson(`/api/runs/${cId}`);
+    return r.json?.run?.pid ? r.json.run : null;
+  }, { label: "slow child pid" });
+
+  const killRes = await sidecar.fetchJson(`/api/runs/${pId}/kill`, {
+    method: "POST",
+    body: JSON.stringify({ cascade: true }),
+  });
+  assert.equal(killRes.status, 200);
+  assert.equal(killRes.json.ok, true);
+  assert.ok(killRes.json.killedIds.includes(cId));
+  assert.ok(killRes.json.killedIds.includes(pId));
+
+  await waitFor(() => !isPidAlive(pMeta.pid) && !isPidAlive(cMeta.pid), { label: "OS PIDs dead after cascade kill" });
+
+  const clearRes = await sidecar.fetchJson("/api/runs/clear", { method: "POST", body: "{}" });
+  assert.equal(clearRes.status, 200);
+  assert.ok(clearRes.json.removed >= 7);
+  assert.equal(clearRes.json.runs.length, 0);
+});
+
+test("Headless Chrome/Edge CDP UI full interactive coverage with zero console/page errors", async (t) => {
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const claudeBin = createCliStub(sb.binDir, "claude", {
+    agent: "claude",
+    sessionId: "sess-cdp-1",
+    responseText: "CDP_UI_OK",
+  });
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin },
+  });
+  onCleanup(() => sidecar.stop());
+
+  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  onCleanup(() => page.close());
+
+  // 1. Empty state + dark/light theme sync
+  await waitFor(() => page.evaluate("!document.querySelector('#empty-state').classList.contains('hidden')"), {
+    label: "empty state visible",
+  });
+  await page.evaluate("window.postMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '#14161a' } } }, '*')");
+  await waitFor(() => page.evaluate("document.documentElement.dataset.theme === 'dark'"), { label: "dark theme" });
+  await page.evaluate("window.postMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '#f7f7f8' } } }, '*')");
+  await waitFor(() => page.evaluate("document.documentElement.dataset.theme === 'light'"), { label: "light theme" });
+
+  // 2. Spawn modal -> live Overview update
+  await page.evaluate("document.querySelector('#btn-spawn').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#spawn-modal').classList.contains('hidden')"), {
+    label: "spawn modal open",
+  });
+  await page.evaluate(`(() => {
+    document.querySelector('#spawn-title').value = 'CDP Modal Run';
+    document.querySelector('#spawn-cwd').value = ${JSON.stringify(sb.cwd)};
+    document.querySelector('#spawn-prompt').value = 'Run CDP test';
+    document.querySelector('#btn-spawn-submit').click();
+  })()`);
+  await waitFor(() => page.evaluate("Number(document.querySelector('#count-done').textContent) >= 1"), {
+    label: "spawned run done in Overview",
+  });
+
+  // 3. Seed multi-level tree -> Tree tab + collapse/expand
+  const pRun = seedRun(sb.runsDir, {
+    runId: "cdp_root_0",
+    agent: "claude",
+    title: "CDP Root",
+    rootRunId: "cdp_root_0",
+    childRunIds: ["cdp_child_1"],
+  }, [{ kind: "child_spawn", label: "SPAWN", text: "Spawned codex child", childRunId: "cdp_child_1", childAgent: "codex" }]);
+  seedRun(sb.runsDir, {
+    runId: "cdp_child_1",
+    agent: "codex",
+    caller: "claude",
+    title: "CDP Child",
+    rootRunId: "cdp_root_0",
+    parentRunId: pRun.runId,
+    depth: 1,
+  }, [
+    { kind: "think", label: "THINK", text: "CDP child reasoning" },
+    { kind: "tool", label: "TOOL", text: "Read file.txt" },
+  ]);
+
+  await page.evaluate("document.querySelector('#tabbtn-tree').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#tree-list').textContent.includes('CDP Child')"), {
+    label: "Tree tab multi-level nodes",
+  });
+  await page.evaluate("document.querySelector('#btn-tree-collapse').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#tree-list').textContent.includes('CDP Child')"), {
+    label: "Tree collapse",
+  });
+  await page.evaluate("document.querySelector('#btn-tree-expand').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#tree-list').textContent.includes('CDP Child')"), {
+    label: "Tree expand",
+  });
+
+  // 4. Graph tab -> SVG + Zoom + Replay
+  await page.evaluate("document.querySelector('#tabbtn-graph').click()");
+  await waitFor(() => page.evaluate("document.querySelectorAll('#graph-svg [data-run-id]').length >= 3"), {
+    label: "Graph SVG nodes",
+  });
+  const graphHtml = await page.evaluate("document.querySelector('#graph-svg').outerHTML");
+  assert.equal(/NaN/.test(graphHtml), false, "Graph SVG must not contain NaN");
+  await page.evaluate("document.querySelector('#graph-zoom-in').click()");
+  await page.evaluate("document.querySelector('#graph-zoom-reset').click()");
+  await page.evaluate("document.querySelector('#replay-start').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#replay-label').textContent.includes('Step 1/')"), {
+    label: "Replay step 1",
+  });
+  await page.evaluate("document.querySelector('#replay-live').click()");
+
+  // 5. Raw tab
+  await page.evaluate("document.querySelector('#tabbtn-raw').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#raw-json').textContent.includes('cdp_child_1')"), {
+    label: "Raw snapshot JSON",
+  });
+
+  // 6. Detail view -> Breadcrumbs, Timeline filters, Follow-up, Kill Tree
+  await page.evaluate("document.querySelector('#tabbtn-overview').click()");
+  await waitFor(() => page.evaluate("Boolean(document.querySelector('#runs-list [data-run-id=\"cdp_child_1\"]'))"), {
+    label: "Overview card for cdp_child_1",
+  });
+  await page.evaluate("document.querySelector('#runs-list [data-run-id=\"cdp_child_1\"]').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden')"), {
+    label: "Detail view visible",
+  });
+  await page.evaluate("document.querySelector('.ev-filter[data-ev-filter=\"tool\"]').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#timeline').textContent.includes('Read file.txt') && !document.querySelector('#timeline').textContent.includes('CDP child reasoning')"), {
+    label: "Timeline tool filter",
+  });
+  await page.evaluate("document.querySelector('.ev-filter[data-ev-filter=\"all\"]').click()");
+
+  // Breadcrumb back to parent
+  await page.evaluate("document.querySelector('#detail-breadcrumbs [data-run-id=\"cdp_root_0\"]').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#detail-title').textContent.includes('CDP Root')"), {
+    label: "Breadcrumb parent navigation",
+  });
+
+  // Follow-up from Detail view
+  await page.evaluate(`(() => {
+    const ta = document.querySelector('#followup-prompt');
+    ta.value = '__STUB_SLEEP_MS__=25000';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#btn-followup-send').click();
+  })()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#btn-kill').classList.contains('hidden')"), {
+    label: "Kill button visible on active follow-up",
+  });
+  await page.evaluate("document.querySelector('#btn-kill').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#detail-status-badge').textContent === 'Killed'"), {
+    label: "Killed badge",
+  });
+
+  // 7. Back + Clear
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back to board",
+  });
+  await page.evaluate("document.querySelector('#btn-clear').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#empty-state').classList.contains('hidden')"), {
+    label: "Empty state after clear",
+  });
+
+  assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
+  assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
+});
+
+test("CDP regression: replay scrubber, tree & active-row keyboard nav, and 360x720/320x640 responsive overflow (dark/light)", async (t) => {
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP regression test");
+    return;
+  }
+
+  const sb = createTempSandbox("ext-swarm-m3-reg-");
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const longCaller = `caller_${"C".repeat(81)}`; // 88 chars unbroken
+  assert.equal(longCaller.length, 88);
+  const leafRunId = `r_${"x".repeat(126)}`; // 128 chars, valid ^[A-Za-z0-9_-]{4,128}$
+  assert.equal(leafRunId.length, 128);
+  const longTitle = "T".repeat(130); // 130 chars unbroken
+  assert.equal(longTitle.length, 130);
+
+  seedRun(sb.runsDir, {
+    runId: "reg_active_caller",
+    agent: "claude",
+    caller: longCaller,
+    status: "running",
+    pid: process.pid,
+    title: "Active run with long caller badge",
+    lastEvent: "Running long caller regression check across narrow viewport",
+  });
+
+  seedRun(sb.runsDir, {
+    runId: "reg_tree_l0",
+    agent: "claude",
+    caller: longCaller,
+    title: "Regression Level 0",
+    rootRunId: "reg_tree_l0",
+    depth: 0,
+    childRunIds: ["reg_tree_l1"],
+    startedAt: Date.now() - 8000,
+    finishedAt: Date.now() - 7000,
+  }, [{ kind: "child_spawn", label: "SPAWN", text: "Spawn L1", childRunId: "reg_tree_l1", childAgent: "codex" }]);
+
+  seedRun(sb.runsDir, {
+    runId: "reg_tree_l1",
+    agent: "codex",
+    caller: "claude",
+    title: "Regression Level 1",
+    rootRunId: "reg_tree_l0",
+    parentRunId: "reg_tree_l0",
+    depth: 1,
+    childRunIds: ["reg_tree_l2"],
+    startedAt: Date.now() - 6000,
+    finishedAt: Date.now() - 5000,
+  }, [{ kind: "child_spawn", label: "SPAWN", text: "Spawn L2", childRunId: "reg_tree_l2", childAgent: "claude" }]);
+
+  seedRun(sb.runsDir, {
+    runId: "reg_tree_l2",
+    agent: "claude",
+    caller: "codex",
+    title: "Regression Level 2",
+    rootRunId: "reg_tree_l0",
+    parentRunId: "reg_tree_l1",
+    depth: 2,
+    childRunIds: [leafRunId],
+    startedAt: Date.now() - 4000,
+    finishedAt: Date.now() - 3000,
+  }, [{ kind: "child_spawn", label: "SPAWN", text: "Spawn L3", childRunId: leafRunId, childAgent: "codex" }]);
+
+  seedRun(sb.runsDir, {
+    runId: leafRunId,
+    agent: "codex",
+    caller: longCaller,
+    title: longTitle,
+    rootRunId: "reg_tree_l0",
+    parentRunId: "reg_tree_l2",
+    depth: 3,
+    childRunIds: [],
+    startedAt: Date.now() - 2000,
+    finishedAt: Date.now() - 1000,
+    lastEvent: "Completed deeply nested leaf with 128-char runId and 130-char unbroken title",
+  }, [{ kind: "text", label: "MSG", text: "Leaf completed cleanly" }]);
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+  });
+  onCleanup(() => sidecar.stop());
+
+  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  onCleanup(() => page.close());
+
+  await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 5"), {
+    label: "5 seeded runs loaded",
+  });
+
+  // 1. #replay-slider input scrubbing from both Live mode and paused step
+  await page.evaluate("document.querySelector('#tabbtn-graph').click()");
+  await waitFor(() => page.evaluate("Number(document.querySelector('#replay-slider').max) >= 5"), {
+    label: "Graph replay slider ready",
+  });
+
+  // Scrub directly from Live mode
+  const liveScrub = await page.evaluate(`(() => {
+    const slider = document.querySelector('#replay-slider');
+    slider.value = '3';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    return {
+      sliderVal: slider.value,
+      label: document.querySelector('#replay-label').textContent,
+      liveOn: document.querySelector('#replay-live').classList.contains('on'),
+    };
+  })()`);
+  assert.equal(liveScrub.sliderVal, "3", "Scrubbing from Live must not snap slider back");
+  assert.ok(liveScrub.label.includes("Step 4/"), `Expected Step 4/, got: ${liveScrub.label}`);
+  assert.equal(liveScrub.liveOn, false, "Scrubbing from Live must exit Live mode");
+
+  // Jump to Start (paused step 1), then scrub to step 4 (index 3) and step 3 (index 2)
+  await page.evaluate("document.querySelector('#replay-start').click()");
+  await waitFor(() => page.evaluate("document.querySelector('#replay-label').textContent.includes('Step 1/')"), {
+    label: "Replay jumped to step 1",
+  });
+  const pausedScrub = await page.evaluate(`(() => {
+    const slider = document.querySelector('#replay-slider');
+    slider.value = '3';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    const step4 = { val: slider.value, label: document.querySelector('#replay-label').textContent };
+    slider.value = '2';
+    slider.dispatchEvent(new Event('input', { bubbles: true }));
+    const step3 = { val: slider.value, label: document.querySelector('#replay-label').textContent };
+    return { step4, step3 };
+  })()`);
+  assert.equal(pausedScrub.step4.val, "3");
+  assert.ok(pausedScrub.step4.label.includes("Step 4/"), `Expected Step 4/, got: ${pausedScrub.step4.label}`);
+  assert.equal(pausedScrub.step3.val, "2");
+  assert.ok(pausedScrub.step3.label.includes("Step 3/"), `Expected Step 3/, got: ${pausedScrub.step3.label}`);
+
+  // 2. .active-row keyboard accessibility (Enter & Space)
+  await page.evaluate("document.querySelector('#tabbtn-overview').click()");
+  await waitFor(() => page.evaluate("Boolean(document.querySelector('#overview-active .active-row[data-run-id=\"reg_active_caller\"]'))"), {
+    label: "Overview active row reg_active_caller rendered",
+  });
+  await page.evaluate(`(() => {
+    const row = document.querySelector('#overview-active .active-row[data-run-id="reg_active_caller"]');
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes('Active run with long caller badge')"), {
+    label: "Active row Enter opens detail",
+  });
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back from active-row Enter detail",
+  });
+  await page.evaluate(`(() => {
+    const row = document.querySelector('#overview-active .active-row[data-run-id="reg_active_caller"]');
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes('Active run with long caller badge')"), {
+    label: "Active row Space opens detail",
+  });
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back from active-row Space detail",
+  });
+
+  // 3. .tree-card keyboard accessibility (Enter & Space)
+  await page.evaluate("document.querySelector('#tabbtn-tree').click()");
+  await waitFor(() => page.evaluate("Boolean(document.querySelector('#tree-list .tree-card[data-run-id=\"reg_tree_l0\"]'))"), {
+    label: "Tree card reg_tree_l0 rendered",
+  });
+  await page.evaluate(`(() => {
+    const card = document.querySelector('#tree-list .tree-card[data-run-id="reg_tree_l0"]');
+    card.focus();
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes('Regression Level 0')"), {
+    label: "Tree card Enter opens detail",
+  });
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back from Enter detail",
+  });
+  await page.evaluate(`(() => {
+    const card = document.querySelector('#tree-list .tree-card[data-run-id="reg_tree_l1"]');
+    card.focus();
+    card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes('Regression Level 1')"), {
+    label: "Tree card Space opens detail",
+  });
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back from Space detail",
+  });
+
+  // 4. Narrow 360x720 & 320x640 responsive overflow check across dark & light themes
+  async function assertNoOverflow(label) {
+    const metrics = await page.evaluate(`({
+      sw: document.documentElement.scrollWidth,
+      cw: document.documentElement.clientWidth,
+    })`);
+    assert.ok(
+      metrics.sw <= metrics.cw,
+      `Horizontal overflow in ${label}: scrollWidth=${metrics.sw} > clientWidth=${metrics.cw}`,
+    );
+  }
+
+  for (const [vpWidth, vpHeight] of [[360, 720], [320, 640]]) {
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: vpWidth,
+      height: vpHeight,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await page.evaluate(`window.postMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '${bg}' } } }, '*')`);
+      await waitFor(() => page.evaluate(`document.documentElement.dataset.theme === '${theme}'`), {
+        label: `Theme ${theme} applied at ${vpWidth}x${vpHeight}`,
+      });
+
+      await page.evaluate("document.querySelector('#tabbtn-overview').click()");
+      await waitFor(() => page.evaluate("Boolean(document.querySelector('#overview-active .active-row'))"), {
+        label: `Overview active row in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/overview`);
+
+      await page.evaluate("document.querySelector('#tabbtn-tree').click()");
+      await page.evaluate("document.querySelector('#btn-tree-expand').click()");
+      await waitFor(() => page.evaluate(`document.querySelector('#tree-list').textContent.includes(${JSON.stringify(leafRunId)})`), {
+        label: `Tree 128-char leaf visible in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/tree`);
+
+      await page.evaluate("document.querySelector('#tabbtn-graph').click()");
+      await waitFor(() => page.evaluate("document.querySelectorAll('#graph-svg [data-run-id]').length >= 5"), {
+        label: `Graph rendered in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/graph`);
+
+      await page.evaluate("document.querySelector('#tabbtn-raw').click()");
+      await waitFor(() => page.evaluate(`document.querySelector('#raw-json').textContent.includes(${JSON.stringify(leafRunId)})`), {
+        label: `Raw JSON rendered in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/raw`);
+
+      // Inspect parent run reg_tree_l2 (checks .crumb-sep with 88-char caller + #detail-children with 130-char child)
+      await page.evaluate("document.querySelector('#tabbtn-tree').click()");
+      await page.evaluate(`document.querySelector('#tree-list [data-inspect-id="reg_tree_l2"]').click()`);
+      await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes('Regression Level 2')"), {
+        label: `Detail view for parent reg_tree_l2 in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/detail-parent`);
+
+      // Navigate into 128-char/130-char leaf via #detail-children chip (checks .crumb-sep, .crumb-btn, .crumb-current, .detail-title)
+      await page.evaluate(`document.querySelector('#detail-children .child-chip[data-run-id="${leafRunId}"]').click()`);
+      await waitFor(() => page.evaluate(`!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-title').textContent.includes(${JSON.stringify(longTitle)})`), {
+        label: `Detail view for 128-char/130-char leaf in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+      await assertNoOverflow(`${vpWidth}x${vpHeight}/${theme}/detail-leaf`);
+
+      await page.evaluate("document.querySelector('#btn-back').click()");
+      await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+        label: `Back to board in ${vpWidth}x${vpHeight}/${theme}`,
+      });
+    }
+  }
+
+  assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
+  assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
+});

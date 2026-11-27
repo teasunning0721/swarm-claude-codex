@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>External Swarm</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- Board View (Overview / Tree / Graph / Raw) -->
+  <div id="view-board" class="view" data-testid="ext-swarm-board">
+    <header class="header">
+      <div class="header-row">
+        <div class="title-wrap">
+          <h1 class="pane-title">External Swarm</h1>
+          <span id="live-pill" class="live-pill" role="status" data-testid="ext-swarm-live" title="Live updates connected">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label">Live</span>
+          </span>
+        </div>
+        <div class="header-actions">
+          <button id="btn-spawn" type="button" class="primary-btn sm" data-testid="ext-swarm-spawn-open" title="Spawn a new external CLI subagent">
+            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 3v10M3 8h10"/>
+            </svg>
+            <span>Spawn</span>
+          </button>
+          <button id="btn-clear" type="button" class="ghost-btn sm" data-testid="ext-swarm-clear" title="Remove finished, failed, and killed runs" disabled>
+            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 4h11M6 4V2.5h4V4M4.5 4l.7 9.5h5.6l.7-9.5"/>
+            </svg>
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="summary-bar" role="group" aria-label="Filter runs by status" data-testid="ext-swarm-summary">
+        <button type="button" class="stat-pill active" data-filter="all" aria-pressed="true">
+          <span class="stat-label">Total</span>
+          <span id="count-total" class="stat-count">0</span>
+        </button>
+        <button type="button" class="stat-pill running" data-filter="running" aria-pressed="false">
+          <span class="pill-dot running" aria-hidden="true"></span>
+          <span class="stat-label">Running</span>
+          <span id="count-running" class="stat-count">0</span>
+        </button>
+        <button type="button" class="stat-pill done" data-filter="done" aria-pressed="false">
+          <span class="pill-dot done" aria-hidden="true"></span>
+          <span class="stat-label">Done</span>
+          <span id="count-done" class="stat-count">0</span>
+        </button>
+        <button type="button" class="stat-pill failed" data-filter="failed" aria-pressed="false">
+          <span class="pill-dot failed" aria-hidden="true"></span>
+          <span class="stat-label">Failed</span>
+          <span id="count-failed" class="stat-count">0</span>
+        </button>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="External Swarm views" data-testid="ext-swarm-tabs">
+        <button type="button" id="tabbtn-overview" class="tab active" data-tab="overview" role="tab" aria-selected="true" data-testid="ext-swarm-tab-overview">Overview</button>
+        <button type="button" id="tabbtn-tree" class="tab" data-tab="tree" role="tab" aria-selected="false" data-testid="ext-swarm-tab-tree">Tree</button>
+        <button type="button" id="tabbtn-graph" class="tab" data-tab="graph" role="tab" aria-selected="false" data-testid="ext-swarm-tab-graph">Graph</button>
+        <button type="button" id="tabbtn-raw" class="tab" data-tab="raw" role="tab" aria-selected="false" data-testid="ext-swarm-tab-raw">Raw</button>
+      </nav>
+    </header>
+
+    <main class="main">
+      <!-- Sticky Search Toolbar (Overview & Tree) -->
+      <div id="board-toolbar" class="toolbar">
+        <div class="search-row">
+          <label class="search-box">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.25"/>
+              <path d="m10.25 10.25 3.25 3.25"/>
+            </svg>
+            <input id="board-search" type="search" data-testid="ext-swarm-search" placeholder="Filter by title, agent, model, caller, or activity..." aria-label="Filter subagents" autocomplete="off">
+          </label>
+        </div>
+      </div>
+
+      <!-- Tab: Overview -->
+      <section id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-overview" data-tab-panel="overview" data-testid="ext-swarm-overview">
+        <div id="overview-metrics" class="overview-metrics hidden"></div>
+        <div id="overview-active" class="overview-section hidden"></div>
+        <div id="overview-trees" class="overview-section hidden"></div>
+        <div id="runs-list" class="runs-list" role="list" aria-label="External subagent runs"></div>
+
+        <section id="empty-state" class="empty hidden" aria-labelledby="empty-title" data-testid="ext-swarm-empty">
+          <div class="empty-card">
+            <svg class="empty-icon" width="52" height="52" viewBox="0 0 96 96" aria-hidden="true">
+              <g class="links">
+                <line x1="48" y1="24" x2="24" y2="68"/>
+                <line x1="48" y1="24" x2="72" y2="68"/>
+                <line x1="24" y1="68" x2="72" y2="68"/>
+              </g>
+              <circle class="node" cx="48" cy="24" r="9"/>
+              <circle class="node" cx="24" cy="68" r="8"/>
+              <circle class="node" cx="72" cy="68" r="8"/>
+            </svg>
+            <h2 id="empty-title" class="empty-title">No external subagents yet</h2>
+            <p id="empty-body" class="empty-body">
+              Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.
+            </p>
+            <button id="btn-empty-spawn" type="button" class="primary-btn sm empty-cta">+ Spawn Subagent</button>
+            <p class="empty-hint">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span>Watching external swarm store</span>
+            </p>
+          </div>
+        </section>
+      </section>
+
+      <!-- Tab: Tree -->
+      <section id="tab-tree" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-tree" data-tab-panel="tree" data-testid="ext-swarm-tree">
+        <div class="tree-toolbar">
+          <span id="tree-summary-label" class="tree-summary-label">0 call trees</span>
+          <div class="btn-group">
+            <button id="btn-tree-expand" type="button" class="ghost-btn sm">Expand all</button>
+            <button id="btn-tree-collapse" type="button" class="ghost-btn sm">Collapse all</button>
+          </div>
+        </div>
+        <div id="tree-list" class="tree-list" role="tree" aria-label="Subagent call hierarchy" data-testid="ext-swarm-tree-list"></div>
+        <div id="tree-empty" class="timeline-empty hidden">No call trees match the current filter.</div>
+      </section>
+
+      <!-- Tab: Graph + Replay -->
+      <section id="tab-graph" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-graph" data-tab-panel="graph" data-testid="ext-swarm-graph-panel">
+        <div class="graph-toolbar">
+          <div class="select sm">
+            <select id="graph-root-select" data-testid="ext-swarm-graph-root" aria-label="Select call tree"></select>
+          </div>
+          <div class="btn-group" aria-label="Graph zoom controls">
+            <button id="graph-zoom-out" type="button" class="ghost-btn sm" title="Zoom out">-</button>
+            <button id="graph-zoom-reset" type="button" class="ghost-btn sm" title="Reset zoom (100%)">100%</button>
+            <button id="graph-zoom-fit" type="button" class="ghost-btn sm" title="Fit graph to viewport">Fit</button>
+            <button id="graph-zoom-in" type="button" class="ghost-btn sm" title="Zoom in">+</button>
+          </div>
+        </div>
+
+        <div class="player" aria-label="Timeline replay controls">
+          <div class="player-row">
+            <div class="btn-group">
+              <button id="replay-start" type="button" class="icon-btn" title="Jump to start" aria-label="Jump to start">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 3.5v9M11.5 4 6.5 8l5 4z"/>
+                </svg>
+              </button>
+              <button id="replay-back" type="button" class="icon-btn" title="Previous step" aria-label="Previous step">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M10.5 3.5 5.5 8l5 4.5"/>
+                </svg>
+              </button>
+              <button id="replay-play" type="button" class="icon-btn play" data-testid="ext-swarm-replay-play" title="Play or pause replay" aria-label="Play replay">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <polygon points="5,3.5 12.5,8 5,12.5"/>
+                </svg>
+              </button>
+              <button id="replay-fwd" type="button" class="icon-btn" title="Next step" aria-label="Next step">
+                <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M5.5 3.5 10.5 8l-5 4.5"/>
+                </svg>
+              </button>
+            </div>
+            <input id="replay-slider" class="slider" type="range" min="0" max="0" value="0" data-testid="ext-swarm-replay-slider" aria-label="Replay timeline position">
+            <button id="replay-live" type="button" class="pill-btn on" data-testid="ext-swarm-replay-live" title="Follow live execution">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span>Live</span>
+            </button>
+          </div>
+          <div class="player-row sub">
+            <span id="replay-label" class="replay-label">Live view</span>
+          </div>
+        </div>
+
+        <div id="graph-viewport" class="graph-viewport">
+          <svg id="graph-svg" class="graph graph-svg" data-testid="graph-svg" role="img" aria-label="Directed subagent call graph"></svg>
+        </div>
+        <div id="graph-empty" class="timeline-empty hidden">No runs to visualize in call graph yet.</div>
+        <div id="graph-caption" class="replay-caption hidden"></div>
+
+        <div class="graph-legend" aria-hidden="true">
+          <span class="legend-item">
+            <svg viewBox="0 0 22 8"><line class="lg-solid" x1="0" y1="4" x2="16" y2="4"/><polygon class="lg-head" points="16,1 22,4 16,7"/></svg>
+            <span>Parent -&gt; Child call</span>
+          </span>
+          <span class="legend-item">
+            <svg viewBox="0 0 16 10"><circle class="lg-ring" cx="8" cy="5" r="4"/></svg>
+            <span>Active run</span>
+          </span>
+        </div>
+      </section>
+
+      <!-- Tab: Raw -->
+      <section id="tab-raw" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabbtn-raw">
+        <div class="raw-toolbar">
+          <div class="select sm">
+            <select id="raw-run-select" data-testid="ext-swarm-json-run" aria-label="Select run raw view"></select>
+          </div>
+          <div id="raw-kind-group" class="segmented" role="group" aria-label="Raw file view">
+            <button type="button" class="raw-btn on" data-raw="meta">meta.json</button>
+            <button type="button" class="raw-btn" data-raw="events">events.jsonl</button>
+          </div>
+          <span class="spacer"></span>
+          <button id="raw-copy" type="button" class="ghost-btn sm" data-testid="ext-swarm-json-copy">Copy</button>
+        </div>
+        <div id="raw-meta" class="raw-meta">
+          <span id="raw-path" class="path"></span>
+          <span id="raw-size" class="size"></span>
+        </div>
+        <pre id="raw-json" class="raw" data-tab-panel="raw" data-testid="ext-swarm-raw"></pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- Click-to-Inspect Detail View -->
+  <div id="view-detail" class="view hidden" data-testid="ext-swarm-detail">
+    <header class="header detail-header">
+      <div class="detail-nav-row">
+        <button id="btn-back" type="button" class="back-btn" data-testid="ext-swarm-back" title="Back to External Swarm board (Esc)">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M10 3.5 5.5 8l4.5 4.5"/>
+          </svg>
+          <span>Back</span>
+        </button>
+        <div class="detail-actions">
+          <span id="detail-status-badge" class="status-badge"></span>
+          <button id="btn-spawn-child" type="button" class="ghost-btn sm" data-testid="ext-swarm-detail-spawn-child" title="Spawn a child subagent under this run">+ Child</button>
+          <button id="btn-kill" type="button" class="danger-btn sm hidden" data-testid="ext-swarm-detail-kill" title="Terminate this running subagent">
+            <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/>
+            </svg>
+            <span>Kill</span>
+          </button>
+          <button id="btn-kill-tree" type="button" class="danger-btn sm hidden" data-testid="ext-swarm-detail-kill-tree" title="Terminate this run and all active descendants">Kill Tree</button>
+        </div>
+      </div>
+
+      <nav id="detail-breadcrumbs" class="breadcrumbs" aria-label="Run lineage" data-testid="ext-swarm-breadcrumbs"></nav>
+      <h1 id="detail-title" class="detail-title"></h1>
+      <div id="detail-badges" class="detail-badges"></div>
+    </header>
+
+    <main class="main detail-main">
+      <!-- Metadata card -->
+      <section id="detail-meta" class="meta-card" aria-label="Subagent metadata"></section>
+
+      <!-- Direct Child Runs Strip -->
+      <section id="detail-children" class="detail-children hidden" data-testid="detail-children" aria-label="Child subagent runs"></section>
+
+      <!-- Collapsible full Prompt -->
+      <details id="prompt-section" class="prompt-card">
+        <summary class="prompt-summary">
+          <span class="prompt-summary-left">
+            <svg class="icon chevron" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 3.5 10.5 8 6 12.5"/>
+            </svg>
+            <span class="prompt-label">Prompt</span>
+            <span id="prompt-preview" class="prompt-preview"></span>
+          </span>
+          <button id="btn-copy-prompt" type="button" class="ghost-btn sm" title="Copy full prompt">Copy</button>
+        </summary>
+        <pre id="prompt-full" class="prompt-full"></pre>
+      </details>
+
+      <!-- Failure stderr banner (only shown when stderrTail exists) -->
+      <section id="stderr-banner" class="stderr-card hidden" aria-label="Standard error output">
+        <div class="stderr-head">Error Output (stderr)</div>
+        <pre id="stderr-body" class="stderr-body"></pre>
+      </section>
+
+      <!-- Follow-up Composer -->
+      <form id="followup-form" class="followup-card" data-testid="ext-swarm-followup-form">
+        <div class="followup-head">
+          <span class="followup-label">Send Follow-up</span>
+          <span id="followup-hint" class="followup-hint"></span>
+        </div>
+        <textarea id="followup-prompt" name="followup" data-testid="followup-input" rows="2" placeholder="Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)..."></textarea>
+        <div class="followup-foot">
+          <div class="followup-opts">
+            <div class="select sm">
+              <select id="followup-mode" name="mode" aria-label="Follow-up mode">
+                <option value="">Same mode</option>
+                <option value="readonly">readonly</option>
+                <option value="write">write</option>
+                <option value="review">review</option>
+              </select>
+            </div>
+            <div class="select sm">
+              <select id="followup-effort" name="effort" aria-label="Follow-up effort">
+                <option value="">Same effort</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </div>
+          </div>
+          <button id="btn-followup-send" type="submit" class="primary-btn sm" data-testid="followup-send">Send Follow-up</button>
+        </div>
+      </form>
+
+      <!-- Event Timeline Toolbar -->
+      <div class="timeline-toolbar">
+        <div class="filter-pills" role="tablist" aria-label="Filter timeline events">
+          <button type="button" class="ev-filter active" data-ev-filter="all" role="tab" aria-selected="true">
+            All <span id="ev-count-all" class="ev-count">0</span>
+          </button>
+          <button type="button" class="ev-filter" data-ev-filter="think" role="tab" aria-selected="false">
+            Thinking <span id="ev-count-think" class="ev-count">0</span>
+          </button>
+          <button type="button" class="ev-filter" data-ev-filter="tool" role="tab" aria-selected="false">
+            Tools <span id="ev-count-tool" class="ev-count">0</span>
+          </button>
+          <button type="button" class="ev-filter" data-ev-filter="text" role="tab" aria-selected="false">
+            Messages <span id="ev-count-text" class="ev-count">0</span>
+          </button>
+          <button type="button" class="ev-filter" data-ev-filter="warn" role="tab" aria-selected="false">
+            Warnings <span id="ev-count-warn" class="ev-count">0</span>
+          </button>
+          <button type="button" class="ev-filter" data-ev-filter="child_spawn" role="tab" aria-selected="false">
+            Subagents <span id="ev-count-child" class="ev-count">0</span>
+          </button>
+        </div>
+
+        <label class="switch" title="Auto-scroll to latest event as it arrives">
+          <input id="toggle-follow" type="checkbox" checked>
+          <span class="switch-track" aria-hidden="true"></span>
+          <span>Follow</span>
+        </label>
+      </div>
+
+      <div id="timeline-cap-banner" class="cap-banner hidden"></div>
+
+      <!-- Event Timeline -->
+      <div id="timeline" class="timeline" data-testid="ext-swarm-timeline" aria-live="polite" aria-relevant="additions"></div>
+      <div id="timeline-empty" class="timeline-empty hidden">No events match this filter.</div>
+    </main>
+
+    <button id="btn-jump-latest" type="button" class="jump-btn hidden">
+      <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M8 3v9.5M4 9l4 4 4-4"/>
+      </svg>
+      <span>Latest</span>
+    </button>
+  </div>
+
+  <!-- Spawn Subagent Modal -->
+  <div id="spawn-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="spawn-modal-title" data-testid="ext-swarm-spawn-modal">
+    <form id="spawn-form" class="modal-card" data-testid="ext-swarm-spawn-form">
+      <div class="modal-head">
+        <h2 id="spawn-modal-title" class="modal-title">Spawn External Subagent</h2>
+        <button id="btn-spawn-close" type="button" class="icon-btn" aria-label="Close spawn dialog">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m4 4 8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">Agent</span>
+            <select id="spawn-agent" name="agent" data-testid="spawn-agent">
+              <option value="claude">Claude Code (claude)</option>
+              <option value="codex">OpenAI Codex (codex)</option>
+            </select>
+            <span id="spawn-cap-hint" class="field-hint"></span>
+          </label>
+          <label class="field">
+            <span class="field-label">Mode</span>
+            <select id="spawn-mode" name="mode">
+              <option value="readonly">readonly</option>
+              <option value="write">write</option>
+              <option value="review">review</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Model (optional)</span>
+            <input id="spawn-model" name="model" type="text" placeholder="default">
+          </label>
+          <label class="field">
+            <span class="field-label">Effort</span>
+            <select id="spawn-effort" name="effort">
+              <option value="">default</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">Title (optional)</span>
+          <input id="spawn-title" name="title" type="text" data-testid="spawn-title" placeholder="Short descriptive task title">
+        </label>
+        <label class="field">
+          <span class="field-label">Working Directory (cwd)</span>
+          <input id="spawn-cwd" name="cwd" type="text" data-testid="spawn-cwd" placeholder="Target workspace path">
+        </label>
+        <label class="field">
+          <span class="field-label">Parent Run (lineage)</span>
+          <select id="spawn-parent" name="parentRunId">
+            <option value="">None (Root / Antigravity)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Prompt</span>
+          <textarea id="spawn-prompt" name="prompt" rows="4" data-testid="spawn-prompt" placeholder="Describe the task for this subagent..."></textarea>
+        </label>
+        <div id="spawn-error" class="form-error hidden" role="alert"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-spawn-cancel" type="button" class="ghost-btn">Cancel</button>
+        <button id="btn-spawn-submit" type="submit" class="primary-btn" data-testid="ext-swarm-spawn-submit">Launch Subagent</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/graph.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

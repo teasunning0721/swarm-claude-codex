@@ -1,0 +1,768 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import {
+  findClaudeBin,
+  findCodexBin,
+  getRunsDir,
+} from "../../lib/paths.mjs";
+import {
+  clearFinishedRuns,
+  countRunEvents,
+  ensureDirs,
+  isValidRunId,
+  killRun,
+  listRunsTree,
+  readRun,
+  readRunEvents,
+} from "../../lib/store.mjs";
+import {
+  followUpRun,
+  getMaxDelegationDepth,
+  spawnRun,
+} from "../../lib/runner.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIND_HOST = "127.0.0.1";
+const UI_TOKEN = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || "";
+const MAX_BODY_BYTES = 64 * 1024;
+const HARD_BODY_CAP_BYTES = 256 * 1024;
+
+function readPackageVersion() {
+  for (const rel of ["package.json", "../../plugin.json"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(__dirname, rel), "utf8"));
+      if (typeof parsed?.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next metadata file
+    }
+  }
+  return "2.0.0";
+}
+
+const PKG_VERSION = readPackageVersion();
+
+const FALLBACK_PRELOAD_JS = `(function() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('token');
+  const conversationId = params.get('conversationId') || '';
+  let workspaceUris = [];
+  const workspaceListeners = new Set();
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'theme-change' && data.payload && data.payload.cssVariables) {
+      for (const [k, v] of Object.entries(data.payload.cssVariables)) {
+        document.documentElement.style.setProperty(k, v);
+      }
+    } else if (data.type === 'workspace-change' && data.payload && Array.isArray(data.payload.workspaceUris)) {
+      workspaceUris = [...data.payload.workspaceUris];
+      for (const cb of [...workspaceListeners]) {
+        try { cb([...workspaceUris]); } catch {}
+      }
+    }
+  });
+  function secureFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    if (token) headers.set('X-Sidecar-Token', token);
+    return fetch(url, { ...options, headers });
+  }
+  window.sidecar = {
+    conversationId,
+    fetch: secureFetch,
+    async getWorkspaceUris() { return [...workspaceUris]; },
+    onWorkspaceChange(cb) {
+      if (typeof cb !== 'function') return () => {};
+      workspaceListeners.add(cb);
+      return () => workspaceListeners.delete(cb);
+    },
+    ui: {
+      toggleAuxPane() {},
+      toggleConversation() {},
+    },
+  };
+})();
+`;
+
+function loadHostPreloadJs() {
+  const candidates = [];
+
+  try {
+    if (typeof import.meta.resolve === "function") {
+      const resolvedUrl = import.meta.resolve("sidecar_sdk");
+      if (resolvedUrl && resolvedUrl.startsWith("file:")) {
+        const sdkDir = path.dirname(fileURLToPath(resolvedUrl));
+        candidates.push(path.join(sdkDir, "preload.js"));
+        candidates.push(path.join(sdkDir, "..", "preload.js"));
+      }
+    }
+  } catch {
+    // Standalone launch outside Antigravity register_loader.js
+  }
+
+  const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (dataDir) {
+    for (let d = dataDir; d !== path.dirname(d); d = path.dirname(d)) {
+      if (path.basename(d) === "sidecar_data") {
+        candidates.push(
+          path.join(path.dirname(d), "lib", "node_modules", "sidecar_sdk", "preload.js"),
+        );
+        break;
+      }
+    }
+  }
+
+  candidates.push(
+    path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "preload.js"),
+  );
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return fs.readFileSync(candidate, "utf8");
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return FALLBACK_PRELOAD_JS;
+}
+
+const PRELOAD_JS = loadHostPreloadJs();
+
+const STATIC_ASSETS = new Map([
+  ["/", { file: "index.html", type: "text/html; charset=utf-8" }],
+  ["/index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
+  ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
+  ["/graph.js", { file: "graph.js", type: "application/javascript; charset=utf-8" }],
+  ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
+]);
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function validateToken(req, url) {
+  if (!UI_TOKEN) return true;
+  const provided = req.headers["x-sidecar-token"] || url.searchParams.get("token");
+  return provided === UI_TOKEN;
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function readRequestBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let overflow = false;
+    let settled = false;
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        overflow = true;
+        chunks.length = 0;
+        if (totalBytes > HARD_BODY_CAP_BYTES) {
+          settled = true;
+          reject(new HttpError(413, "Request body too large"));
+          req.destroy();
+        }
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (overflow) {
+        reject(new HttpError(413, "Request body too large"));
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+async function readJsonBody(req, { required = false } = {}) {
+  const raw = await readRequestBody(req);
+  if (!raw || !raw.trim()) {
+    if (required) {
+      throw new HttpError(400, "JSON body is required");
+    }
+    return {};
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "Invalid JSON body");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "Request body must be a JSON object");
+  }
+  return parsed;
+}
+
+function decodeRunIdParam(rawParam) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawParam);
+  } catch {
+    throw new HttpError(400, "Invalid runId");
+  }
+  if (!isValidRunId(decoded)) {
+    throw new HttpError(400, "Invalid runId");
+  }
+  return decoded;
+}
+
+function findTreeNode(nodes, targetRunId) {
+  for (const node of nodes || []) {
+    if (node.runId === targetRunId) return node;
+    const found = findTreeNode(node.children, targetRunId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function buildRunsPayload(limit = 200) {
+  const runsDir = getRunsDir();
+  const data = listRunsTree({ limit, reconcileStale: true, runsDir });
+  return {
+    runs: data.runs,
+    roots: data.roots,
+    tree: data.tree,
+    summary: data.summary,
+    runsDir,
+    updatedAt: Date.now(),
+  };
+}
+
+function runsSignature(payload) {
+  return payload.runs
+    .map((r) => {
+      const childLen = Array.isArray(r.childRunIds) ? r.childRunIds.length : 0;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.lastEvent || ""}`;
+    })
+    .join("|");
+}
+
+function mapFollowUpErrorStatus(err) {
+  if (err instanceof HttpError) return err.status;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/^Run not found:/i.test(msg)) return 404;
+  if (/currently (running|starting)/i.test(msg)) return 409;
+  return 400;
+}
+
+// ---------------------------------------------------------------------------
+// SSE live broadcast with recursive fs.watch + signature fallback
+// ---------------------------------------------------------------------------
+const sseClients = new Map();
+let fsWatcher = null;
+let broadcastTimer = null;
+let changeEpoch = 0;
+
+function writeSseEvent(res, eventName, dataObj) {
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function broadcastSnapshot({ force = false } = {}) {
+  if (sseClients.size === 0) return;
+  const payload = buildRunsPayload();
+  const sig = `${changeEpoch}#${runsSignature(payload)}`;
+  for (const [client, clientSig] of [...sseClients.entries()]) {
+    if (!force && sig === clientSig) continue;
+    const ok = writeSseEvent(client, "runs", { ...payload, epoch: changeEpoch });
+    if (ok) {
+      sseClients.set(client, sig);
+    } else {
+      sseClients.delete(client);
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function scheduleBroadcast(bumpEpoch = false) {
+  if (bumpEpoch) changeEpoch += 1;
+  if (sseClients.size === 0) return;
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    broadcastSnapshot({ force: bumpEpoch });
+  }, 120);
+  broadcastTimer.unref();
+}
+
+function startRunsWatcher() {
+  ensureDirs();
+  const runsDir = getRunsDir();
+  try {
+    fsWatcher = fs.watch(runsDir, { recursive: true }, () => {
+      scheduleBroadcast(true);
+    });
+    fsWatcher.on("error", () => {
+      // Periodic timer below keeps clients synchronized if fs.watch errors.
+    });
+  } catch {
+    fsWatcher = null;
+  }
+}
+
+const pollFallbackTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  broadcastSnapshot({ force: false });
+}, 1500);
+pollFallbackTimer.unref();
+
+const keepaliveTimer = setInterval(() => {
+  for (const client of [...sseClients.keys()]) {
+    try {
+      client.write(": keepalive\n\n");
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}, 20000);
+keepaliveTimer.unref();
+
+// ---------------------------------------------------------------------------
+// HTTP Server
+// ---------------------------------------------------------------------------
+const server = http.createServer(async (req, res) => {
+  const host = req.headers.host || `${BIND_HOST}`;
+  let url;
+  try {
+    url = new URL(req.url || "/", `http://${host}`);
+  } catch {
+    sendJson(res, 400, { ok: false, error: "Bad request URL" });
+    return;
+  }
+
+  const pathname = url.pathname;
+  const method = (req.method || "GET").toUpperCase();
+
+  if (method !== "GET" && method !== "HEAD" && !validateToken(req, url)) {
+    sendJson(res, 401, { ok: false, error: "unauthorized" });
+    return;
+  }
+
+  // Host preload.js endpoint
+  if (method === "GET" && pathname === "/preload.js") {
+    res.writeHead(200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(PRELOAD_JS);
+    return;
+  }
+
+  // Static frontend assets
+  if (method === "GET" && STATIC_ASSETS.has(pathname)) {
+    const { file, type } = STATIC_ASSETS.get(pathname);
+    try {
+      const content = fs.readFileSync(path.join(__dirname, file), "utf8");
+      res.writeHead(200, {
+        "Content-Type": type,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(content);
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "Failed to read asset" });
+    }
+    return;
+  }
+
+  // Compatibility stub for preload.js eager conversation metadata lookup
+  if (method === "POST" && pathname === "/_sidecar/get-conversation-metadata") {
+    try {
+      await readRequestBody(req);
+    } catch {
+      // ignore
+    }
+    sendJson(res, 200, {});
+    return;
+  }
+
+  // GET /api/capabilities
+  if (method === "GET" && pathname === "/api/capabilities") {
+    const claude = findClaudeBin(process.env);
+    const codex = findCodexBin(process.env);
+    sendJson(res, 200, {
+      platform: process.platform,
+      defaultCwd: process.cwd(),
+      runsDir: getRunsDir(),
+      version: PKG_VERSION,
+      claude: {
+        available: Boolean(claude),
+        bin: claude?.bin || null,
+        source: claude?.source || null,
+      },
+      codex: {
+        available: Boolean(codex),
+        bin: codex?.bin || null,
+        source: codex?.source || null,
+      },
+      maxDelegationDepth: getMaxDelegationDepth(process.env),
+      modes: ["readonly", "write", "review"],
+      efforts: ["low", "medium", "high", "xhigh"],
+    });
+    return;
+  }
+
+  // GET /api/runs
+  if (method === "GET" && pathname === "/api/runs") {
+    const rawLimit = url.searchParams.get("limit");
+    let limit = 200;
+    if (rawLimit !== null && rawLimit !== "") {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        limit = Math.min(parsed, 1000);
+      }
+    }
+    sendJson(res, 200, buildRunsPayload(limit));
+    return;
+  }
+
+  // GET /api/events (SSE)
+  if (method === "GET" && pathname === "/api/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.write("retry: 2000\n\n");
+    const initial = buildRunsPayload();
+    const initialSig = `${changeEpoch}#${runsSignature(initial)}`;
+    sseClients.set(res, initialSig);
+    writeSseEvent(res, "runs", { ...initial, epoch: changeEpoch });
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      sseClients.delete(res);
+    };
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+    return;
+  }
+
+  // POST /api/runs/spawn
+  if (method === "POST" && pathname === "/api/runs/spawn") {
+    try {
+      const body = await readJsonBody(req, { required: true });
+
+      let parentRunId = "";
+      if (body.parentRunId !== undefined && body.parentRunId !== null && String(body.parentRunId).trim() !== "") {
+        const candidate = String(body.parentRunId).trim();
+        if (!isValidRunId(candidate)) {
+          throw new HttpError(400, "Invalid parentRunId");
+        }
+        parentRunId = candidate;
+      }
+
+      if (body.cwd !== undefined && body.cwd !== null && typeof body.cwd !== "string") {
+        throw new HttpError(400, "Invalid cwd");
+      }
+      if (body.prompt !== undefined && body.prompt !== null && typeof body.prompt !== "string") {
+        throw new HttpError(400, "Invalid prompt");
+      }
+      if (body.mode !== undefined && body.mode !== null && typeof body.mode !== "string") {
+        throw new HttpError(400, "Invalid mode");
+      }
+      if (body.model !== undefined && body.model !== null && typeof body.model !== "string") {
+        throw new HttpError(400, "Invalid model");
+      }
+      if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
+        throw new HttpError(400, "Invalid effort");
+      }
+
+      const resolvedCaller =
+        typeof body.caller === "string" && body.caller.trim()
+          ? body.caller.trim()
+          : "panel";
+
+      const bypassDepthGuard =
+        body.bypassDepthGuard !== undefined
+          ? Boolean(body.bypassDepthGuard)
+          : resolvedCaller === "panel" && !parentRunId;
+
+      const spawned = await spawnRun({
+        agent: body.agent,
+        prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+        cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined,
+        mode: typeof body.mode === "string" ? body.mode : undefined,
+        model: typeof body.model === "string" ? body.model : undefined,
+        effort: typeof body.effort === "string" ? body.effort : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        timeoutSec: body.timeoutSec,
+        dangerFullAccess: Boolean(body.dangerFullAccess),
+        parentRunId: parentRunId || undefined,
+        caller: resolvedCaller,
+        bypassDepthGuard,
+        injectMcp: body.injectMcp !== false,
+        wait: false,
+      });
+
+      spawned.promise
+        .catch((err) => {
+          console.error("[sidecar] spawnRun error:", err);
+        })
+        .finally(() => {
+          changeEpoch += 1;
+          broadcastSnapshot({ force: true });
+        });
+
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      sendJson(res, 201, { ok: true, run: spawned.meta });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 400;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/clear
+  if (method === "POST" && pathname === "/api/runs/clear") {
+    try {
+      await readJsonBody(req, { required: false });
+      const removed = clearFinishedRuns({ runsDir: getRunsDir() });
+      const payload = buildRunsPayload();
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      sendJson(res, 200, { ok: true, removed, ...payload });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/:runId/followup
+  const followUpMatch = pathname.match(/^\/api\/runs\/([^/]+)\/followup$/);
+  if (method === "POST" && followUpMatch) {
+    try {
+      const runId = decodeRunIdParam(followUpMatch[1]);
+      const body = await readJsonBody(req, { required: true });
+      if (body.prompt !== undefined && body.prompt !== null && typeof body.prompt !== "string") {
+        throw new HttpError(400, "Invalid prompt");
+      }
+      if (body.mode !== undefined && body.mode !== null && typeof body.mode !== "string") {
+        throw new HttpError(400, "Invalid mode");
+      }
+      if (body.model !== undefined && body.model !== null && typeof body.model !== "string") {
+        throw new HttpError(400, "Invalid model");
+      }
+      if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
+        throw new HttpError(400, "Invalid effort");
+      }
+      const resolvedCaller =
+        typeof body.caller === "string" && body.caller.trim()
+          ? body.caller.trim()
+          : "panel";
+
+      const spawned = await followUpRun(runId, {
+        prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+        mode: typeof body.mode === "string" ? body.mode : undefined,
+        model: typeof body.model === "string" ? body.model : undefined,
+        effort: typeof body.effort === "string" ? body.effort : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        timeoutSec: body.timeoutSec,
+        dangerFullAccess: body.dangerFullAccess,
+        caller: resolvedCaller,
+        wait: false,
+      });
+
+      spawned.promise
+        .catch((err) => {
+          console.error("[sidecar] followUpRun error:", err);
+        })
+        .finally(() => {
+          changeEpoch += 1;
+          broadcastSnapshot({ force: true });
+        });
+
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      sendJson(res, 201, { ok: true, run: spawned.meta });
+    } catch (err) {
+      const status = mapFollowUpErrorStatus(err);
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/:runId/kill
+  const killMatch = pathname.match(/^\/api\/runs\/([^/]+)\/kill$/);
+  if (method === "POST" && killMatch) {
+    try {
+      const runId = decodeRunIdParam(killMatch[1]);
+      const body = await readJsonBody(req, { required: false });
+      const result = killRun(runId, {
+        cascade: Boolean(body.cascade),
+        runsDir: getRunsDir(),
+      });
+      if (!result.ok && result.reason === "Run not found") {
+        sendJson(res, 404, { ok: false, error: result.reason });
+        return;
+      }
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      const payload = buildRunsPayload();
+      sendJson(res, result.ok ? 200 : 500, { ...result, ...payload });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // GET /api/runs/:runId
+  const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+  if (method === "GET" && runMatch) {
+    let runId;
+    try {
+      runId = decodeRunIdParam(runMatch[1]);
+    } catch (err) {
+      sendJson(res, err instanceof HttpError ? err.status : 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid runId",
+      });
+      return;
+    }
+
+    const runsDir = getRunsDir();
+    const run = readRun(runId, { reconcileStale: true, runsDir });
+    if (!run) {
+      sendJson(res, 404, { ok: false, error: "Run not found" });
+      return;
+    }
+
+    const requestedMax = Number.parseInt(url.searchParams.get("maxEvents") || "1000", 10);
+    const maxEvents = Number.isFinite(requestedMax) && requestedMax > 0
+      ? Math.min(requestedMax, 3000)
+      : 1000;
+    const events = readRunEvents(runId, { maxEvents, runsDir });
+    const totalEvents = Math.max(events.length, countRunEvents(runId, { runsDir }));
+
+    const parent = run.parentRunId
+      ? readRun(run.parentRunId, { reconcileStale: false, runsDir })
+      : null;
+    const fullTree = listRunsTree({ limit: 0, reconcileStale: false, runsDir });
+    const treeNode = findTreeNode(fullTree.tree, runId);
+    const children = treeNode ? treeNode.children.map((n) => n.run) : [];
+
+    sendJson(res, 200, {
+      run,
+      events,
+      totalEvents,
+      parent,
+      children,
+      treeNode,
+      updatedAt: Date.now(),
+    });
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: "Not found" });
+});
+
+function resolvePort() {
+  const raw =
+    process.env.ANTIGRAVITY_SIDECAR_WEB_PORT ??
+    process.env.EXTERNAL_SWARM_PORT ??
+    process.env.PORT ??
+    "0";
+  const parsed = Number.parseInt(String(raw), 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+startRunsWatcher();
+
+const listenPort = resolvePort();
+server.listen(listenPort, BIND_HOST, () => {
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : listenPort;
+  // Exact readiness line expected by Antigravity sidecar logs & lifecycle checks.
+  console.log(`[sidecar] listening on ${BIND_HOST}:${actualPort}`);
+});
+
+function shutdown() {
+  clearInterval(pollFallbackTimer);
+  clearInterval(keepaliveTimer);
+  if (broadcastTimer) clearTimeout(broadcastTimer);
+  if (fsWatcher) {
+    try {
+      fsWatcher.close();
+    } catch {
+      // ignore
+    }
+  }
+  for (const client of sseClients.keys()) {
+    try {
+      client.end();
+    } catch {
+      // ignore
+    }
+  }
+  sseClients.clear();
+  const forceExit = setTimeout(() => process.exit(0), 1500);
+  forceExit.unref();
+  server.close(() => process.exit(0));
+}
+
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);

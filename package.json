@@ -1,0 +1,27 @@
+{
+  "name": "external-swarm",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained cross-platform Antigravity plugin for orchestrating and monitoring Claude Code and Codex subagents",
+  "homepage": "https://github.com/teasunning0721/swarm-claude-codex#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/teasunning0721/swarm-claude-codex.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "external-swarm": "./scripts/delegate.mjs",
+    "external-swarm-delegate": "./scripts/delegate.mjs",
+    "external-swarm-setup": "./scripts/setup.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/unit/*.test.mjs tests/integration/bridge-setup.test.mjs",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:integration": "node --test tests/integration/*.test.mjs",
+    "setup": "node scripts/setup.mjs",
+    "verify": "node scripts/setup.mjs --verify"
+  }
+}

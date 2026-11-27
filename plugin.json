@@ -1,0 +1,13 @@
+{
+  "name": "external-swarm",
+  "displayName": "External Swarm",
+  "description": "Cross-platform Antigravity plugin and MCP bridge enabling Antigravity, Claude Code, and Codex CLIs to invoke one another as subagents with live multi-level task trees, interactive graph/timeline inspection, follow-ups, and process-tree controls.",
+  "version": "2.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Delegate a read-only architecture review to Codex and inspect the live task tree in External Swarm",
+    "Run Claude Code and Codex in parallel for a cross-model review and synthesize both findings",
+    "Ask Claude Code to delegate a verification subtask to Codex via external_swarm_spawn and watch the parent-child tree",
+    "Inspect recent External Swarm runs, send a follow-up to an active session, or terminate a running tree"
+  ]
+}

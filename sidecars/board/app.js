@@ -1,0 +1,2254 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const ACTIVE_STATUSES = new Set(["running", "starting"]);
+  const VALID_TABS = new Set(["overview", "tree", "graph", "raw"]);
+  const POLL_FALLBACK_MS = 1500;
+  const MAX_DETAIL_EVENTS = 1500;
+  const SHIMMER_CYCLE_MS = 1900;
+
+  function resolveInitialTab() {
+    try {
+      const t = new URLSearchParams(window.location.search).get("tab");
+      if (t && VALID_TABS.has(t)) return t;
+    } catch {
+      // ignore
+    }
+    return "overview";
+  }
+
+  const state = {
+    view: "board", // "board" | "detail"
+    activeTab: resolveInitialTab(),
+    runs: [],
+    runsById: new Map(),
+    tree: [],
+    roots: [],
+    runsDir: "",
+    summary: { running: 0, done: 0, failed: 0, total: 0 },
+    statusFilter: "all", // "all" | "running" | "done" | "failed"
+    search: "",
+    collapsedNodes: new Set(),
+    selectedRunId: null,
+    detailRun: null,
+    detailParent: null,
+    detailChildren: [],
+    detailTreeNode: null,
+    detailEvents: [],
+    detailTotalEvents: 0,
+    detailEventFilter: "all", // "all" | "think" | "tool" | "text" | "warn" | "child_spawn"
+    renderedFilteredSigs: [],
+    renderedFilter: "all",
+    autoFollow: true,
+    expandedEvents: new Set(),
+    detailKey: "",
+    boardKey: "",
+    treeKey: "",
+    sseConnected: false,
+    lastOk: 0,
+    capabilities: null,
+    workspaceUris: [],
+    spawnModalOpen: false,
+    graph: {
+      selectedRootId: "all",
+      zoom: 1,
+      replayIdx: null, // null = live
+      playing: false,
+      timer: null,
+      steps: [],
+    },
+    raw: {
+      runId: "all",
+      kind: "meta", // "meta" | "events"
+      cache: new Map(), // runId -> { run, events, updatedAt }
+    },
+  };
+
+  // -------------------------------------------------------------------------
+  // Host theme luminance detection (matches native Swarm Board)
+  // -------------------------------------------------------------------------
+  function syncScheme() {
+    const probe = document.createElement("span");
+    probe.style.cssText = "position:absolute;visibility:hidden;color:var(--background, #f7f7f8)";
+    document.documentElement.appendChild(probe);
+    const computed = getComputedStyle(probe).color;
+    probe.remove();
+    const nums = (computed.match(/[\d.]+/g) || []).map(Number);
+    if (nums.length < 3) return;
+    const scale = computed.startsWith("color(") ? 1 : 255;
+    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const theme = lum < 0.5 ? "dark" : "light";
+    if (document.documentElement.dataset.theme !== theme) {
+      document.documentElement.dataset.theme = theme;
+    }
+  }
+  syncScheme();
+  new MutationObserver(syncScheme).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["style"],
+  });
+
+  // Track sticky header height for sticky sub-toolbar
+  const boardEl = $("view-board");
+  const boardHeaderEl = boardEl?.querySelector(".header");
+  if (typeof ResizeObserver !== "undefined" && boardEl && boardHeaderEl) {
+    const updateHeaderHeight = () => {
+      boardEl.style.setProperty("--header-h", `${Math.round(boardHeaderEl.getBoundingClientRect().height)}px`);
+    };
+    updateHeaderHeight();
+    new ResizeObserver(updateHeaderHeight).observe(boardHeaderEl);
+  }
+
+  // -------------------------------------------------------------------------
+  // Network & Path helpers
+  // -------------------------------------------------------------------------
+  async function apiFetch(url, options = {}) {
+    const fetcher = window.sidecar?.fetch
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : fetch;
+    const res = await fetcher(url, options);
+    if (!res.ok) {
+      let msg = `${res.status}`;
+      try {
+        const body = await res.json();
+        if (body?.error || body?.reason) msg = body.error || body.reason;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  function uriToFsPath(uri) {
+    const raw = String(uri || "").trim();
+    if (!raw) return "";
+    if (!raw.startsWith("file://")) return raw;
+    try {
+      const u = new URL(raw);
+      let p = decodeURIComponent(u.pathname || "");
+      if (/^\/[A-Za-z]:\//.test(p)) {
+        p = p.slice(1).replace(/\//g, "\\");
+      }
+      return p;
+    } catch {
+      return raw.replace(/^file:\/\//i, "");
+    }
+  }
+
+  function resolveDefaultCwd() {
+    if (Array.isArray(state.workspaceUris) && state.workspaceUris.length > 0) {
+      const p = uriToFsPath(state.workspaceUris[0]);
+      if (p) return p;
+    }
+    if (state.detailRun?.cwd) return state.detailRun.cwd;
+    const recentWithCwd = state.runs.find((r) => r.cwd);
+    if (recentWithCwd?.cwd) return recentWithCwd.cwd;
+    return state.capabilities?.defaultCwd || "";
+  }
+
+  // -------------------------------------------------------------------------
+  // Formatting & safe HTML helpers
+  // -------------------------------------------------------------------------
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[c]);
+
+  function finiteNumOrEmpty(val) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return "";
+    const n = Number(val);
+    return Number.isFinite(n) ? String(n) : "";
+  }
+
+  function finiteNumOrZero(val) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return 0;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function shimmerStyle() {
+    return `style="animation-delay:-${Date.now() % SHIMMER_CYCLE_MS}ms"`;
+  }
+
+  const timeFormat = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const shortClockFormat = new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const dateClockFormat = new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const fullFormat = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  });
+
+  function isSameDay(a, b) {
+    return (
+      a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate()
+    );
+  }
+
+  function fmtTs(ms) {
+    if (!Number.isFinite(ms)) return "";
+    return timeFormat.format(new Date(ms));
+  }
+
+  function fmtStarted(ms) {
+    if (!Number.isFinite(ms)) return "";
+    const d = new Date(ms);
+    return (isSameDay(d, new Date()) ? shortClockFormat : dateClockFormat).format(d);
+  }
+
+  function fmtFull(ms) {
+    if (!Number.isFinite(ms)) return "";
+    return fullFormat.format(new Date(ms));
+  }
+
+  function fmtDuration(ms) {
+    const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
+    if (totalSec < 60) return `${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${String(remMins).padStart(2, "0")}m`;
+  }
+
+  function runElapsedMs(run) {
+    if (!run) return 0;
+    const startedAt = Number(run.startedAt);
+    const finishedAt = Number(run.finishedAt);
+    if (ACTIVE_STATUSES.has(run.status) && Number.isFinite(startedAt) && startedAt > 0) {
+      return Math.max(0, Date.now() - startedAt);
+    }
+    if (Number.isFinite(run.durationMs) && run.durationMs > 0) return run.durationMs;
+    if (Number.isFinite(finishedAt) && Number.isFinite(startedAt) && finishedAt > 0 && startedAt > 0) {
+      return Math.max(0, finishedAt - startedAt);
+    }
+    return 0;
+  }
+
+  function fmtTokens(n) {
+    if (!Number.isFinite(n)) return "0";
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+    return String(n);
+  }
+
+  function fmtUsageBrief(usage) {
+    if (!usage) return "";
+    const inTok = usage.inputTokens ?? 0;
+    const outTok = usage.outputTokens ?? 0;
+    return `${fmtTokens(inTok)} in · ${fmtTokens(outTok)} out`;
+  }
+
+  function fmtUsageDetail(usage) {
+    if (!usage) return "—";
+    const parts = [`${fmtTokens(usage.inputTokens ?? 0)} in`];
+    if (usage.cachedInputTokens) parts.push(`${fmtTokens(usage.cachedInputTokens)} cached`);
+    parts.push(`${fmtTokens(usage.outputTokens ?? 0)} out`);
+    if (usage.reasoningTokens) parts.push(`${fmtTokens(usage.reasoningTokens)} reason`);
+    return parts.join(" · ");
+  }
+
+  function fmtCost(costUsd) {
+    if (typeof costUsd !== "number" || !Number.isFinite(costUsd)) return "";
+    return costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(3)}`;
+  }
+
+  function statusCategory(status) {
+    if (ACTIVE_STATUSES.has(status)) return "running";
+    if (status === "done") return "done";
+    return "failed";
+  }
+
+  function statusLabel(status) {
+    const map = {
+      starting: "Starting",
+      running: "Running",
+      done: "Done",
+      failed: "Failed",
+      timeout: "Timed Out",
+      killed: "Killed",
+      interrupted: "Interrupted",
+    };
+    return map[status] || status || "Unknown";
+  }
+
+  function callerLabel(caller) {
+    const c = String(caller || "cli").trim().toLowerCase();
+    if (c === "antigravity") return "Antigravity";
+    if (c === "claude") return "Claude";
+    if (c === "codex") return "Codex";
+    if (c === "panel") return "Panel";
+    if (c === "mcp") return "MCP";
+    return caller || "CLI";
+  }
+
+  function modelBadgeText(run) {
+    const model = run.resolvedModel || run.model || "default";
+    return run.effort ? `${model} (${run.effort})` : model;
+  }
+
+  function eventFilterBucket(ev) {
+    const kind = ev?.kind || "text";
+    if (kind === "think") return "think";
+    if (kind === "tool") return "tool";
+    if (kind === "text" || kind === "final") return "text";
+    if (kind === "warn" || kind === "error") return "warn";
+    if (kind === "child_spawn") return "child_spawn";
+    return "system";
+  }
+
+  function eventMatchesFilter(ev, filter) {
+    if (filter === "all") return true;
+    return eventFilterBucket(ev) === filter;
+  }
+
+  // Escape-first lightweight Markdown renderer
+  function renderMarkdown(src) {
+    const lines = String(src || "").replace(/\r\n/g, "\n").split("\n");
+    let out = "";
+    let inCode = false;
+    let codeLines = [];
+    let listTag = "";
+    let i = 0;
+
+    const inline = (text) =>
+      esc(text)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:]|$)/g, "$1<em>$2</em>");
+
+    const closeList = () => {
+      if (listTag) {
+        out += `</${listTag}>`;
+        listTag = "";
+      }
+    };
+
+    const isTableSep = (line) =>
+      /^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(line);
+    const splitRow = (line) =>
+      line
+        .trim()
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((c) => c.trim());
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (line.trim().startsWith("```")) {
+        if (inCode) {
+          out += `<pre><code>${esc(codeLines.join("\n"))}</code></pre>`;
+          codeLines = [];
+          inCode = false;
+        } else {
+          closeList();
+          inCode = true;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (inCode) {
+        codeLines.push(line);
+        i += 1;
+        continue;
+      }
+
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        closeList();
+        const headers = splitRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          rows.push(splitRow(lines[i]));
+          i += 1;
+        }
+        out += `<div class="md-table-wrap"><table><thead><tr>${headers
+          .map((h) => `<th>${inline(h)}</th>`)
+          .join("")}</tr></thead><tbody>${rows
+          .map(
+            (r) =>
+              `<tr>${headers
+                .map((_, idx) => `<td>${inline(r[idx] ?? "")}</td>`)
+                .join("")}</tr>`,
+          )
+          .join("")}</tbody></table></div>`;
+        continue;
+      }
+
+      const heading = line.match(/^(#{1,4})\s+(.*)$/);
+      if (heading) {
+        closeList();
+        const lvl = heading[1].length;
+        out += `<h${lvl}>${inline(heading[2])}</h${lvl}>`;
+        i += 1;
+        continue;
+      }
+
+      const ul = line.match(/^\s*[-*]\s+(.*)$/);
+      if (ul) {
+        if (listTag !== "ul") {
+          closeList();
+          out += "<ul>";
+          listTag = "ul";
+        }
+        out += `<li>${inline(ul[1])}</li>`;
+        i += 1;
+        continue;
+      }
+
+      const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (ol) {
+        if (listTag !== "ol") {
+          closeList();
+          out += "<ol>";
+          listTag = "ol";
+        }
+        out += `<li>${inline(ol[1])}</li>`;
+        i += 1;
+        continue;
+      }
+
+      closeList();
+      if (line.trim()) {
+        out += `<p>${inline(line)}</p>`;
+      }
+      i += 1;
+    }
+
+    if (inCode) {
+      out += `<pre><code>${esc(codeLines.join("\n"))}</code></pre>`;
+    }
+    closeList();
+    return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // Toast & Clipboard (with sandboxed iframe textarea fallback)
+  // -------------------------------------------------------------------------
+  let toastTimer = null;
+  function toast(message) {
+    const el = $("toast");
+    el.textContent = message;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  }
+
+  async function copyText(text, label = "Copied") {
+    const str = String(text ?? "");
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(str);
+        toast(label);
+        return;
+      }
+    } catch {
+      // Fall through to textarea fallback
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      toast(ok ? label : "Clipboard unavailable");
+    } catch {
+      toast("Clipboard unavailable");
+    }
+  }
+
+  function updateLiveIndicator() {
+    const pill = $("live-pill");
+    const label = $("live-label");
+    if (state.sseConnected) {
+      pill.classList.remove("stale", "polling");
+      label.textContent = "Live";
+      pill.title = "Real-time SSE stream connected";
+    } else if (Date.now() - state.lastOk <= POLL_FALLBACK_MS * 3) {
+      pill.classList.remove("stale");
+      pill.classList.add("polling");
+      label.textContent = "Live";
+      pill.title = "Auto-refreshing every 1.5s";
+    } else {
+      pill.classList.remove("polling");
+      pill.classList.add("stale");
+      label.textContent = "Reconnecting";
+      pill.title = "Reconnecting to External Swarm sidecar...";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab & View Navigation
+  // -------------------------------------------------------------------------
+  function switchTab(tabName) {
+    if (!VALID_TABS.has(tabName)) return;
+    state.activeTab = tabName;
+
+    document.querySelectorAll(".tabs .tab[data-tab]").forEach((btn) => {
+      const on = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", String(on));
+    });
+
+    for (const name of VALID_TABS) {
+      const panel = $(`tab-${name}`);
+      if (panel) panel.classList.toggle("hidden", name !== tabName);
+    }
+
+    const toolbar = $("board-toolbar");
+    if (toolbar) {
+      toolbar.classList.toggle("hidden", tabName !== "overview" && tabName !== "tree");
+    }
+
+    if (tabName !== "graph") {
+      stopReplayPlayback();
+    }
+
+    renderActiveBoardTab({ force: true });
+  }
+
+  function showBoard() {
+    state.view = "board";
+    state.selectedRunId = null;
+    state.detailRun = null;
+    state.detailParent = null;
+    state.detailChildren = [];
+    state.detailTreeNode = null;
+    state.detailEvents = [];
+    state.detailTotalEvents = 0;
+    state.renderedFilteredSigs = [];
+    state.renderedFilter = "all";
+    state.detailKey = "";
+    state.expandedEvents.clear();
+    $("view-detail").classList.add("hidden");
+    $("view-board").classList.remove("hidden");
+    $("btn-jump-latest").classList.add("hidden");
+    switchTab(state.activeTab);
+  }
+
+  async function openRunDetail(runId) {
+    if (!runId) return;
+    stopReplayPlayback();
+    state.view = "detail";
+    state.selectedRunId = runId;
+    state.detailEventFilter = "all";
+    state.renderedFilteredSigs = [];
+    state.renderedFilter = "all";
+    state.detailKey = "";
+    state.expandedEvents.clear();
+    $("prompt-section").open = false;
+    $("followup-prompt").value = "";
+
+    const cached = state.runsById.get(runId) || state.runs.find((r) => r.runId === runId);
+    const isActive = cached ? ACTIVE_STATUSES.has(cached.status) : true;
+    state.autoFollow = isActive;
+    $("toggle-follow").checked = isActive;
+
+    if (cached) {
+      state.detailRun = cached;
+      state.detailParent = cached.parentRunId ? state.runsById.get(cached.parentRunId) || null : null;
+      state.detailChildren = state.runs.filter((r) => r.parentRunId === runId);
+      state.detailTreeNode = findTreeNodeById(state.tree, runId);
+      renderDetailView(cached);
+    }
+
+    $("view-board").classList.add("hidden");
+    $("view-detail").classList.remove("hidden");
+    window.scrollTo({ top: 0 });
+    await fetchRunDetail(runId, { forceRender: true });
+  }
+
+  function findTreeNodeById(nodes, targetId) {
+    for (const node of nodes || []) {
+      if (node.runId === targetId) return node;
+      const found = findTreeNodeById(node.children, targetId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Filtering helpers
+  // -------------------------------------------------------------------------
+  function runMatchesFilter(run) {
+    if (state.statusFilter !== "all" && statusCategory(run.status) !== state.statusFilter) {
+      return false;
+    }
+    const q = state.search.trim().toLowerCase();
+    if (!q) return true;
+    const haystack = [
+      run.title,
+      run.agent,
+      run.resolvedModel,
+      run.model,
+      run.mode,
+      run.caller,
+      run.lastEvent,
+      run.cwd,
+      run.runId,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(q);
+  }
+
+  function getFilteredRuns() {
+    return state.runs.filter(runMatchesFilter);
+  }
+
+  // -------------------------------------------------------------------------
+  // Overview Tab Rendering
+  // -------------------------------------------------------------------------
+  function renderOverviewMetrics() {
+    const el = $("overview-metrics");
+    if (!el) return;
+    if (state.runs.length === 0) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    let totalTokens = 0;
+    let totalCost = 0;
+    for (const t of state.tree) {
+      totalTokens += Number(t.totalTokens || 0);
+      totalCost += Number(t.totalCostUsd || 0);
+    }
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="ov-metric"><span class="ov-metric-k">Active</span><span class="ov-metric-v">${state.summary.running ?? 0}</span></div>
+      <div class="ov-metric"><span class="ov-metric-k">Call Trees</span><span class="ov-metric-v">${state.tree.length}</span></div>
+      <div class="ov-metric"><span class="ov-metric-k">Tokens</span><span class="ov-metric-v">${esc(fmtTokens(totalTokens))}</span></div>
+      <div class="ov-metric"><span class="ov-metric-k">Est. Cost</span><span class="ov-metric-v">${esc(totalCost > 0 ? fmtCost(totalCost) : "$0.000")}</span></div>
+    `;
+  }
+
+  function renderActiveWorkstreams() {
+    const el = $("overview-active");
+    if (!el) return;
+    const activeRuns = state.runs.filter((r) => ACTIVE_STATUSES.has(r.status));
+    if (activeRuns.length === 0 || state.statusFilter === "done" || state.statusFilter === "failed") {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    const rows = activeRuns.map((run) => {
+      const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
+      const route = `${callerLabel(run.caller)} -> ${String(run.agent || "CLI").toUpperCase()}`;
+      return `
+        <div class="active-row" data-run-id="${esc(run.runId)}" tabindex="0" role="button">
+          <div class="active-row-main">
+            <div class="active-row-top">
+              <span class="st-indicator"><span class="st-spinner"></span></span>
+              <span class="badge badge-agent ${agentClass}">${esc(route)}</span>
+              <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
+              <span class="active-row-title">${esc(run.title || run.runId)}</span>
+            </div>
+            <div class="card-activity animate-shimmer-text" ${shimmerStyle()}>${esc(run.lastEvent || statusLabel(run.status))}</div>
+          </div>
+          <div class="active-row-actions">
+            <span class="live-duration mono" data-started-at="${esc(finiteNumOrEmpty(run.startedAt))}">${fmtDuration(runElapsedMs(run))}</span>
+            <button type="button" class="danger-btn xs" data-kill-id="${esc(run.runId)}">Kill</button>
+          </div>
+        </div>
+      `;
+    });
+    el.innerHTML = `<div class="section-heading">Active Workstreams (${activeRuns.length})</div><div class="active-strip">${rows.join("")}</div>`;
+  }
+
+  function renderRunCardHtml(run) {
+    const active = ACTIVE_STATUSES.has(run.status);
+    const failed = statusCategory(run.status) === "failed";
+    const cardClass = active ? "is-active" : failed ? "is-failed" : "";
+    const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
+    const modeClass = String(run.mode || "").includes("full")
+      ? "danger"
+      : String(run.mode || "").startsWith("write")
+        ? "write"
+        : "";
+    const indicatorHtml = active
+      ? `<span class="st-indicator" title="${esc(statusLabel(run.status))}"><span class="st-spinner"></span></span>`
+      : `<span class="st-indicator" title="${esc(statusLabel(run.status))}"><span class="st-dot ${esc(run.status)}"></span></span>`;
+    const durationHtml = active
+      ? `<span class="live-duration" data-started-at="${esc(finiteNumOrEmpty(run.startedAt))}">${fmtDuration(runElapsedMs(run))}</span>`
+      : `<span>${fmtDuration(runElapsedMs(run))}</span>`;
+    const usageText = fmtUsageBrief(run.usage);
+    const costText = fmtCost(run.costUsd);
+    const childCount = Array.isArray(run.childRunIds) ? run.childRunIds.length : 0;
+
+    const metrics = [
+      `<span class="metric-item"><strong>${esc(finiteNumOrZero(run.toolCount))}</strong> tools</span>`,
+      `<span class="metric-item"><strong>${esc(finiteNumOrZero(run.eventCount))}</strong> events</span>`,
+    ];
+    if (childCount > 0) {
+      metrics.push(`<span class="metric-item"><strong>${childCount}</strong> child${childCount === 1 ? "" : "ren"}</span>`);
+    }
+    if (usageText) {
+      metrics.push(`<span class="metric-item" title="${esc(fmtUsageDetail(run.usage))}">${esc(usageText)}</span>`);
+    }
+    if (costText) {
+      metrics.push(`<span class="metric-item"><strong>${esc(costText)}</strong></span>`);
+    }
+    if (run.startedAt) {
+      metrics.push(`<span class="metric-item" title="Started ${esc(fmtFull(run.startedAt))}">${esc(fmtStarted(run.startedAt))}</span>`);
+    }
+
+    const killBtn = active
+      ? `<button type="button" class="danger-btn xs card-kill" data-kill-id="${esc(run.runId)}" title="Kill running subagent">Kill</button>`
+      : "";
+
+    const shimmerCls = active ? "animate-shimmer-text" : "";
+    const shimmerAttr = active ? shimmerStyle() : "";
+
+    return `
+      <article class="run-card ${cardClass}" role="listitem" tabindex="0" data-run-id="${esc(run.runId)}">
+        <div class="card-top">
+          <div class="card-badges">
+            ${indicatorHtml}
+            <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
+            <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
+            <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
+            ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
+            ${finiteNumOrZero(run.depth) > 0 ? `<span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>` : ""}
+          </div>
+          <div class="card-right">
+            ${durationHtml}
+            <svg class="icon card-chevron" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 3.5 10.5 8 6 12.5"/>
+            </svg>
+          </div>
+        </div>
+        <h2 class="card-title">${esc(run.title || run.runId)}</h2>
+        <div class="card-activity ${shimmerCls}" ${shimmerAttr} title="${esc(run.lastEvent || "")}">${esc(run.lastEvent || statusLabel(run.status))}</div>
+        <div class="card-foot">
+          <div class="card-metrics">${metrics.join("")}</div>
+          ${killBtn}
+        </div>
+      </article>
+    `;
+  }
+
+  function renderHeaderCountsAndButtons() {
+    const s = state.summary;
+    $("count-total").textContent = String(s.total ?? 0);
+    $("count-running").textContent = String(s.running ?? 0);
+    $("count-done").textContent = String(s.done ?? 0);
+    $("count-failed").textContent = String(s.failed ?? 0);
+
+    const finishedCount = (s.done ?? 0) + (s.failed ?? 0);
+    const clearBtn = $("btn-clear");
+    clearBtn.disabled = finishedCount === 0;
+    clearBtn.title =
+      finishedCount > 0
+        ? `Clear ${finishedCount} finished run${finishedCount === 1 ? "" : "s"}`
+        : "No finished runs to clear";
+
+    document.querySelectorAll(".stat-pill").forEach((btn) => {
+      const isSelected = btn.dataset.filter === state.statusFilter;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-pressed", String(isSelected));
+    });
+  }
+
+  function renderOverview({ force = false } = {}) {
+    const visible = getFilteredRuns();
+    const sig =
+      `${state.statusFilter}|${state.search}|` +
+      visible
+        .map((r) => `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.lastEvent}:${(r.childRunIds || []).length}`)
+        .join(";");
+
+    if (!force && sig === state.boardKey) return;
+    state.boardKey = sig;
+
+    renderOverviewMetrics();
+    renderActiveWorkstreams();
+
+    const listEl = $("runs-list");
+    const emptyEl = $("empty-state");
+
+    if (visible.length === 0) {
+      listEl.innerHTML = "";
+      emptyEl.classList.remove("hidden");
+      if (state.runs.length === 0) {
+        $("empty-title").textContent = "No external subagents yet";
+        $("empty-body").innerHTML =
+          "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.";
+      } else {
+        $("empty-title").textContent = "No matching subagents";
+        $("empty-body").textContent = "Try clearing the search query or switching status filter.";
+      }
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    listEl.innerHTML = visible.map(renderRunCardHtml).join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // Tree Tab Rendering
+  // -------------------------------------------------------------------------
+  function nodeOrDescendantMatches(node) {
+    if (runMatchesFilter(node.run)) return true;
+    return (node.children || []).some(nodeOrDescendantMatches);
+  }
+
+  function renderTreeNodeHtml(node, depth = 0) {
+    if (!nodeOrDescendantMatches(node)) return "";
+    const r = node.run;
+    const active = ACTIVE_STATUSES.has(r.status);
+    const failed = statusCategory(r.status) === "failed";
+    const cardClass = active ? "is-active" : failed ? "is-failed" : "";
+    const agentClass = r.agent === "codex" ? "codex" : r.agent === "claude" ? "claude" : "";
+    const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+    const isCollapsed = state.collapsedNodes.has(r.runId);
+    const hasActiveSubtree = active || (node.activeDescendantCount || 0) > 0;
+
+    const toggleHtml = hasChildren
+      ? `<button type="button" class="tree-toggle" data-tree-toggle="${esc(r.runId)}" aria-expanded="${String(!isCollapsed)}" title="${isCollapsed ? "Expand children" : "Collapse children"}">
+           <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+         </button>`
+      : `<span class="tree-leaf-spacer" aria-hidden="true"></span>`;
+
+    const indicatorHtml = active
+      ? `<span class="st-indicator"><span class="st-spinner"></span></span>`
+      : `<span class="st-indicator"><span class="st-dot ${esc(r.status)}"></span></span>`;
+
+    const rollupParts = [`${fmtDuration(runElapsedMs(r))}`];
+    if (node.descendantCount > 0) {
+      rollupParts.push(`${node.descendantCount} desc`);
+    }
+    if (node.totalTokens > 0) {
+      rollupParts.push(`${fmtTokens(node.totalTokens)} tok`);
+    }
+    if (node.totalCostUsd > 0) {
+      rollupParts.push(fmtCost(node.totalCostUsd));
+    }
+
+    const actions = [
+      `<button type="button" class="ghost-btn xs" data-inspect-id="${esc(r.runId)}">Inspect</button>`,
+      `<button type="button" class="ghost-btn xs" data-spawn-parent="${esc(r.runId)}">+ Child</button>`,
+    ];
+    if (!active && r.sessionId) {
+      actions.push(`<button type="button" class="ghost-btn xs" data-followup-id="${esc(r.runId)}">Follow-up</button>`);
+    }
+    if (active) {
+      actions.push(`<button type="button" class="danger-btn xs" data-kill-id="${esc(r.runId)}">Kill</button>`);
+    }
+    if (hasChildren && hasActiveSubtree) {
+      actions.push(`<button type="button" class="danger-btn xs" data-kill-tree-id="${esc(r.runId)}">Kill Tree</button>`);
+    }
+
+    const childrenHtml =
+      hasChildren && !isCollapsed
+        ? `<div class="tree-children" role="group">${node.children.map((c) => renderTreeNodeHtml(c, depth + 1)).join("")}</div>`
+        : "";
+
+    const shimmerCls = active ? "animate-shimmer-text" : "";
+    const shimmerAttr = active ? shimmerStyle() : "";
+
+    return `
+      <div class="tree-node" role="treeitem" aria-expanded="${hasChildren ? String(!isCollapsed) : "false"}" data-tree-run-id="${esc(r.runId)}">
+        <div class="tree-card ${cardClass}" tabindex="0" data-run-id="${esc(r.runId)}">
+          <div class="tree-card-head">
+            <div class="tree-card-left">
+              ${toggleHtml}
+              ${indicatorHtml}
+              <span class="badge badge-depth">D${esc(finiteNumOrZero(r.depth ?? depth))}</span>
+              <span class="badge badge-agent ${agentClass}">${esc(String(r.agent || "CLI").toUpperCase())}</span>
+              ${r.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(r.caller))}</span>` : ""}
+              <span class="badge badge-mode">${esc(r.mode || "readonly")}</span>
+            </div>
+            <span class="card-right">${esc(rollupParts.join(" · "))}</span>
+          </div>
+          <div class="card-title">${esc(r.title || r.runId)}</div>
+          <div class="card-activity ${shimmerCls}" ${shimmerAttr}>${esc(r.lastEvent || statusLabel(r.status))}</div>
+          <div class="card-foot">
+            <span class="mono">${esc(r.runId)}</span>
+            <div class="tree-actions">${actions.join("")}</div>
+          </div>
+        </div>
+        ${childrenHtml}
+      </div>
+    `;
+  }
+
+  function renderTree({ force = false } = {}) {
+    const visibleRoots = state.tree.filter(nodeOrDescendantMatches);
+    const collapsedSig = [...state.collapsedNodes].sort().join(",");
+    const sig = `${state.statusFilter}|${state.search}|${collapsedSig}|` +
+      state.runs.map((r) => `${r.runId}:${r.status}:${r.updatedAt}:${r.lastEvent}:${(r.childRunIds || []).length}`).join(";");
+
+    if (!force && sig === state.treeKey) return;
+    state.treeKey = sig;
+
+    $("tree-summary-label").textContent = `${visibleRoots.length} call tree${visibleRoots.length === 1 ? "" : "s"} · ${state.runs.length} total run${state.runs.length === 1 ? "" : "s"}`;
+
+    const listEl = $("tree-list");
+    const emptyEl = $("tree-empty");
+
+    if (visibleRoots.length === 0) {
+      listEl.innerHTML = "";
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    listEl.innerHTML = visibleRoots.map((node) => renderTreeNodeHtml(node, 0)).join("");
+  }
+
+  // -------------------------------------------------------------------------
+  // Graph & Replay Tab Rendering
+  // -------------------------------------------------------------------------
+  function syncGraphRootOptions() {
+    const sel = $("graph-root-select");
+    if (!sel) return;
+    const prev = state.graph.selectedRootId || "all";
+    const opts = [`<option value="all">All call trees (${state.tree.length})</option>`];
+    for (const root of state.tree) {
+      const r = root.run;
+      const desc = root.descendantCount > 0 ? ` (${1 + root.descendantCount} nodes)` : "";
+      opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)}${esc(desc)}</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (prev === "all" || state.tree.some((n) => n.runId === prev)) {
+      sel.value = prev;
+      state.graph.selectedRootId = prev;
+    } else {
+      sel.value = "all";
+      state.graph.selectedRootId = "all";
+    }
+  }
+
+  function stopReplayPlayback() {
+    state.graph.playing = false;
+    if (state.graph.timer) {
+      clearInterval(state.graph.timer);
+      state.graph.timer = null;
+    }
+    updateReplayButtons();
+  }
+
+  function updateReplayButtons() {
+    const playBtn = $("replay-play");
+    const liveBtn = $("replay-live");
+    const slider = $("replay-slider");
+    const total = state.graph.steps.length;
+    const isLive = state.graph.replayIdx === null;
+
+    if (liveBtn) {
+      liveBtn.classList.toggle("on", isLive);
+    }
+    if (playBtn) {
+      playBtn.innerHTML = state.graph.playing
+        ? `<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3.5" width="3" height="9"/><rect x="9" y="3.5" width="3" height="9"/></svg>`
+        : `<svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><polygon points="5,3.5 12.5,8 5,12.5"/></svg>`;
+    }
+    if (slider) {
+      const max = Math.max(0, total - 1);
+      slider.max = String(max);
+      const val = isLive ? max : Math.max(0, Math.min(state.graph.replayIdx, max));
+      slider.value = String(val);
+      const pct = max > 0 ? Math.round((val / max) * 100) : 100;
+      slider.style.setProperty("--pct", `${pct}%`);
+      slider.disabled = total === 0;
+    }
+  }
+
+  function renderGraph() {
+    syncGraphRootOptions();
+    const svgEl = $("graph-svg");
+    const viewportEl = $("graph-viewport");
+    const emptyEl = $("graph-empty");
+    const captionEl = $("graph-caption");
+
+    if (!window.ExternalSwarmGraph) return;
+
+    if (state.tree.length === 0) {
+      svgEl.innerHTML = "";
+      viewportEl.classList.add("hidden");
+      emptyEl.classList.remove("hidden");
+      captionEl.classList.add("hidden");
+      state.graph.steps = [];
+      $("replay-label").textContent = "No runs";
+      updateReplayButtons();
+      return;
+    }
+
+    viewportEl.classList.remove("hidden");
+    emptyEl.classList.add("hidden");
+
+    const fitWidth = viewportEl.clientWidth ? viewportEl.clientWidth - 18 : 360;
+    const res = window.ExternalSwarmGraph.renderSvgGraph({
+      svgEl,
+      treeRoots: state.tree,
+      selectedRootId: state.graph.selectedRootId,
+      replayIdx: state.graph.replayIdx,
+      zoom: state.graph.zoom,
+      fitWidth,
+      onSelectRun: (runId) => {
+        void openRunDetail(runId);
+      },
+    });
+
+    state.graph.steps = res.steps || [];
+    updateReplayButtons();
+
+    if (res.activeStep) {
+      const stepNum = state.graph.replayIdx + 1;
+      const total = state.graph.steps.length;
+      const verb = res.activeStep.kind === "start" ? "Spawned" : `Finished (${statusLabel(res.activeStep.run.status)})`;
+      $("replay-label").innerHTML = `Step <b>${stepNum}/${total}</b> · ${esc(verb)} <b>${esc(res.activeStep.run.title || res.activeStep.runId)}</b>`;
+      captionEl.classList.remove("hidden");
+      captionEl.innerHTML = `<strong>${esc(res.activeStep.run.title || res.activeStep.runId)}</strong> (${esc(res.activeStep.run.agent)}) — ${esc(verb)} at ${esc(fmtTs(res.activeStep.ts) || "—")}`;
+    } else {
+      $("replay-label").innerHTML = `<b>Live</b> · ${state.runs.length} run${state.runs.length === 1 ? "" : "s"} across ${state.tree.length} tree${state.tree.length === 1 ? "" : "s"}`;
+      captionEl.classList.add("hidden");
+      captionEl.textContent = "";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Raw Tab Rendering
+  // -------------------------------------------------------------------------
+  function syncRawRunSelect() {
+    const sel = $("raw-run-select");
+    if (!sel) return;
+    const prev = state.raw.runId || "all";
+    const opts = [`<option value="all">All runs snapshot (/api/runs)</option>`];
+    for (const r of state.runs) {
+      opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)} (${esc(r.agent)})</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (prev === "all" || state.runsById.has(prev)) {
+      sel.value = prev;
+      state.raw.runId = prev;
+    } else {
+      sel.value = "all";
+      state.raw.runId = "all";
+    }
+  }
+
+  async function renderRaw() {
+    syncRawRunSelect();
+    const preEl = $("raw-json");
+    const pathEl = $("raw-path");
+    const sizeEl = $("raw-size");
+    const kindGroup = $("raw-kind-group");
+
+    document.querySelectorAll("#raw-kind-group .raw-btn").forEach((btn) => {
+      btn.classList.toggle("on", btn.dataset.raw === state.raw.kind);
+    });
+
+    if (state.raw.runId === "all") {
+      if (kindGroup) kindGroup.style.opacity = "0.5";
+      const payload = {
+        summary: state.summary,
+        runs: state.runs,
+        tree: state.tree,
+      };
+      const text = JSON.stringify(payload, null, 2);
+      if (preEl.textContent !== text) preEl.textContent = text;
+      pathEl.textContent = state.runsDir || "/api/runs";
+      sizeEl.textContent = `${state.runs.length} runs · ${text.length} chars`;
+      return;
+    }
+
+    if (kindGroup) kindGroup.style.opacity = "1";
+    const runId = state.raw.runId;
+    let entry = state.raw.cache.get(runId);
+    const latestMeta = state.runsById.get(runId);
+
+    if (!entry || (latestMeta && entry.updatedAt !== latestMeta.updatedAt)) {
+      try {
+        const data = await apiFetch(`/api/runs/${encodeURIComponent(runId)}?maxEvents=1500`, { method: "GET" });
+        entry = {
+          run: data.run,
+          events: data.events || [],
+          updatedAt: data.run?.updatedAt || Date.now(),
+        };
+        state.raw.cache.set(runId, entry);
+      } catch {
+        entry = entry || { run: latestMeta || {}, events: [], updatedAt: 0 };
+      }
+    }
+
+    if (state.activeTab !== "raw" || state.raw.runId !== runId) return;
+
+    const text =
+      state.raw.kind === "events"
+        ? entry.events.map((ev) => JSON.stringify(ev)).join("\n")
+        : JSON.stringify(entry.run, null, 2);
+    const shown = text || (state.raw.kind === "events" ? "(no events)" : "{}");
+    if (preEl.textContent !== shown) preEl.textContent = shown;
+    const baseDir = state.runsDir ? `${state.runsDir}/${runId}` : runId;
+    pathEl.textContent = `${baseDir}/${state.raw.kind === "events" ? "events.jsonl" : "meta.json"}`;
+    sizeEl.textContent =
+      state.raw.kind === "events"
+        ? `${entry.events.length} events`
+        : `${shown.length} chars`;
+  }
+
+  function renderActiveBoardTab({ force = false } = {}) {
+    renderHeaderCountsAndButtons();
+    if (state.activeTab === "overview") {
+      renderOverview({ force });
+    } else if (state.activeTab === "tree") {
+      renderTree({ force });
+    } else if (state.activeTab === "graph") {
+      renderGraph();
+    } else if (state.activeTab === "raw") {
+      void renderRaw();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Detail View Rendering (Lineage, Children, Follow-up, Timeline)
+  // -------------------------------------------------------------------------
+  function collectAncestors(run) {
+    const chain = [];
+    const seen = new Set([run.runId]);
+    let currId = run.parentRunId;
+    while (currId && !seen.has(currId)) {
+      seen.add(currId);
+      const found = state.runsById.get(currId) || (state.detailParent?.runId === currId ? state.detailParent : null);
+      if (!found) break;
+      chain.unshift(found);
+      currId = found.parentRunId;
+    }
+    return chain;
+  }
+
+  function hasActiveDescendant(treeNode) {
+    if (!treeNode) return false;
+    return (treeNode.activeDescendantCount || 0) > 0;
+  }
+
+  function renderDetailView(run) {
+    const active = ACTIVE_STATUSES.has(run.status);
+    const children = state.detailChildren || [];
+    const treeNode = state.detailTreeNode || findTreeNodeById(state.tree, run.runId);
+    const showKillTree = children.length > 0 && (active || hasActiveDescendant(treeNode));
+
+    $("detail-title").textContent = run.title || run.runId;
+
+    const stBadge = $("detail-status-badge");
+    stBadge.className = `status-badge ${run.status || ""}`;
+    stBadge.textContent = statusLabel(run.status);
+
+    $("btn-kill").classList.toggle("hidden", !active);
+    $("btn-kill-tree").classList.toggle("hidden", !showKillTree);
+
+    // Breadcrumbs
+    const ancestors = collectAncestors(run);
+    const rootOrigin = ancestors[0]?.caller || run.caller || "antigravity";
+    const crumbs = [`<span class="crumb-sep">${esc(callerLabel(rootOrigin))}</span>`];
+    for (let i = 0; i < ancestors.length; i += 1) {
+      const anc = ancestors[i];
+      const isDirectParent = i === ancestors.length - 1;
+      const prefix = isDirectParent ? "Parent: " : "";
+      crumbs.push(`<span class="crumb-sep">/</span>`);
+      crumbs.push(
+        `<button type="button" class="crumb-btn" data-run-id="${esc(anc.runId)}" title="${esc(anc.title || anc.runId)}">${esc(prefix)}${esc(anc.title || anc.runId)}</button>`,
+      );
+    }
+    crumbs.push(`<span class="crumb-sep">/</span>`);
+    crumbs.push(`<span class="crumb-current">${esc(run.title || run.runId)}</span>`);
+    $("detail-breadcrumbs").innerHTML = crumbs.join("");
+
+    // Badges
+    const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
+    const modeClass = String(run.mode || "").includes("full")
+      ? "danger"
+      : String(run.mode || "").startsWith("write")
+        ? "write"
+        : "";
+    $("detail-badges").innerHTML = `
+      <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
+      <span class="badge badge-model">${esc(modelBadgeText(run))}</span>
+      <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
+      <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
+      ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
+      ${run.mcpInjected ? `<span class="badge">MCP Bridge</span>` : ""}
+      ${run.exitCode !== null && run.exitCode !== undefined ? `<span class="badge">exit=${esc(run.exitCode)}</span>` : ""}
+    `;
+
+    // Metadata Grid
+    const durationCell = active
+      ? `<span class="meta-v mono live-duration" data-started-at="${esc(finiteNumOrEmpty(run.startedAt))}">${fmtDuration(runElapsedMs(run))}</span>`
+      : `<span class="meta-v mono">${fmtDuration(runElapsedMs(run))}</span>`;
+
+    const cells = [
+      `<div class="meta-cell"><span class="meta-k">Duration</span>${durationCell}</div>`,
+      `<div class="meta-cell"><span class="meta-k">Tools / Events</span><span class="meta-v mono">${esc(finiteNumOrZero(run.toolCount))} tools · ${esc(finiteNumOrZero(run.eventCount))} ev</span></div>`,
+      `<div class="meta-cell"><span class="meta-k">PID</span><span class="meta-v mono">${run.pid ? esc(run.pid) : "—"}</span></div>`,
+      `<div class="meta-cell"><span class="meta-k">Started</span><span class="meta-v mono" title="${esc(fmtFull(run.startedAt))}">${esc(fmtStarted(run.startedAt) || "—")}</span></div>`,
+    ];
+
+    if (treeNode && treeNode.descendantCount > 0) {
+      cells.push(
+        `<div class="meta-cell"><span class="meta-k">Subtree</span><span class="meta-v mono">${treeNode.descendantCount} child${treeNode.descendantCount === 1 ? "" : "ren"} · ${fmtTokens(treeNode.totalTokens)} tok${treeNode.totalCostUsd > 0 ? ` · ${fmtCost(treeNode.totalCostUsd)}` : ""}</span></div>`,
+      );
+    }
+
+    if (run.usage) {
+      cells.push(
+        `<div class="meta-cell wide"><span class="meta-k">Tokens</span><span class="meta-v mono">${esc(fmtUsageDetail(run.usage))}${run.costUsd !== null && run.costUsd !== undefined ? ` · ${esc(fmtCost(run.costUsd))}` : ""}</span></div>`,
+      );
+    } else if (typeof run.costUsd === "number") {
+      cells.push(
+        `<div class="meta-cell"><span class="meta-k">Cost</span><span class="meta-v mono">${esc(fmtCost(run.costUsd))}</span></div>`,
+      );
+    }
+
+    if (run.sessionId) {
+      cells.push(`
+        <div class="meta-cell wide">
+          <span class="meta-k">Session ID</span>
+          <div class="meta-copy-row">
+            <span class="meta-v mono" title="${esc(run.sessionId)}">${esc(run.sessionId)}</span>
+            <button type="button" class="ghost-btn xs" data-copy="${esc(run.sessionId)}" data-copy-label="Session ID copied" title="Copy session ID">Copy</button>
+          </div>
+        </div>
+      `);
+    }
+
+    if (run.cwd) {
+      cells.push(`
+        <div class="meta-cell wide">
+          <span class="meta-k">Working Directory</span>
+          <div class="meta-copy-row">
+            <span class="meta-v mono" title="${esc(run.cwd)}">${esc(run.cwd)}</span>
+            <button type="button" class="ghost-btn xs" data-copy="${esc(run.cwd)}" data-copy-label="Working directory copied" title="Copy working directory">Copy</button>
+          </div>
+        </div>
+      `);
+    }
+
+    $("detail-meta").innerHTML = cells.join("");
+
+    // Children Strip
+    const childrenSec = $("detail-children");
+    if (children.length > 0) {
+      childrenSec.classList.remove("hidden");
+      const chips = children.map((child) => {
+        const childActive = ACTIVE_STATUSES.has(child.status);
+        const agentCls = child.agent === "codex" ? "codex" : child.agent === "claude" ? "claude" : "";
+        return `
+          <button type="button" class="child-chip" data-run-id="${esc(child.runId)}">
+            <span class="child-chip-left">
+              <span class="badge badge-agent ${agentCls}">${esc(String(child.agent || "CLI").toUpperCase())}</span>
+              <span class="child-chip-title">${esc(child.title || child.runId)}</span>
+            </span>
+            <span class="status-badge ${esc(child.status)}">${esc(statusLabel(child.status))}${childActive ? "…" : ""}</span>
+          </button>
+        `;
+      });
+      childrenSec.innerHTML = `<div class="detail-children-head">Child Subagents (${children.length})</div><div class="detail-children-list">${chips.join("")}</div>`;
+    } else {
+      childrenSec.classList.add("hidden");
+      childrenSec.innerHTML = "";
+    }
+
+    // Prompt section
+    const promptText = String(run.prompt || "").trim();
+    const promptSec = $("prompt-section");
+    if (promptText) {
+      promptSec.classList.remove("hidden");
+      const firstLine = promptText.replace(/\s+/g, " ").slice(0, 96);
+      $("prompt-preview").textContent =
+        promptText.length > 96 ? `${firstLine}… (${promptText.length} chars)` : firstLine;
+      $("prompt-full").textContent = promptText;
+    } else {
+      promptSec.classList.add("hidden");
+    }
+
+    // Stderr banner
+    const stderrText = String(run.stderrTail || "").trim();
+    const stderrBanner = $("stderr-banner");
+    if (stderrText) {
+      stderrBanner.classList.remove("hidden");
+      $("stderr-body").textContent = stderrText;
+    } else {
+      stderrBanner.classList.add("hidden");
+    }
+
+    // Follow-up composer state
+    const canFollowUp = !active && Boolean(run.sessionId);
+    const fuInput = $("followup-prompt");
+    const fuBtn = $("btn-followup-send");
+    const fuHint = $("followup-hint");
+    fuInput.disabled = !canFollowUp;
+    fuBtn.disabled = !canFollowUp;
+    if (active) {
+      fuHint.textContent = "Wait for run to finish before sending a follow-up";
+    } else if (!run.sessionId) {
+      fuHint.textContent = "No sessionId captured for --resume";
+    } else {
+      fuHint.textContent = `Resumes session ${run.sessionId.slice(0, 14)}`;
+    }
+  }
+
+  function buildEventNode(ev, index) {
+    const kind = ev.kind || "text";
+    const label = ev.label || kind.toUpperCase();
+    const text = String(ev.text || "");
+    const el = document.createElement("article");
+    el.className = `ev-row kind-${kind}`;
+    el.dataset.evIndex = String(index);
+
+    let bodyHtml = "";
+    if (kind === "child_spawn") {
+      const childId = ev.childRunId || "";
+      const childLabel = ev.childAgent ? `${String(ev.childAgent).toUpperCase()} (${childId})` : childId;
+      bodyHtml = `
+        <div class="ev-body sys-body">${esc(text)}</div>
+        ${childId ? `<button type="button" class="ev-child-link" data-open-run="${esc(childId)}">Open child run: ${esc(childLabel)}</button>` : ""}
+      `;
+    } else if (kind === "tool") {
+      const nlIdx = text.indexOf("\n");
+      if (nlIdx > 0) {
+        const cmdLine = text.slice(0, nlIdx);
+        const output = text.slice(nlIdx + 1);
+        bodyHtml = `
+          <div class="ev-cmd-head">${esc(cmdLine)}</div>
+          <pre class="ev-code">${esc(output)}</pre>
+        `;
+      } else {
+        bodyHtml = `<div class="ev-cmd-head">${esc(text)}</div>`;
+      }
+    } else if (kind === "think") {
+      const isLong = text.length > 420;
+      const isOpen = state.expandedEvents.has(index);
+      bodyHtml = `<div class="ev-body think-body ${isLong ? "clamped" : ""} ${isOpen ? "open" : ""}">${esc(text)}</div>`;
+      if (isLong) {
+        bodyHtml += `<button type="button" class="ev-expand-btn" data-expand-idx="${index}">${isOpen ? "Collapse" : "Show full thinking"}</button>`;
+      }
+    } else if (kind === "text") {
+      const isLong = text.length > 900 || text.split("\n").length > 14;
+      const isOpen = state.expandedEvents.has(index);
+      bodyHtml = `<div class="ev-body md ${isLong ? "clamped" : ""} ${isOpen ? "open" : ""}">${renderMarkdown(text)}</div>`;
+      if (isLong) {
+        bodyHtml += `<button type="button" class="ev-expand-btn" data-expand-idx="${index}">${isOpen ? "Collapse message" : "Show full message"}</button>`;
+      }
+    } else if (kind === "system" || kind === "final") {
+      bodyHtml = `<div class="ev-body sys-body">${esc(text)}</div>`;
+    } else {
+      bodyHtml = `<div class="ev-body"><pre class="ev-code">${esc(text)}</pre></div>`;
+    }
+
+    el.innerHTML = `
+      <div class="ev-head">
+        <span class="ev-badge ${esc(kind)}">${esc(label)}</span>
+        <span class="ev-ts" title="${esc(fmtFull(ev.ts))}">${esc(fmtTs(ev.ts))}</span>
+      </div>
+      ${bodyHtml}
+    `;
+    return el;
+  }
+
+  function updateEventFilterCounts(events) {
+    const counts = { all: events.length, think: 0, tool: 0, text: 0, warn: 0, child_spawn: 0 };
+    for (const ev of events) {
+      const b = eventFilterBucket(ev);
+      if (b in counts) counts[b] += 1;
+    }
+    $("ev-count-all").textContent = String(counts.all);
+    $("ev-count-think").textContent = String(counts.think);
+    $("ev-count-tool").textContent = String(counts.tool);
+    $("ev-count-text").textContent = String(counts.text);
+    $("ev-count-warn").textContent = String(counts.warn);
+    $("ev-count-child").textContent = String(counts.child_spawn);
+
+    document.querySelectorAll(".ev-filter").forEach((btn) => {
+      const selected = btn.dataset.evFilter === state.detailEventFilter;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-selected", String(selected));
+    });
+  }
+
+  function eventFingerprint(ev) {
+    if (!ev || typeof ev !== "object") return "";
+    return `${ev.ts ?? ""}\x00${ev.kind ?? ""}\x00${ev.label ?? ""}\x00${ev.text ?? ""}\x00${ev.childRunId ?? ""}`;
+  }
+
+  function renderTimeline(events, { forceRebuild = false } = {}) {
+    updateEventFilterCounts(events);
+
+    const capBanner = $("timeline-cap-banner");
+    if (events.length >= MAX_DETAIL_EVENTS || state.detailTotalEvents > events.length) {
+      capBanner.classList.remove("hidden");
+      capBanner.textContent =
+        state.detailTotalEvents > events.length
+          ? `Showing latest ${events.length} of ${state.detailTotalEvents} timeline events.`
+          : `Showing latest ${events.length} timeline events.`;
+    } else {
+      capBanner.classList.add("hidden");
+    }
+
+    const container = $("timeline");
+    const emptyEl = $("timeline-empty");
+    const filtered = [];
+    for (let i = 0; i < events.length; i += 1) {
+      if (eventMatchesFilter(events[i], state.detailEventFilter)) {
+        filtered.push({ ev: events[i], idx: i });
+      }
+    }
+
+    if (filtered.length === 0) {
+      container.innerHTML = "";
+      state.renderedFilteredSigs = [];
+      state.renderedFilter = state.detailEventFilter;
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+    emptyEl.classList.add("hidden");
+
+    const nextSigs = filtered.map((item) => eventFingerprint(item.ev));
+    const existingCount = container.children.length;
+    let canAppend =
+      !forceRebuild &&
+      state.renderedFilter === state.detailEventFilter &&
+      existingCount > 0 &&
+      filtered.length >= existingCount &&
+      state.renderedFilteredSigs.length === existingCount &&
+      Number(container.lastElementChild?.dataset.evIndex) === filtered[existingCount - 1]?.idx;
+
+    if (canAppend) {
+      for (let i = 0; i < existingCount; i += 1) {
+        if (state.renderedFilteredSigs[i] !== nextSigs[i]) {
+          canAppend = false;
+          break;
+        }
+      }
+    }
+
+    if (canAppend) {
+      if (filtered.length === existingCount) return;
+      const frag = document.createDocumentFragment();
+      for (let i = existingCount; i < filtered.length; i += 1) {
+        frag.appendChild(buildEventNode(filtered[i].ev, filtered[i].idx));
+      }
+      container.appendChild(frag);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const item of filtered) {
+        frag.appendChild(buildEventNode(item.ev, item.idx));
+      }
+      container.innerHTML = "";
+      container.appendChild(frag);
+    }
+
+    state.renderedFilteredSigs = nextSigs;
+    state.renderedFilter = state.detailEventFilter;
+
+    if (state.autoFollow) {
+      scrollToBottom();
+    } else {
+      updateJumpButton();
+    }
+  }
+
+  function scrollToBottom() {
+    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "auto" });
+    $("btn-jump-latest").classList.add("hidden");
+  }
+
+  function isNearBottom() {
+    const remaining =
+      document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+    return remaining <= 56;
+  }
+
+  function updateJumpButton() {
+    if (state.view !== "detail") {
+      $("btn-jump-latest").classList.add("hidden");
+      return;
+    }
+    const show = !state.autoFollow && !isNearBottom();
+    $("btn-jump-latest").classList.toggle("hidden", !show);
+  }
+
+  // -------------------------------------------------------------------------
+  // Spawn Modal
+  // -------------------------------------------------------------------------
+  function updateSpawnCapabilityHint() {
+    const hintEl = $("spawn-cap-hint");
+    if (!hintEl) return;
+    const agent = $("spawn-agent").value;
+    const cap = state.capabilities?.[agent];
+    if (!cap) {
+      hintEl.textContent = "";
+      return;
+    }
+    hintEl.textContent = cap.available
+      ? `Detected (${cap.source || "ok"})`
+      : `${agent} binary not found (override via env or install CLI)`;
+  }
+
+  function openSpawnModal({ parentRunId = "", cwd = "" } = {}) {
+    state.spawnModalOpen = true;
+    $("spawn-error").classList.add("hidden");
+    $("spawn-error").textContent = "";
+    $("spawn-title").value = "";
+    $("spawn-prompt").value = "";
+    $("spawn-model").value = "";
+    $("spawn-effort").value = "";
+    $("spawn-mode").value = "readonly";
+    $("spawn-cwd").value = cwd || resolveDefaultCwd();
+
+    const parentSel = $("spawn-parent");
+    const opts = [`<option value="">None (Root / Antigravity)</option>`];
+    for (const r of state.runs) {
+      opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)} (${esc(r.agent)}, D${esc(finiteNumOrZero(r.depth))})</option>`);
+    }
+    parentSel.innerHTML = opts.join("");
+    parentSel.value = parentRunId || "";
+
+    updateSpawnCapabilityHint();
+    $("spawn-modal").classList.remove("hidden");
+    $("spawn-prompt").focus();
+  }
+
+  function closeSpawnModal() {
+    state.spawnModalOpen = false;
+    $("spawn-modal").classList.add("hidden");
+  }
+
+  async function submitSpawnModal() {
+    const errEl = $("spawn-error");
+    const submitBtn = $("btn-spawn-submit");
+    errEl.classList.add("hidden");
+    errEl.textContent = "";
+
+    const agent = $("spawn-agent").value;
+    const mode = $("spawn-mode").value;
+    const model = $("spawn-model").value.trim();
+    const effort = $("spawn-effort").value.trim();
+    const title = $("spawn-title").value.trim();
+    const cwd = $("spawn-cwd").value.trim();
+    const parentRunId = $("spawn-parent").value.trim();
+    const prompt = $("spawn-prompt").value;
+
+    if (!prompt.trim() && mode !== "review") {
+      errEl.textContent = "Prompt is required unless mode is review.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+
+    submitBtn.disabled = true;
+    try {
+      const res = await apiFetch("/api/runs/spawn", {
+        method: "POST",
+        body: JSON.stringify({
+          agent,
+          mode,
+          model: model || undefined,
+          effort: effort || undefined,
+          title: title || undefined,
+          cwd: cwd || undefined,
+          parentRunId: parentRunId || undefined,
+          prompt,
+          caller: "panel",
+        }),
+      });
+      closeSpawnModal();
+      toast(`Spawned ${agent}: ${res.run?.title || res.run?.runId || "started"}`);
+      await fetchRuns();
+      if (state.view === "detail" && state.selectedRunId) {
+        await fetchRunDetail(state.selectedRunId, { forceRender: true });
+      }
+    } catch (err) {
+      errEl.textContent = err.message || "Spawn failed";
+      errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Data fetching & SSE synchronization
+  // -------------------------------------------------------------------------
+  async function fetchCapabilities() {
+    try {
+      state.capabilities = await apiFetch("/api/capabilities", { method: "GET" });
+      updateSpawnCapabilityHint();
+    } catch {
+      // Ignore transient capabilities errors
+    }
+  }
+
+  async function fetchRuns() {
+    try {
+      const data = await apiFetch("/api/runs", { method: "GET" });
+      applyRunsSnapshot(data);
+    } catch {
+      updateLiveIndicator();
+    }
+  }
+
+  function applyRunsSnapshot(data) {
+    if (!data || !Array.isArray(data.runs)) return;
+    state.lastOk = Date.now();
+    state.runs = data.runs;
+    state.runsById = new Map(data.runs.map((r) => [r.runId, r]));
+    state.tree = Array.isArray(data.tree) ? data.tree : [];
+    state.roots = Array.isArray(data.roots) ? data.roots : [];
+    if (data.runsDir) state.runsDir = data.runsDir;
+    state.summary = data.summary || { running: 0, done: 0, failed: 0, total: data.runs.length };
+    updateLiveIndicator();
+    renderHeaderCountsAndButtons();
+
+    if (state.view === "board") {
+      renderActiveBoardTab();
+    } else if (state.selectedRunId) {
+      const found = state.runsById.get(state.selectedRunId);
+      if (!found) {
+        toast("Run was removed");
+        showBoard();
+        return;
+      }
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${data.epoch ?? ""}`;
+      if (nextKey !== state.detailKey) {
+        void fetchRunDetail(state.selectedRunId);
+      }
+    }
+  }
+
+  let detailInFlight = false;
+  async function fetchRunDetail(runId, { forceRender = false } = {}) {
+    if (detailInFlight && !forceRender) return;
+    detailInFlight = true;
+    try {
+      const data = await apiFetch(`/api/runs/${encodeURIComponent(runId)}?maxEvents=${MAX_DETAIL_EVENTS}`, {
+        method: "GET",
+      });
+      if (state.view !== "detail" || state.selectedRunId !== runId) return;
+      state.lastOk = Date.now();
+      state.detailRun = data.run;
+      state.detailParent = data.parent || null;
+      state.detailChildren = Array.isArray(data.children) ? data.children : [];
+      state.detailTreeNode = data.treeNode || findTreeNodeById(state.tree, runId);
+      const prevLen = state.detailEvents.length;
+      state.detailEvents = Array.isArray(data.events) ? data.events : [];
+      state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}`;
+      renderDetailView(data.run);
+      renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
+    } catch {
+      // Ignore transient poll errors
+    } finally {
+      detailInFlight = false;
+    }
+  }
+
+  async function handleKillRun(runId, { cascade = false } = {}) {
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/kill`, {
+        method: "POST",
+        body: JSON.stringify({ cascade }),
+      });
+      if (Array.isArray(res.runs)) {
+        applyRunsSnapshot(res);
+      } else {
+        await fetchRuns();
+      }
+      toast(res.reason || (cascade ? "Terminated run tree" : "Terminated subagent"));
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        await fetchRunDetail(runId, { forceRender: true });
+      }
+    } catch (err) {
+      toast(`Kill failed: ${err.message}`);
+    }
+  }
+
+  async function handleClearFinished() {
+    try {
+      const res = await apiFetch("/api/runs/clear", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      state.raw.cache.clear();
+      applyRunsSnapshot(res);
+      toast(`Cleared ${res.removed ?? 0} finished run${res.removed === 1 ? "" : "s"}`);
+    } catch (err) {
+      toast(`Clear failed: ${err.message}`);
+    }
+  }
+
+  async function handleFollowUpSubmit() {
+    const runId = state.selectedRunId;
+    if (!runId) return;
+    const promptEl = $("followup-prompt");
+    const btn = $("btn-followup-send");
+    const prompt = promptEl.value.trim();
+    if (!prompt) {
+      toast("Enter a follow-up prompt");
+      return;
+    }
+
+    const mode = $("followup-mode").value;
+    const effort = $("followup-effort").value;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/followup`, {
+        method: "POST",
+        body: JSON.stringify({
+          prompt,
+          mode: mode || undefined,
+          effort: effort || undefined,
+          caller: "panel",
+        }),
+      });
+      promptEl.value = "";
+      toast(`Follow-up started: ${res.run?.runId || "ok"}`);
+      await fetchRuns();
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        if (res.run?.runId) {
+          await openRunDetail(res.run.runId);
+        } else {
+          await fetchRunDetail(runId, { forceRender: true });
+        }
+      }
+    } catch (err) {
+      toast(`Follow-up failed: ${err.message}`);
+      btn.disabled = false;
+    }
+  }
+
+  // Persistent SSE stream
+  let eventSource = null;
+  function connectSse() {
+    if (typeof EventSource === "undefined") return;
+    try {
+      eventSource = new EventSource("/api/events");
+      eventSource.addEventListener("open", () => {
+        state.sseConnected = true;
+        updateLiveIndicator();
+      });
+      eventSource.addEventListener("runs", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          state.sseConnected = true;
+          applyRunsSnapshot(payload);
+        } catch {
+          // ignore malformed SSE frame
+        }
+      });
+      eventSource.addEventListener("error", () => {
+        state.sseConnected = false;
+        updateLiveIndicator();
+      });
+    } catch {
+      state.sseConnected = false;
+    }
+  }
+
+  setInterval(() => {
+    document.querySelectorAll(".live-duration[data-started-at]").forEach((el) => {
+      const startedAt = Number(el.dataset.startedAt);
+      if (Number.isFinite(startedAt)) {
+        el.textContent = fmtDuration(Date.now() - startedAt);
+      }
+    });
+  }, 1000);
+
+  setInterval(() => {
+    if (document.hidden) return;
+    if (!state.sseConnected) {
+      void fetchRuns();
+    }
+    if (state.view === "detail" && state.selectedRunId && ACTIVE_STATUSES.has(state.detailRun?.status)) {
+      void fetchRunDetail(state.selectedRunId);
+    }
+  }, POLL_FALLBACK_MS);
+
+  // -------------------------------------------------------------------------
+  // DOM Event Wiring
+  // -------------------------------------------------------------------------
+  document.querySelectorAll(".tabs .tab[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchTab(btn.dataset.tab);
+    });
+  });
+
+  $("view-board").querySelector(".tabs")?.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const tabs = [...document.querySelectorAll(".tabs .tab[data-tab]")];
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    next.focus();
+    switchTab(next.dataset.tab);
+  });
+
+  document.querySelectorAll(".stat-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.statusFilter = btn.dataset.filter || "all";
+      renderActiveBoardTab({ force: true });
+    });
+  });
+
+  $("board-search").addEventListener("input", (e) => {
+    state.search = e.target.value || "";
+    renderActiveBoardTab({ force: true });
+  });
+
+  $("btn-spawn").addEventListener("click", () => openSpawnModal());
+  $("btn-empty-spawn").addEventListener("click", () => openSpawnModal());
+  $("btn-spawn-close").addEventListener("click", closeSpawnModal);
+  $("btn-spawn-cancel").addEventListener("click", closeSpawnModal);
+  $("spawn-agent").addEventListener("change", updateSpawnCapabilityHint);
+
+  $("spawn-modal").addEventListener("click", (e) => {
+    if (e.target === $("spawn-modal")) closeSpawnModal();
+  });
+
+  $("spawn-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    void submitSpawnModal();
+  });
+
+  $("spawn-prompt").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void submitSpawnModal();
+    }
+  });
+
+  $("btn-clear").addEventListener("click", () => {
+    void handleClearFinished();
+  });
+
+  // Overview interactions
+  $("overview-active").addEventListener("click", (e) => {
+    const killBtn = e.target.closest("[data-kill-id]");
+    if (killBtn) {
+      e.stopPropagation();
+      void handleKillRun(killBtn.dataset.killId);
+      return;
+    }
+    const row = e.target.closest("[data-run-id]");
+    if (row) void openRunDetail(row.dataset.runId);
+  });
+
+  $("overview-active").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest(".active-row[data-run-id]");
+    if (row && !e.target.closest("button, input, select, textarea, a")) {
+      e.preventDefault();
+      void openRunDetail(row.dataset.runId);
+    }
+  });
+
+  $("runs-list").addEventListener("click", (e) => {
+    const killBtn = e.target.closest("[data-kill-id]");
+    if (killBtn) {
+      e.stopPropagation();
+      void handleKillRun(killBtn.dataset.killId);
+      return;
+    }
+    const card = e.target.closest(".run-card[data-run-id]");
+    if (card) {
+      void openRunDetail(card.dataset.runId);
+    }
+  });
+
+  $("runs-list").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const card = e.target.closest(".run-card[data-run-id]");
+    if (card && !e.target.closest("button")) {
+      e.preventDefault();
+      void openRunDetail(card.dataset.runId);
+    }
+  });
+
+  // Tree interactions
+  $("btn-tree-expand").addEventListener("click", () => {
+    state.collapsedNodes.clear();
+    renderTree({ force: true });
+  });
+
+  $("btn-tree-collapse").addEventListener("click", () => {
+    for (const r of state.runs) {
+      if ((r.childRunIds || []).length > 0 || state.runs.some((c) => c.parentRunId === r.runId)) {
+        state.collapsedNodes.add(r.runId);
+      }
+    }
+    renderTree({ force: true });
+  });
+
+  $("tree-list").addEventListener("click", (e) => {
+    const toggleBtn = e.target.closest("[data-tree-toggle]");
+    if (toggleBtn) {
+      e.stopPropagation();
+      const id = toggleBtn.dataset.treeToggle;
+      if (state.collapsedNodes.has(id)) state.collapsedNodes.delete(id);
+      else state.collapsedNodes.add(id);
+      renderTree({ force: true });
+      return;
+    }
+
+    const spawnChildBtn = e.target.closest("[data-spawn-parent]");
+    if (spawnChildBtn) {
+      e.stopPropagation();
+      const pid = spawnChildBtn.dataset.spawnParent;
+      const p = state.runsById.get(pid);
+      openSpawnModal({ parentRunId: pid, cwd: p?.cwd || "" });
+      return;
+    }
+
+    const killTreeBtn = e.target.closest("[data-kill-tree-id]");
+    if (killTreeBtn) {
+      e.stopPropagation();
+      void handleKillRun(killTreeBtn.dataset.killTreeId, { cascade: true });
+      return;
+    }
+
+    const killBtn = e.target.closest("[data-kill-id]");
+    if (killBtn) {
+      e.stopPropagation();
+      void handleKillRun(killBtn.dataset.killId, { cascade: false });
+      return;
+    }
+
+    const followBtn = e.target.closest("[data-followup-id]");
+    if (followBtn) {
+      e.stopPropagation();
+      void openRunDetail(followBtn.dataset.followupId).then(() => {
+        $("followup-prompt")?.focus();
+      });
+      return;
+    }
+
+    const inspectBtn = e.target.closest("[data-inspect-id]");
+    if (inspectBtn) {
+      e.stopPropagation();
+      void openRunDetail(inspectBtn.dataset.inspectId);
+      return;
+    }
+
+    const card = e.target.closest(".tree-card[data-run-id]");
+    if (card) {
+      void openRunDetail(card.dataset.runId);
+    }
+  });
+
+  $("tree-list").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const card = e.target.closest(".tree-card[data-run-id]");
+    if (card && !e.target.closest("button, input, select, textarea, a")) {
+      e.preventDefault();
+      void openRunDetail(card.dataset.runId);
+    }
+  });
+
+  // Graph & Replay interactions
+  $("graph-root-select").addEventListener("change", (e) => {
+    stopReplayPlayback();
+    state.graph.selectedRootId = e.target.value || "all";
+    state.graph.replayIdx = null;
+    renderGraph();
+  });
+
+  $("graph-zoom-out").addEventListener("click", () => {
+    const cur = typeof state.graph.zoom === "number" ? state.graph.zoom : 1;
+    state.graph.zoom = Math.max(0.5, Number((cur - 0.25).toFixed(2)));
+    renderGraph();
+  });
+  $("graph-zoom-in").addEventListener("click", () => {
+    const cur = typeof state.graph.zoom === "number" ? state.graph.zoom : 1;
+    state.graph.zoom = Math.min(2.0, Number((cur + 0.25).toFixed(2)));
+    renderGraph();
+  });
+  $("graph-zoom-reset").addEventListener("click", () => {
+    state.graph.zoom = 1;
+    renderGraph();
+  });
+  $("graph-zoom-fit").addEventListener("click", () => {
+    state.graph.zoom = "fit";
+    renderGraph();
+  });
+
+  function stepReplay(delta) {
+    const total = state.graph.steps.length;
+    if (total === 0) return;
+    stopReplayPlayback();
+    const cur = state.graph.replayIdx === null ? total - 1 : state.graph.replayIdx;
+    state.graph.replayIdx = Math.max(0, Math.min(total - 1, cur + delta));
+    renderGraph();
+  }
+
+  $("replay-start").addEventListener("click", () => {
+    if (state.graph.steps.length === 0) return;
+    stopReplayPlayback();
+    state.graph.replayIdx = 0;
+    renderGraph();
+  });
+
+  $("replay-back").addEventListener("click", () => stepReplay(-1));
+  $("replay-fwd").addEventListener("click", () => stepReplay(1));
+
+  $("replay-live").addEventListener("click", () => {
+    stopReplayPlayback();
+    state.graph.replayIdx = null;
+    renderGraph();
+  });
+
+  $("replay-slider").addEventListener("input", (e) => {
+    const total = state.graph.steps.length;
+    if (total === 0) return;
+    const rawVal = Number.parseInt(e.target.value, 10);
+    const nextIdx = Number.isFinite(rawVal) ? Math.max(0, Math.min(total - 1, rawVal)) : 0;
+    state.graph.replayIdx = nextIdx;
+    stopReplayPlayback();
+    renderGraph();
+  });
+
+  function toggleReplayPlay() {
+    const total = state.graph.steps.length;
+    if (total === 0) return;
+    if (state.graph.playing) {
+      stopReplayPlayback();
+      return;
+    }
+    if (state.graph.replayIdx === null || state.graph.replayIdx >= total - 1) {
+      state.graph.replayIdx = 0;
+      renderGraph();
+    }
+    state.graph.playing = true;
+    updateReplayButtons();
+    state.graph.timer = setInterval(() => {
+      const len = state.graph.steps.length;
+      if (len === 0 || state.graph.replayIdx >= len - 1) {
+        stopReplayPlayback();
+        return;
+      }
+      state.graph.replayIdx += 1;
+      renderGraph();
+    }, 850);
+  }
+
+  $("replay-play").addEventListener("click", toggleReplayPlay);
+
+  // Raw tab interactions
+  $("raw-run-select").addEventListener("change", (e) => {
+    state.raw.runId = e.target.value || "all";
+    void renderRaw();
+  });
+
+  $("raw-kind-group").addEventListener("click", (e) => {
+    const btn = e.target.closest(".raw-btn[data-raw]");
+    if (!btn) return;
+    state.raw.kind = btn.dataset.raw === "events" ? "events" : "meta";
+    void renderRaw();
+  });
+
+  $("raw-copy").addEventListener("click", () => {
+    void copyText($("raw-json").textContent || "", "Raw JSON copied");
+  });
+
+  // Detail view interactions
+  $("btn-back").addEventListener("click", showBoard);
+
+  $("btn-spawn-child").addEventListener("click", () => {
+    if (!state.selectedRunId) return;
+    openSpawnModal({
+      parentRunId: state.selectedRunId,
+      cwd: state.detailRun?.cwd || "",
+    });
+  });
+
+  $("btn-kill").addEventListener("click", () => {
+    if (state.selectedRunId) void handleKillRun(state.selectedRunId, { cascade: false });
+  });
+
+  $("btn-kill-tree").addEventListener("click", () => {
+    if (state.selectedRunId) void handleKillRun(state.selectedRunId, { cascade: true });
+  });
+
+  $("detail-breadcrumbs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-run-id]");
+    if (btn) void openRunDetail(btn.dataset.runId);
+  });
+
+  $("detail-children").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-run-id]");
+    if (btn) void openRunDetail(btn.dataset.runId);
+  });
+
+  $("detail-meta").addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy]");
+    if (copyBtn) {
+      void copyText(copyBtn.dataset.copy, copyBtn.dataset.copyLabel || "Copied");
+    }
+  });
+
+  $("btn-copy-prompt").addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.detailRun?.prompt) {
+      void copyText(state.detailRun.prompt, "Prompt copied");
+    }
+  });
+
+  $("followup-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    void handleFollowUpSubmit();
+  });
+
+  $("followup-prompt").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void handleFollowUpSubmit();
+    }
+  });
+
+  document.querySelectorAll(".ev-filter").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.detailEventFilter = btn.dataset.evFilter || "all";
+      renderTimeline(state.detailEvents, { forceRebuild: true });
+    });
+  });
+
+  $("toggle-follow").addEventListener("change", (e) => {
+    state.autoFollow = Boolean(e.target.checked);
+    if (state.autoFollow) scrollToBottom();
+    else updateJumpButton();
+  });
+
+  $("btn-jump-latest").addEventListener("click", () => {
+    state.autoFollow = true;
+    $("toggle-follow").checked = true;
+    scrollToBottom();
+  });
+
+  $("timeline").addEventListener("click", (e) => {
+    const childLink = e.target.closest("[data-open-run]");
+    if (childLink) {
+      void openRunDetail(childLink.dataset.openRun);
+      return;
+    }
+
+    const btn = e.target.closest(".ev-expand-btn[data-expand-idx]");
+    if (!btn) return;
+    const idx = Number(btn.dataset.expandIdx);
+    const body = btn.previousElementSibling;
+    if (!body) return;
+    const opening = !state.expandedEvents.has(idx);
+    if (opening) state.expandedEvents.add(idx);
+    else state.expandedEvents.delete(idx);
+    body.classList.toggle("open", opening);
+    const isThink = body.classList.contains("think-body");
+    btn.textContent = opening
+      ? isThink
+        ? "Collapse"
+        : "Collapse message"
+      : isThink
+        ? "Show full thinking"
+        : "Show full message";
+  });
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (state.view !== "detail") return;
+      if (isNearBottom()) {
+        if (!state.autoFollow) {
+          state.autoFollow = true;
+          $("toggle-follow").checked = true;
+        }
+        $("btn-jump-latest").classList.add("hidden");
+      } else {
+        if (state.autoFollow) {
+          state.autoFollow = false;
+          $("toggle-follow").checked = false;
+        }
+        updateJumpButton();
+      }
+    },
+    { passive: true },
+  );
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.spawnModalOpen) {
+        closeSpawnModal();
+        return;
+      }
+      if (state.view === "detail") {
+        const tag = document.activeElement?.tagName;
+        if (tag !== "INPUT" && tag !== "TEXTAREA") {
+          showBoard();
+        }
+      }
+      return;
+    }
+
+    if (
+      state.view === "board" &&
+      state.activeTab === "graph" &&
+      !state.spawnModalOpen &&
+      !e.target.matches("input, select, textarea, button, [role='tab']")
+    ) {
+      if (e.key === " ") {
+        e.preventDefault();
+        toggleReplayPlay();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepReplay(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepReplay(1);
+      }
+    }
+  });
+
+  // Host workspace URI subscription
+  if (window.sidecar?.getWorkspaceUris) {
+    void window.sidecar.getWorkspaceUris().then((uris) => {
+      if (Array.isArray(uris)) state.workspaceUris = uris;
+    }).catch(() => {});
+  }
+  if (window.sidecar?.onWorkspaceChange) {
+    window.sidecar.onWorkspaceChange((uris) => {
+      if (Array.isArray(uris)) state.workspaceUris = uris;
+    });
+  }
+
+  // Boot
+  switchTab(state.activeTab);
+  void fetchCapabilities();
+  void fetchRuns();
+  connectSse();
+})();
