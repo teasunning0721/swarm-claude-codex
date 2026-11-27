@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import {
-  DEFAULT_TIMEOUT_SEC,
   VALID_AGENTS,
   VALID_EFFORTS,
   VALID_MODES,
@@ -42,7 +41,7 @@ function printUsage() {
     "  --caller <name>           Caller label (antigravity | claude | codex | cli | panel)",
     "  --base <branch>           Base branch/ref for review mode",
     "  --uncommitted             Review uncommitted changes (review mode)",
-    "  --timeout <sec>           Timeout in seconds (default: 300)",
+    "  --timeout <sec>           Timeout in seconds (default: 1800, or EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC)",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
     "  --danger-full-access      Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
     "  --list                    List runs in parent-child tree order",
@@ -85,7 +84,7 @@ function parseCliArgs(argv) {
     caller: "",
     base: "",
     uncommitted: false,
-    timeoutSec: DEFAULT_TIMEOUT_SEC,
+    timeoutSec: null,
     prompt: "",
     promptFromStdin: false,
     dangerFullAccess: false,
@@ -314,7 +313,7 @@ async function main() {
     } else {
       const s = treeData.summary;
       console.log(
-        `Runs${scopeConvId ? ` (chat=${scopeConvId})` : ""}: total=${s.total} running=${s.running} done=${s.done} failed=${s.failed}`,
+        `Runs${scopeConvId ? ` (chat=${scopeConvId})` : ""}: total=${s.total} running=${s.running} done=${s.done} stopped=${s.stopped ?? 0} failed=${s.failed}`,
       );
       if (treeData.tree.length === 0) {
         console.log("(no runs)");

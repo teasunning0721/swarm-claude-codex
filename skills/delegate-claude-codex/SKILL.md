@@ -103,7 +103,7 @@ Runs launched through `external-swarm` automatically inject the `external_swarm`
 - `--this-chat`: Restrict `--list` or `--clear-finished` to the current Antigravity conversation.
 - `--clear-finished` / `--prune`: Clean up finished runs safely without touching active runs (combine with `--this-chat`, `--keep-latest <n>`, `--older-than-hours <n>`, or repeatable `--run-id <id>`).
 - `--caller <name>`: Override caller label (`antigravity`, `claude`, `codex`, `cli`, `panel`).
-- `--timeout <seconds>`: Subprocess timeout (default `300`).
+- `--timeout <seconds>`: Subprocess timeout (default `1800`, overridable via `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts or use `wait: false` with `external_swarm_status`.
 - `--prompt "<text>"`: Alternative to passing prompt after `--` (use `--prompt -` to read from stdin).
 - `--danger-full-access`: Opt-in unsandboxed mode (only when explicitly required).
 

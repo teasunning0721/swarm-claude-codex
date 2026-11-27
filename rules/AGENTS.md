@@ -74,6 +74,9 @@ Then auto-repair whatever is missing:
   # Multi-turn follow-up on an existing session
   node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Claude follow-up" --json -- "Verify edge case B."
   ```
+- **Long-running & nested timeouts**:
+  - Default timeout is `1800s` (30 minutes, overridable via `--timeout <sec>` or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Avoid passing artificially short timeouts for multi-step engineering, remote SSH, or full test-suite tasks.
+  - When a parent run delegates to a child run (`Claude <-> Codex`), keep the parent timeout strictly longer than the child timeout, or launch long child tasks asynchronously (`wait: false`) and poll `external_swarm_status` instead of risking premature synchronous timeouts.
 - For very large prompts, pipe via stdin with `--prompt -`.
 
 ## 3. Bidirectional `claude <-> codex` Mutual Calls

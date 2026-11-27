@@ -158,6 +158,7 @@ Environment overrides:
 - `CLAUDE_CONFIG_PATH` — Custom `.claude.json` path
 - `CODEX_HOME` — Custom `.codex` directory
 - `CLAUDE_BIN` / `CODEX_BIN` — Explicit CLI binary overrides
+- `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Override default subprocess timeout in seconds (default `1800`)
 - `AGY_MAX_DELEGATION_DEPTH` — Override max recursion depth (default `4`)
 
 ---

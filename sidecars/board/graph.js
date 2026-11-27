@@ -289,8 +289,8 @@
           ? r.status
           : "running";
       const isActive = ACTIVE_STATUSES.has(replayStatus);
-      const isKilled = replayStatus === "killed" || replayStatus === "interrupted";
-      const isFailed = replayStatus === "failed" || replayStatus === "timeout";
+      const isKilled = replayStatus === "timeout" || replayStatus === "killed" || replayStatus === "interrupted";
+      const isFailed = replayStatus === "failed";
       const isHot = Boolean(activeStep && activeStep.runId === n.runId);
 
       const classes = ["node", "graph-node"];

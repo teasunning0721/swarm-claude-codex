@@ -385,6 +385,7 @@ pre {
 }
 .pill-dot.running { background: var(--sw-success); }
 .pill-dot.done { background: var(--sw-tool); }
+.pill-dot.stopped { background: var(--sw-warning); }
 .pill-dot.failed { background: var(--sw-error); }
 
 /* Underline Tabs (Swarm parity) */
@@ -642,6 +643,10 @@ pre {
   border-left: 3px solid var(--sw-success);
   padding-left: 10px;
 }
+.run-card.is-stopped {
+  border-left: 3px solid var(--sw-warning);
+  padding-left: 10px;
+}
 .run-card.is-failed {
   border-left: 3px solid var(--sw-error);
   padding-left: 10px;
@@ -703,8 +708,8 @@ pre {
   background: var(--sw-fg-faint);
 }
 .st-dot.done { background: var(--sw-success); }
-.st-dot.failed,
-.st-dot.timeout { background: var(--sw-error); }
+.st-dot.failed { background: var(--sw-error); }
+.st-dot.timeout,
 .st-dot.killed,
 .st-dot.interrupted { background: var(--sw-warning); }
 
@@ -990,6 +995,10 @@ pre {
   border-left: 3px solid var(--sw-success);
   padding-left: 9px;
 }
+.tree-card.is-stopped {
+  border-left: 3px solid var(--sw-warning);
+  padding-left: 9px;
+}
 .tree-card.is-failed {
   border-left: 3px solid var(--sw-error);
   padding-left: 9px;
@@ -1238,8 +1247,8 @@ pre {
 .graph .status-dot.running,
 .graph .status-dot.starting { fill: var(--sw-success); }
 .graph .status-dot.done { fill: var(--sw-tool); }
-.graph .status-dot.failed,
-.graph .status-dot.timeout { fill: var(--sw-error); }
+.graph .status-dot.failed { fill: var(--sw-error); }
+.graph .status-dot.timeout,
 .graph .status-dot.killed,
 .graph .status-dot.interrupted { fill: var(--sw-warning); }
 
@@ -1476,15 +1485,23 @@ pre {
   color: var(--sw-tool);
   background: color-mix(in srgb, var(--sw-tool) 14%, transparent);
 }
-.status-badge.failed,
-.status-badge.timeout {
+.status-badge.failed {
   color: var(--sw-error);
   background: color-mix(in srgb, var(--sw-error) 14%, transparent);
 }
+.status-badge.timeout,
 .status-badge.killed,
 .status-badge.interrupted {
   color: var(--sw-warning);
   background: color-mix(in srgb, var(--sw-warning) 15%, transparent);
+}
+.badge.badge-status.stopped {
+  color: var(--sw-warning);
+  background: color-mix(in srgb, var(--sw-warning) 15%, transparent);
+}
+.badge.badge-status.failed {
+  color: var(--sw-error);
+  background: color-mix(in srgb, var(--sw-error) 14%, transparent);
 }
 
 .detail-main {

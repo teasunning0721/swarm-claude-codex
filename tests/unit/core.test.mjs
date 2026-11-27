@@ -21,10 +21,12 @@ import * as store from "../../lib/store.mjs";
 import { createStreamParser } from "../../lib/parsers.mjs";
 import {
   DEFAULT_MAX_DELEGATION_DEPTH,
+  DEFAULT_TIMEOUT_SEC,
   buildClaudeInvocation,
   buildCodexInvocation,
   buildMcpInjectionArgs,
   followUpRun,
+  getDefaultTimeoutSec,
   getMaxDelegationDepth,
   resolveCodexReviewModelFromHostConfig,
   spawnRun,
@@ -1855,4 +1857,28 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.ok(store.readRun(convB.runId, { runsDir, reconcileStale: false }));
   assert.ok(store.readRun(activeRun.runId, { runsDir, reconcileStale: false }));
   assert.equal(store.listRunsTree({ runsDir, conversationId: "conv-alpha-1" }).runs.length, 2);
+});
+
+test("Default timeout (1800s + EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC) and summarizeRuns stopped vs failed separation", () => {
+  assert.equal(DEFAULT_TIMEOUT_SEC, 1800);
+  assert.equal(getDefaultTimeoutSec({}), 1800);
+  assert.equal(getDefaultTimeoutSec({ EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "2400" }), 2400);
+  assert.equal(getDefaultTimeoutSec({ EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "-5" }), 1800);
+
+  const summary = store.summarizeRuns([
+    { status: "running" },
+    { status: "starting" },
+    { status: "done" },
+    { status: "timeout" },
+    { status: "killed" },
+    { status: "interrupted" },
+    { status: "failed" },
+  ]);
+  assert.deepEqual(summary, {
+    running: 2,
+    done: 1,
+    stopped: 3,
+    failed: 1,
+    total: 7,
+  });
 });

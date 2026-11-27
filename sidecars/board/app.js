@@ -2,6 +2,7 @@
   const $ = (id) => document.getElementById(id);
 
   const ACTIVE_STATUSES = new Set(["running", "starting"]);
+  const STOPPED_STATUSES = new Set(["timeout", "killed", "interrupted"]);
   const VALID_TABS = new Set(["overview", "tree", "graph", "raw"]);
   const POLL_ACTIVE_MS = 700;
   const POLL_IDLE_MS = 1500;
@@ -44,8 +45,8 @@
     tree: [],
     roots: [],
     runsDir: "",
-    summary: { running: 0, done: 0, failed: 0, total: 0 },
-    statusFilter: "all", // "all" | "running" | "done" | "failed"
+    summary: { running: 0, done: 0, stopped: 0, failed: 0, total: 0 },
+    statusFilter: "all", // "all" | "running" | "done" | "stopped" | "failed"
     search: "",
     collapsedNodes: new Set(),
     selectedRunId: null,
@@ -306,6 +307,7 @@
   function statusCategory(status) {
     if (ACTIVE_STATUSES.has(status)) return "running";
     if (status === "done") return "done";
+    if (STOPPED_STATUSES.has(status)) return "stopped";
     return "failed";
   }
 
@@ -677,7 +679,12 @@
     const el = $("overview-active");
     if (!el) return;
     const activeRuns = state.runs.filter((r) => ACTIVE_STATUSES.has(r.status));
-    if (activeRuns.length === 0 || state.statusFilter === "done" || state.statusFilter === "failed") {
+    if (
+      activeRuns.length === 0 ||
+      state.statusFilter === "done" ||
+      state.statusFilter === "stopped" ||
+      state.statusFilter === "failed"
+    ) {
       el.classList.add("hidden");
       el.innerHTML = "";
       return;
@@ -709,8 +716,18 @@
 
   function renderRunCardHtml(run) {
     const active = ACTIVE_STATUSES.has(run.status);
-    const failed = statusCategory(run.status) === "failed";
-    const cardClass = active ? "is-active" : failed ? "is-failed" : "";
+    const cat = statusCategory(run.status);
+    const cardClass = active
+      ? "is-active"
+      : cat === "failed"
+        ? "is-failed"
+        : cat === "stopped"
+          ? "is-stopped"
+          : "";
+    const statusPillHtml =
+      cat === "stopped" || cat === "failed"
+        ? `<span class="badge badge-status ${cat}">${esc(statusLabel(run.status))}</span>`
+        : "";
     const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
     const modeClass = String(run.mode || "").includes("full")
       ? "danger"
@@ -759,6 +776,7 @@
             <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
             <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
             <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
+            ${statusPillHtml}
             ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
             ${finiteNumOrZero(run.depth) > 0 ? `<span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>` : ""}
           </div>
@@ -825,9 +843,11 @@
     $("count-total").textContent = String(s.total ?? 0);
     $("count-running").textContent = String(s.running ?? 0);
     $("count-done").textContent = String(s.done ?? 0);
+    const stoppedEl = $("count-stopped");
+    if (stoppedEl) stoppedEl.textContent = String(s.stopped ?? 0);
     $("count-failed").textContent = String(s.failed ?? 0);
 
-    const finishedCount = (s.done ?? 0) + (s.failed ?? 0);
+    const finishedCount = (s.done ?? 0) + (s.stopped ?? 0) + (s.failed ?? 0);
     const clearBtn = $("btn-clear");
     clearBtn.disabled = finishedCount === 0;
     const scopeHint = activeConversationScope() ? " in this chat" : "";
@@ -909,8 +929,18 @@
     if (!nodeOrDescendantMatches(node)) return "";
     const r = node.run;
     const active = ACTIVE_STATUSES.has(r.status);
-    const failed = statusCategory(r.status) === "failed";
-    const cardClass = active ? "is-active" : failed ? "is-failed" : "";
+    const cat = statusCategory(r.status);
+    const cardClass = active
+      ? "is-active"
+      : cat === "failed"
+        ? "is-failed"
+        : cat === "stopped"
+          ? "is-stopped"
+          : "";
+    const statusPillHtml =
+      cat === "stopped" || cat === "failed"
+        ? `<span class="badge badge-status ${cat}">${esc(statusLabel(r.status))}</span>`
+        : "";
     const agentClass = r.agent === "codex" ? "codex" : r.agent === "claude" ? "claude" : "";
     const hasChildren = Array.isArray(node.children) && node.children.length > 0;
     const isCollapsed = state.collapsedNodes.has(r.runId);
@@ -970,6 +1000,7 @@
               <span class="badge badge-agent ${agentClass}">${esc(String(r.agent || "CLI").toUpperCase())}</span>
               ${r.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(r.caller))}</span>` : ""}
               <span class="badge badge-mode">${esc(r.mode || "readonly")}</span>
+              ${statusPillHtml}
             </div>
             <span class="card-right">${esc(rollupParts.join(" · "))}</span>
           </div>
@@ -1765,7 +1796,7 @@
     state.tree = Array.isArray(data.tree) ? data.tree : [];
     state.roots = Array.isArray(data.roots) ? data.roots : [];
     if (data.runsDir) state.runsDir = data.runsDir;
-    state.summary = data.summary || { running: 0, done: 0, failed: 0, total: data.runs.length };
+    state.summary = data.summary || { running: 0, done: 0, stopped: 0, failed: 0, total: data.runs.length };
     updateLiveIndicator();
     renderHeaderCountsAndButtons();
 
