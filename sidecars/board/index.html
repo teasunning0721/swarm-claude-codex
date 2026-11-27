@@ -35,6 +35,11 @@
         </div>
       </div>
 
+      <div id="scope-bar" class="scope-bar hidden" role="group" aria-label="Conversation scope" data-testid="ext-swarm-scope">
+        <button type="button" class="scope-btn active" data-scope="chat" aria-pressed="true" data-testid="ext-swarm-scope-chat">This chat</button>
+        <button type="button" class="scope-btn" data-scope="all" aria-pressed="false" data-testid="ext-swarm-scope-all">All chats <span id="scope-other-badge" class="scope-badge hidden"></span></button>
+      </div>
+
       <div class="summary-bar" role="group" aria-label="Filter runs by status" data-testid="ext-swarm-summary">
         <button type="button" class="stat-pill active" data-filter="all" aria-pressed="true">
           <span class="stat-label">Total</span>
@@ -102,7 +107,10 @@
             <p id="empty-body" class="empty-body">
               Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.
             </p>
-            <button id="btn-empty-spawn" type="button" class="primary-btn sm empty-cta">+ Spawn Subagent</button>
+            <div class="empty-actions">
+              <button id="btn-empty-spawn" type="button" class="primary-btn sm empty-cta">+ Spawn Subagent</button>
+              <button id="btn-empty-view-all" type="button" class="ghost-btn sm empty-cta hidden" data-testid="ext-swarm-empty-view-all">View all chats</button>
+            </div>
             <p class="empty-hint">
               <span class="live-dot" aria-hidden="true"></span>
               <span>Watching external swarm store</span>
@@ -242,6 +250,20 @@
     </header>
 
     <main class="main detail-main">
+      <!-- Active Running Banner (visible while status is starting/running) -->
+      <section id="detail-running-banner" class="running-banner hidden" role="status" aria-live="polite" data-testid="ext-swarm-detail-running">
+        <span class="st-spinner lg" aria-hidden="true"></span>
+        <div class="running-banner-copy">
+          <div class="running-banner-top">
+            <span id="detail-running-state" class="running-banner-state">Running</span>
+            <span class="running-banner-sep" aria-hidden="true">·</span>
+            <span id="detail-running-elapsed" class="running-banner-elapsed mono live-duration">0s</span>
+            <span id="detail-running-pid" class="running-banner-pid mono"></span>
+          </div>
+          <div id="detail-running-activity" class="running-banner-activity animate-shimmer-text">Subagent is running...</div>
+        </div>
+      </section>
+
       <!-- Metadata card -->
       <section id="detail-meta" class="meta-card" aria-label="Subagent metadata"></section>
 
@@ -335,6 +357,10 @@
       <!-- Event Timeline -->
       <div id="timeline" class="timeline" data-testid="ext-swarm-timeline" aria-live="polite" aria-relevant="additions"></div>
       <div id="timeline-empty" class="timeline-empty hidden">No events match this filter.</div>
+      <div id="timeline-live-footer" class="timeline-live-footer hidden" role="status" aria-live="polite" data-testid="ext-swarm-timeline-running">
+        <span class="st-spinner sm" aria-hidden="true"></span>
+        <span id="timeline-live-text" class="timeline-live-text animate-shimmer-text">Running — streaming live events…</span>
+      </div>
     </main>
 
     <button id="btn-jump-latest" type="button" class="jump-btn hidden">

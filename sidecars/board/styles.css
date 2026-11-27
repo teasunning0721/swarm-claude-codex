@@ -709,6 +709,8 @@ pre {
 .st-dot.interrupted { background: var(--sw-warning); }
 
 .st-spinner {
+  display: inline-block;
+  flex: none;
   width: 12px;
   height: 12px;
   border-radius: 50%;
@@ -716,7 +718,81 @@ pre {
   border-top-color: var(--sw-success);
   animation: spin 0.85s linear infinite;
 }
+.st-spinner.xs {
+  width: 10px;
+  height: 10px;
+  border-width: 1.75px;
+}
+.st-spinner.sm {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+}
+.st-spinner.lg {
+  width: 18px;
+  height: 18px;
+  border-width: 2.25px;
+}
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Scope Switcher (This chat vs All chats) */
+.scope-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--r-md);
+  background: var(--sw-fill);
+  border: 1px solid var(--sw-line);
+}
+.scope-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--sw-fg-muted);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.scope-btn:hover {
+  color: var(--sw-fg);
+}
+.scope-btn.active {
+  background: var(--sw-bg);
+  color: var(--sw-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.scope-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sw-fg) 10%, transparent);
+  color: var(--sw-fg-muted);
+  font-family: var(--sw-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
 
 /* Badges */
 .badge {
@@ -1417,6 +1493,81 @@ pre {
   gap: 10px;
   min-width: 0;
   max-width: 100%;
+}
+
+/* Active Running Banner & Live Timeline Footer */
+.running-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 9px 12px;
+  border-radius: var(--r-lg);
+  border: 1px solid color-mix(in srgb, var(--sw-success) 38%, transparent);
+  background: color-mix(in srgb, var(--sw-success) 10%, var(--sw-card));
+}
+.running-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.running-banner-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+.running-banner-state {
+  font-weight: 600;
+  color: var(--sw-success);
+}
+.running-banner-sep {
+  color: var(--sw-fg-faint);
+}
+.running-banner-elapsed {
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.running-banner-pid {
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-muted);
+}
+.running-banner-pid:empty {
+  display: none;
+}
+.running-banner-activity {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.timeline-live-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 11px;
+  border-radius: var(--r-md);
+  border: 1px dashed color-mix(in srgb, var(--sw-success) 38%, transparent);
+  background: color-mix(in srgb, var(--sw-success) 6%, transparent);
+  font-size: var(--text-xs);
+}
+.timeline-live-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Metadata grid */

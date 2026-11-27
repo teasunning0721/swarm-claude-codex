@@ -68,21 +68,29 @@ node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<
 node "$DELEGATE" codex  --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Codex follow-up" --json -- "Explain why approach B is safer."
 ```
 
-### 5. Inspect, List, and Kill Runs
+### 5. Inspect, List, Kill, and Clean Up Finished Runs
 
 ```bash
+node "$DELEGATE" --list --this-chat --json
 node "$DELEGATE" --list --json
 node "$DELEGATE" --status "<runId>" --json
 node "$DELEGATE" --kill "<runId>" --cascade --json
+
+# Self-service cleanup of finished/failed/killed/timeout runs (active runs are never deleted)
+node "$DELEGATE" --clear-finished --this-chat --json
+node "$DELEGATE" --clear-finished --keep-latest 5 --json
+node "$DELEGATE" --clear-finished --older-than-hours 24 --json
 ```
 
 ### 6. Parallel Cross-Model Run
 
 Issue two tool calls in the same turn (one for `claude`, one for `codex`, both with `--mode readonly` or `--mode review` and `--json`) and synthesize both answers once complete.
 
-## Bidirectional Mutual Calls (`claude <-> codex`)
+## Conversation Isolation & Bidirectional Mutual Calls (`claude <-> codex`)
 
-Runs launched through `external-swarm` automatically inject the `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can spawn each other as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
+Runs launched inside Antigravity automatically record `ANTIGRAVITY_CONVERSATION_ID` (and propagate `EXTERNAL_SWARM_CONVERSATION_ID` to all child runs and follow-ups), keeping each Antigravity conversation isolated by default in the External Swarm panel.
+
+Runs launched through `external-swarm` automatically inject the `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can spawn each other as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
 
 ## Useful Options
 
@@ -90,6 +98,9 @@ Runs launched through `external-swarm` automatically inject the `external_swarm`
 - `--effort <low|medium|high|xhigh>`: Override reasoning effort.
 - `--title "<text>"`: Concise task title displayed on the **External Swarm** side-pane board.
 - `--parent-run-id <id>`: Attach run as a child of an existing `runId`.
+- `--conversation-id <id>`: Override host conversation ID (auto-detected from `ANTIGRAVITY_CONVERSATION_ID`).
+- `--this-chat`: Restrict `--list` or `--clear-finished` to the current Antigravity conversation.
+- `--clear-finished` / `--prune`: Clean up finished runs safely without touching active runs (combine with `--this-chat`, `--keep-latest <n>`, `--older-than-hours <n>`, or repeatable `--run-id <id>`).
 - `--caller <name>`: Override caller label (`antigravity`, `claude`, `codex`, `cli`, `panel`).
 - `--timeout <seconds>`: Subprocess timeout (default `300`).
 - `--prompt "<text>"`: Alternative to passing prompt after `--` (use `--prompt -` to read from stdin).

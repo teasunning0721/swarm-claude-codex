@@ -1259,3 +1259,152 @@ test("Sidecar conditional /api/runs?sig polling and SSE client cap prevent HTTP/
   assert.equal(runsRes.status, 200);
   assert.equal(runsRes.json.runs.length, 1);
 });
+
+test("Conversation isolation (This chat vs All chats) and active detail running spinner UI", async (t) => {
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createTempSandbox("ext-swarm-conv-spin-");
+  const onCleanup = withSandboxCleanup(t, sb);
+
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.baseEnv,
+  });
+  onCleanup(() => sidecar.stop());
+
+  // Seed runs in two distinct Antigravity conversations (conv-alpha has 1 running + 1 done; conv-beta has 1 done)
+  seedRun(sb.runsDir, {
+    runId: "conv_a_active",
+    agent: "claude",
+    title: "Alpha Active Worker",
+    status: "running",
+    pid: process.pid,
+    conversationId: "conv-alpha",
+    startedAt: Date.now() - 2000,
+    updatedAt: Date.now(),
+    finishedAt: null,
+    lastEvent: "Inspecting module graph...",
+  });
+  seedRun(sb.runsDir, {
+    runId: "conv_a_done",
+    agent: "codex",
+    title: "Alpha Done Worker",
+    status: "done",
+    conversationId: "conv-alpha",
+  });
+  seedRun(sb.runsDir, {
+    runId: "conv_b_done",
+    agent: "claude",
+    title: "Beta Isolated Worker",
+    status: "done",
+    conversationId: "conv-beta",
+  });
+
+  // API-level isolation check
+  const apiAlpha = await sidecar.fetchJson("/api/runs?conversationId=conv-alpha");
+  assert.equal(apiAlpha.status, 200);
+  assert.equal(apiAlpha.json.runs.length, 2);
+  assert.equal(apiAlpha.json.otherRunsCount, 1);
+  assert.ok(apiAlpha.json.runs.every((r) => r.conversationId === "conv-alpha"));
+
+  // Open sidecar UI scoped to conv-alpha (exact query param Antigravity passes)
+  const page = await openCdpPage(
+    browserBin,
+    `${sidecar.baseUrl}/?token=${sidecar.token}&conversationId=conv-alpha`,
+  );
+  onCleanup(() => page.close());
+
+  await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 2"), {
+    label: "conv-alpha renders exactly 2 isolated runs",
+  });
+
+  // Scope bar visible, This chat active, Beta run is NOT shown
+  const initialUi = await page.evaluate(`({
+    scopeVisible: !document.querySelector('#scope-bar').classList.contains('hidden'),
+    chatActive: document.querySelector('[data-scope="chat"]').classList.contains('active'),
+    otherBadge: document.querySelector('#scope-other-badge').textContent.trim(),
+    hasBeta: document.querySelector('#runs-list').textContent.includes('Beta Isolated Worker'),
+  })`);
+  assert.equal(initialUi.scopeVisible, true);
+  assert.equal(initialUi.chatActive, true);
+  assert.equal(initialUi.otherBadge, "+1");
+  assert.equal(initialUi.hasBeta, false);
+
+  // Open Detail view of running Alpha worker -> verify spinning badge, running banner, and live timeline footer
+  await page.evaluate(`document.querySelector('#runs-list .run-card[data-run-id="conv_a_active"]').click()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden')"), {
+    label: "Detail view opened for active run",
+  });
+  const activeDetail = await page.evaluate(`({
+    badgeText: document.querySelector('#detail-status-badge').textContent.trim(),
+    hasBadgeSpinner: Boolean(document.querySelector('#detail-status-badge .st-spinner')),
+    bannerVisible: !document.querySelector('#detail-running-banner').classList.contains('hidden'),
+    hasBannerSpinner: Boolean(document.querySelector('#detail-running-banner .st-spinner')),
+    bannerActivity: document.querySelector('#detail-running-activity').textContent.trim(),
+    footerVisible: !document.querySelector('#timeline-live-footer').classList.contains('hidden'),
+    hasFooterSpinner: Boolean(document.querySelector('#timeline-live-footer .st-spinner')),
+  })`);
+  assert.equal(activeDetail.badgeText, "Running");
+  assert.equal(activeDetail.hasBadgeSpinner, true);
+  assert.equal(activeDetail.bannerVisible, true);
+  assert.equal(activeDetail.hasBannerSpinner, true);
+  assert.match(activeDetail.bannerActivity, /Inspecting module graph/);
+  assert.equal(activeDetail.footerVisible, true);
+  assert.equal(activeDetail.hasFooterSpinner, true);
+
+  // Verify narrow 320x640 viewport has zero horizontal overflow with running banner + scope bar
+  await page.send("Emulation.setDeviceMetricsOverride", {
+    width: 320,
+    height: 640,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  const detailOverflow = await page.evaluate(`({
+    sw: document.documentElement.scrollWidth,
+    cw: document.documentElement.clientWidth,
+  })`);
+  assert.ok(detailOverflow.sw <= detailOverflow.cw, `Detail overflow at 320px: ${detailOverflow.sw} > ${detailOverflow.cw}`);
+
+  // Go back, open done run -> running banner & spinners must be hidden
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back to board",
+  });
+  await page.evaluate(`document.querySelector('#runs-list .run-card[data-run-id="conv_a_done"]').click()`);
+  await waitFor(() => page.evaluate("!document.querySelector('#view-detail').classList.contains('hidden') && document.querySelector('#detail-status-badge').textContent.trim() === 'Done'"), {
+    label: "Done detail view opened",
+  });
+  const doneDetail = await page.evaluate(`({
+    hasBadgeSpinner: Boolean(document.querySelector('#detail-status-badge .st-spinner')),
+    bannerHidden: document.querySelector('#detail-running-banner').classList.contains('hidden'),
+    footerHidden: document.querySelector('#timeline-live-footer').classList.contains('hidden'),
+  })`);
+  assert.equal(doneDetail.hasBadgeSpinner, false);
+  assert.equal(doneDetail.bannerHidden, true);
+  assert.equal(doneDetail.footerHidden, true);
+
+  // Back to board -> Clear in "This chat" clears ONLY conv_a_done (leaves conv_a_active and conv_b_done untouched)
+  await page.evaluate("document.querySelector('#btn-back').click()");
+  await waitFor(() => page.evaluate("!document.querySelector('#view-board').classList.contains('hidden')"), {
+    label: "Back to board before clear",
+  });
+  await page.evaluate("document.querySelector('#btn-clear').click()");
+  await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 1"), {
+    label: "Clear in This chat removed only conv_a_done",
+  });
+
+  // Switch scope to All chats -> reveals conv_b_done alongside conv_a_active
+  await page.evaluate(`document.querySelector('[data-scope="all"]').click()`);
+  await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 2"), {
+    label: "All chats scope shows conv_a_active + untouched conv_b_done",
+  });
+  const allText = await page.evaluate("document.querySelector('#runs-list').textContent");
+  assert.match(allText, /Beta Isolated Worker/);
+
+  assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
+  assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
+});

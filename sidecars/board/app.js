@@ -19,9 +19,26 @@
     return "overview";
   }
 
+  function resolveHostConversationId() {
+    try {
+      const fromBridge = String(window.sidecar?.conversationId || "").trim();
+      if (fromBridge) return fromBridge;
+      const fromUrl = String(new URLSearchParams(window.location.search).get("conversationId") || "").trim();
+      if (fromUrl) return fromUrl;
+    } catch {
+      // ignore
+    }
+    return "";
+  }
+
+  const hostConversationId = resolveHostConversationId();
+
   const state = {
     view: "board", // "board" | "detail"
     activeTab: resolveInitialTab(),
+    conversationId: hostConversationId,
+    scope: hostConversationId ? "chat" : "all", // "chat" | "all"
+    otherRunsCount: 0,
     runs: [],
     runsById: new Map(),
     tree: [],
@@ -762,7 +779,48 @@
     `;
   }
 
+  function activeConversationScope() {
+    return state.scope === "chat" && state.conversationId ? state.conversationId : "";
+  }
+
+  function renderScopeBar() {
+    const bar = $("scope-bar");
+    if (!bar) return;
+    if (!state.conversationId) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    bar.querySelectorAll(".scope-btn[data-scope]").forEach((btn) => {
+      const active = btn.dataset.scope === state.scope;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const badge = $("scope-other-badge");
+    if (badge) {
+      const showOther = state.scope === "chat" && state.otherRunsCount > 0;
+      badge.classList.toggle("hidden", !showOther);
+      if (showOther) {
+        badge.textContent = `+${state.otherRunsCount}`;
+      }
+    }
+  }
+
+  function switchScope(nextScope) {
+    const normalized = nextScope === "all" || !state.conversationId ? "all" : "chat";
+    if (state.scope === normalized) return;
+    state.scope = normalized;
+    state.lastSig = "";
+    state.boardKey = "";
+    state.treeKey = "";
+    renderScopeBar();
+    void fetchRuns({ force: true }).finally(() => {
+      scheduleNextPoll();
+    });
+  }
+
   function renderHeaderCountsAndButtons() {
+    renderScopeBar();
     const s = state.summary;
     $("count-total").textContent = String(s.total ?? 0);
     $("count-running").textContent = String(s.running ?? 0);
@@ -772,10 +830,11 @@
     const finishedCount = (s.done ?? 0) + (s.failed ?? 0);
     const clearBtn = $("btn-clear");
     clearBtn.disabled = finishedCount === 0;
+    const scopeHint = activeConversationScope() ? " in this chat" : "";
     clearBtn.title =
       finishedCount > 0
-        ? `Clear ${finishedCount} finished run${finishedCount === 1 ? "" : "s"}`
-        : "No finished runs to clear";
+        ? `Clear ${finishedCount} finished run${finishedCount === 1 ? "" : "s"}${scopeHint}`
+        : `No finished runs to clear${scopeHint}`;
 
     document.querySelectorAll(".stat-pill").forEach((btn) => {
       const isSelected = btn.dataset.filter === state.statusFilter;
@@ -787,7 +846,7 @@
   function renderOverview({ force = false } = {}) {
     const visible = getFilteredRuns();
     const sig =
-      `${state.statusFilter}|${state.search}|` +
+      `${state.scope}|${state.otherRunsCount}|${state.statusFilter}|${state.search}|` +
       visible
         .map((r) => `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.lastEvent}:${(r.childRunIds || []).length}`)
         .join(";");
@@ -800,21 +859,40 @@
 
     const listEl = $("runs-list");
     const emptyEl = $("empty-state");
+    const viewAllBtn = $("btn-empty-view-all");
 
     if (visible.length === 0) {
       listEl.innerHTML = "";
       emptyEl.classList.remove("hidden");
       if (state.runs.length === 0) {
-        $("empty-title").textContent = "No external subagents yet";
-        $("empty-body").innerHTML =
-          "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.";
+        if (activeConversationScope()) {
+          $("empty-title").textContent = "No external subagents in this chat yet";
+          $("empty-body").innerHTML =
+            state.otherRunsCount > 0
+              ? `Subagents launched in this Antigravity chat appear here isolated from other chats. There ${state.otherRunsCount === 1 ? "is" : "are"} <strong>${state.otherRunsCount}</strong> run${state.otherRunsCount === 1 ? "" : "s"} in other chats.`
+              : "Subagents dispatched from this Antigravity chat via <code>delegate.mjs</code>, MCP, or Spawn appear here live with isolated task trees.";
+          if (viewAllBtn) {
+            const showSwitch = state.otherRunsCount > 0;
+            viewAllBtn.classList.toggle("hidden", !showSwitch);
+            if (showSwitch) {
+              viewAllBtn.textContent = `View all chats (${state.otherRunsCount})`;
+            }
+          }
+        } else {
+          $("empty-title").textContent = "No external subagents yet";
+          $("empty-body").innerHTML =
+            "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.";
+          if (viewAllBtn) viewAllBtn.classList.add("hidden");
+        }
       } else {
         $("empty-title").textContent = "No matching subagents";
         $("empty-body").textContent = "Try clearing the search query or switching status filter.";
+        if (viewAllBtn) viewAllBtn.classList.add("hidden");
       }
       return;
     }
 
+    if (viewAllBtn) viewAllBtn.classList.add("hidden");
     emptyEl.classList.add("hidden");
     listEl.innerHTML = visible.map(renderRunCardHtml).join("");
   }
@@ -1168,7 +1246,40 @@
 
     const stBadge = $("detail-status-badge");
     stBadge.className = `status-badge ${run.status || ""}`;
-    stBadge.textContent = statusLabel(run.status);
+    if (active) {
+      stBadge.innerHTML = `<span class="st-spinner xs" aria-hidden="true"></span><span>${esc(statusLabel(run.status))}</span>`;
+    } else {
+      stBadge.textContent = statusLabel(run.status);
+    }
+
+    const runBanner = $("detail-running-banner");
+    if (runBanner) {
+      runBanner.classList.toggle("hidden", !active);
+      if (active) {
+        $("detail-running-state").textContent =
+          run.status === "starting" ? "Starting…" : "Running…";
+        const elapsedEl = $("detail-running-elapsed");
+        elapsedEl.dataset.startedAt = finiteNumOrEmpty(run.startedAt);
+        elapsedEl.textContent = fmtDuration(runElapsedMs(run));
+        $("detail-running-pid").textContent = run.pid ? `PID ${run.pid}` : "";
+        const actEl = $("detail-running-activity");
+        actEl.textContent = run.lastEvent || "Subagent is actively working...";
+        actEl.style.animationDelay = `-${Date.now() % SHIMMER_CYCLE_MS}ms`;
+      }
+    }
+
+    const liveFooter = $("timeline-live-footer");
+    if (liveFooter) {
+      liveFooter.classList.toggle("hidden", !active);
+      if (active) {
+        const liveText = $("timeline-live-text");
+        liveText.textContent =
+          run.status === "starting"
+            ? "Starting subagent — waiting for first event…"
+            : "Running — streaming live events…";
+        liveText.style.animationDelay = `-${Date.now() % SHIMMER_CYCLE_MS}ms`;
+      }
+    }
 
     $("btn-kill").classList.toggle("hidden", !active);
     $("btn-kill-tree").classList.toggle("hidden", !showKillTree);
@@ -1274,7 +1385,7 @@
               <span class="badge badge-agent ${agentCls}">${esc(String(child.agent || "CLI").toUpperCase())}</span>
               <span class="child-chip-title">${esc(child.title || child.runId)}</span>
             </span>
-            <span class="status-badge ${esc(child.status)}">${esc(statusLabel(child.status))}${childActive ? "…" : ""}</span>
+            <span class="status-badge ${esc(child.status)}">${childActive ? `<span class="st-spinner xs" aria-hidden="true"></span>` : ""}${esc(statusLabel(child.status))}${childActive ? "…" : ""}</span>
           </button>
         `;
       });
@@ -1582,6 +1693,7 @@
           title: title || undefined,
           cwd: cwd || undefined,
           parentRunId: parentRunId || undefined,
+          conversationId: state.conversationId || undefined,
           prompt,
           caller: "panel",
         }),
@@ -1618,9 +1730,16 @@
     if (runsPollInFlight && !force) return;
     runsPollInFlight = true;
     try {
-      const query = !force && state.lastSig
-        ? `/api/runs?sig=${encodeURIComponent(state.lastSig)}`
-        : "/api/runs";
+      const params = new URLSearchParams();
+      const convScope = activeConversationScope();
+      if (convScope) {
+        params.set("conversationId", convScope);
+      }
+      if (!force && state.lastSig) {
+        params.set("sig", state.lastSig);
+      }
+      const qs = params.toString();
+      const query = qs ? `/api/runs?${qs}` : "/api/runs";
       const data = await apiFetch(query, { method: "GET" });
       if (data && data.unchanged === true) {
         state.lastOk = Date.now();
@@ -1640,6 +1759,7 @@
     if (!data || !Array.isArray(data.runs)) return;
     state.lastOk = Date.now();
     state.lastSig = typeof data.sig === "string" ? data.sig : "";
+    state.otherRunsCount = Number(data.otherRunsCount || 0);
     state.runs = data.runs;
     state.runsById = new Map(data.runs.map((r) => [r.runId, r]));
     state.tree = Array.isArray(data.tree) ? data.tree : [];
@@ -1694,9 +1814,13 @@
 
   async function handleKillRun(runId, { cascade = false } = {}) {
     try {
+      const convScope = activeConversationScope();
       const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/kill`, {
         method: "POST",
-        body: JSON.stringify({ cascade }),
+        body: JSON.stringify({
+          cascade,
+          conversationId: convScope || undefined,
+        }),
       });
       if (Array.isArray(res.runs)) {
         applyRunsSnapshot(res);
@@ -1714,13 +1838,15 @@
 
   async function handleClearFinished() {
     try {
+      const convScope = activeConversationScope();
       const res = await apiFetch("/api/runs/clear", {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify(convScope ? { conversationId: convScope } : {}),
       });
       state.raw.cache.clear();
       applyRunsSnapshot(res);
-      toast(`Cleared ${res.removed ?? 0} finished run${res.removed === 1 ? "" : "s"}`);
+      const scopeSuffix = convScope ? " in this chat" : "";
+      toast(`Cleared ${res.removed ?? 0} finished run${res.removed === 1 ? "" : "s"}${scopeSuffix}`);
     } catch (err) {
       toast(`Clear failed: ${err.message}`);
     }
@@ -1860,6 +1986,16 @@
     const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
     next.focus();
     switchTab(next.dataset.tab);
+  });
+
+  document.querySelectorAll(".scope-btn[data-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchScope(btn.dataset.scope);
+    });
+  });
+
+  $("btn-empty-view-all")?.addEventListener("click", () => {
+    switchScope("all");
   });
 
   document.querySelectorAll(".stat-pill").forEach((btn) => {
@@ -2297,6 +2433,7 @@
   }
 
   // Boot
+  renderScopeBar();
   switchTab(state.activeTab);
   void fetchCapabilities();
   void fetchRuns({ force: true }).finally(() => {

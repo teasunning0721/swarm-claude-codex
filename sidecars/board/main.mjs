@@ -10,11 +10,13 @@ import {
   getRunsDir,
 } from "../../lib/paths.mjs";
 import {
-  clearFinishedRuns,
+  clearFinishedRunsDetailed,
   countRunEvents,
   ensureDirs,
+  isValidConversationId,
   isValidRunId,
   killRun,
+  listRuns,
   listRunsTree,
   readRun,
   readRunEvents,
@@ -251,14 +253,46 @@ function findTreeNode(nodes, targetRunId) {
   return null;
 }
 
-function buildRunsPayload(limit = 200) {
+function parseOptionalConversationId(raw) {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "Invalid conversationId");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (!isValidConversationId(trimmed)) {
+    throw new HttpError(400, "Invalid conversationId");
+  }
+  return trimmed;
+}
+
+function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
   const runsDir = getRunsDir();
-  const data = listRunsTree({ limit, reconcileStale: true, runsDir });
+  const validConvId = isValidConversationId(conversationId)
+    ? conversationId.trim()
+    : "";
+  const data = listRunsTree({
+    limit,
+    reconcileStale: true,
+    runsDir,
+    conversationId: validConvId,
+  });
+  let otherRunsCount = 0;
+  if (validConvId) {
+    const allCount = listRuns({
+      limit: 0,
+      reconcileStale: false,
+      runsDir,
+    }).length;
+    otherRunsCount = Math.max(0, allCount - data.summary.total);
+  }
   return {
     runs: data.runs,
     roots: data.roots,
     tree: data.tree,
     summary: data.summary,
+    conversationId: validConvId || null,
+    otherRunsCount,
     runsDir,
     updatedAt: Date.now(),
   };
@@ -304,13 +338,24 @@ function writeSseEvent(res, eventName, dataObj) {
 
 function broadcastSnapshot({ force = false } = {}) {
   if (sseClients.size === 0) return;
-  const payload = buildRunsPayload();
-  const sig = `${changeEpoch}#${runsSignature(payload)}`;
-  for (const [client, clientSig] of [...sseClients.entries()]) {
-    if (!force && sig === clientSig) continue;
-    const ok = writeSseEvent(client, "runs", { ...payload, epoch: changeEpoch });
+  const cacheByConv = new Map();
+  for (const [client, clientState] of [...sseClients.entries()]) {
+    const convId = clientState?.conversationId || "";
+    let entry = cacheByConv.get(convId);
+    if (!entry) {
+      const payload = buildRunsPayload(200, { conversationId: convId });
+      const sig = `${changeEpoch}#${convId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      entry = { payload, sig };
+      cacheByConv.set(convId, entry);
+    }
+    if (!force && entry.sig === clientState?.sig) continue;
+    const ok = writeSseEvent(client, "runs", {
+      ...entry.payload,
+      sig: entry.sig,
+      epoch: changeEpoch,
+    });
     if (ok) {
-      sseClients.set(client, sig);
+      sseClients.set(client, { sig: entry.sig, conversationId: convId });
     } else {
       sseClients.delete(client);
       try {
@@ -453,6 +498,16 @@ const server = http.createServer(async (req, res) => {
 
   // GET /api/runs
   if (method === "GET" && pathname === "/api/runs") {
+    let conversationId = "";
+    try {
+      conversationId = parseOptionalConversationId(url.searchParams.get("conversationId"));
+    } catch (err) {
+      sendJson(res, err instanceof HttpError ? err.status : 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid conversationId",
+      });
+      return;
+    }
     const rawLimit = url.searchParams.get("limit");
     let limit = 200;
     if (rawLimit !== null && rawLimit !== "") {
@@ -461,8 +516,8 @@ const server = http.createServer(async (req, res) => {
         limit = Math.min(parsed, 1000);
       }
     }
-    const payload = buildRunsPayload(limit);
-    const sig = `${changeEpoch}#${runsSignature(payload)}`;
+    const payload = buildRunsPayload(limit, { conversationId });
+    const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
     const clientSig = url.searchParams.get("sig");
     if (clientSig && clientSig === sig) {
       sendJson(res, 200, { unchanged: true, sig, updatedAt: payload.updatedAt });
@@ -474,6 +529,17 @@ const server = http.createServer(async (req, res) => {
 
   // GET /api/events (SSE)
   if (method === "GET" && pathname === "/api/events") {
+    let conversationId = "";
+    try {
+      conversationId = parseOptionalConversationId(url.searchParams.get("conversationId"));
+    } catch (err) {
+      sendJson(res, err instanceof HttpError ? err.status : 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid conversationId",
+      });
+      return;
+    }
+
     // Cap concurrent SSE streams below Chromium's 6-connection HTTP/1.1 per-origin limit
     // so stale or excessive streams can never starve document/API requests.
     while (sseClients.size >= MAX_SSE_CLIENTS) {
@@ -494,10 +560,10 @@ const server = http.createServer(async (req, res) => {
       "X-Accel-Buffering": "no",
     });
     res.write("retry: 2000\n\n");
-    const initial = buildRunsPayload();
-    const initialSig = `${changeEpoch}#${runsSignature(initial)}`;
-    sseClients.set(res, initialSig);
-    writeSseEvent(res, "runs", { ...initial, epoch: changeEpoch });
+    const initial = buildRunsPayload(200, { conversationId });
+    const initialSig = `${changeEpoch}#${conversationId}#${runsSignature(initial)}#${initial.otherRunsCount ?? 0}`;
+    sseClients.set(res, { sig: initialSig, conversationId });
+    writeSseEvent(res, "runs", { ...initial, sig: initialSig, epoch: changeEpoch });
 
     let cleaned = false;
     const cleanup = () => {
@@ -542,6 +608,8 @@ const server = http.createServer(async (req, res) => {
         throw new HttpError(400, "Invalid effort");
       }
 
+      const conversationId = parseOptionalConversationId(body.conversationId);
+
       const resolvedCaller =
         typeof body.caller === "string" && body.caller.trim()
           ? body.caller.trim()
@@ -562,6 +630,7 @@ const server = http.createServer(async (req, res) => {
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
         dangerFullAccess: Boolean(body.dangerFullAccess),
+        conversationId: conversationId || undefined,
         parentRunId: parentRunId || undefined,
         caller: resolvedCaller,
         bypassDepthGuard,
@@ -594,12 +663,39 @@ const server = http.createServer(async (req, res) => {
   // POST /api/runs/clear
   if (method === "POST" && pathname === "/api/runs/clear") {
     try {
-      await readJsonBody(req, { required: false });
-      const removed = clearFinishedRuns({ runsDir: getRunsDir() });
-      const payload = buildRunsPayload();
+      const body = await readJsonBody(req, { required: false });
+      const conversationId = parseOptionalConversationId(body.conversationId);
+      const olderThanMs =
+        body.olderThanMs !== undefined && body.olderThanMs !== null
+          ? Number(body.olderThanMs)
+          : body.olderThanHours !== undefined && body.olderThanHours !== null
+            ? Number(body.olderThanHours) * 3600 * 1000
+            : null;
+      const keepLatest =
+        body.keepLatest !== undefined && body.keepLatest !== null
+          ? Number.parseInt(String(body.keepLatest), 10)
+          : null;
+      const runIds = Array.isArray(body.runIds) ? body.runIds : null;
+
+      const clearRes = clearFinishedRunsDetailed({
+        runsDir: getRunsDir(),
+        conversationId,
+        olderThanMs: Number.isFinite(olderThanMs) && olderThanMs >= 0 ? olderThanMs : null,
+        keepLatest: Number.isInteger(keepLatest) && keepLatest >= 0 ? keepLatest : null,
+        runIds,
+      });
+      const payload = buildRunsPayload(200, { conversationId });
       changeEpoch += 1;
       broadcastSnapshot({ force: true });
-      sendJson(res, 200, { ok: true, removed, ...payload });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, 200, {
+        ok: true,
+        removed: clearRes.removed,
+        removedIds: clearRes.removedIds,
+        skippedActive: clearRes.skippedActive,
+        ...payload,
+        sig,
+      });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       sendJson(res, status, {
@@ -673,6 +769,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const runId = decodeRunIdParam(killMatch[1]);
       const body = await readJsonBody(req, { required: false });
+      const conversationId = parseOptionalConversationId(body.conversationId);
       const result = killRun(runId, {
         cascade: Boolean(body.cascade),
         runsDir: getRunsDir(),
@@ -683,8 +780,9 @@ const server = http.createServer(async (req, res) => {
       }
       changeEpoch += 1;
       broadcastSnapshot({ force: true });
-      const payload = buildRunsPayload();
-      sendJson(res, result.ok ? 200 : 500, { ...result, ...payload });
+      const payload = buildRunsPayload(200, { conversationId });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, result.ok ? 200 : 500, { ...result, ...payload, sig });
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
       sendJson(res, status, {

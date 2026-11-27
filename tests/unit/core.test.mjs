@@ -1750,3 +1750,109 @@ test("Regression (F4b): buildClaudeInvocation uses dontAsk, disallowedTools, and
   );
   assert.equal(fullInv.args.includes("--disallowedTools"), false);
 });
+
+test("Conversation isolation (ANTIGRAVITY_CONVERSATION_ID propagation) and selective cleanup (--clear-finished)", async (t) => {
+  const dir = makeTempDir(t, "conv-cleanup-");
+  const runsDir = path.join(dir, "runs");
+  const binDir = path.join(dir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const mockScript = path.join(dir, "mock-claude-conv.mjs");
+  fs.writeFileSync(
+    mockScript,
+    `
+for await (const _ of process.stdin) {}
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-conv-1" }));
+console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "CONV=" + (process.env.EXTERNAL_SWARM_CONVERSATION_ID || "") }] } }));
+console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+`,
+    "utf8",
+  );
+  const mockClaude = createMockCli(binDir, "claude", mockScript);
+
+  // 1. Auto-capture from ANTIGRAVITY_CONVERSATION_ID + propagate to child & follow-up
+  const convA = await spawnRun({
+    agent: "claude",
+    cwd: dir,
+    prompt: "hello A",
+    title: "Chat A Root",
+    env: { ...process.env, CLAUDE_BIN: mockClaude, ANTIGRAVITY_CONVERSATION_ID: "conv-alpha-1" },
+    runsDir,
+    swarmRoot: dir,
+  });
+  assert.equal(convA.ok, true, convA.stderrTail);
+  assert.equal(convA.conversationId, "conv-alpha-1");
+  assert.equal(convA.meta.conversationId, "conv-alpha-1");
+  assert.match(convA.text, /CONV=conv-alpha-1/);
+
+  // Child inherits parent's conversationId even without env var
+  const cleanEnv = { ...process.env, CLAUDE_BIN: mockClaude };
+  delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
+  delete cleanEnv.EXTERNAL_SWARM_CONVERSATION_ID;
+
+  const convAFollow = await followUpRun(convA.runId, {
+    prompt: "follow A",
+    env: cleanEnv,
+    runsDir,
+    swarmRoot: dir,
+  });
+  assert.equal(convAFollow.conversationId, "conv-alpha-1");
+
+  // Run in separate conversation B
+  const convB = await spawnRun({
+    agent: "claude",
+    cwd: dir,
+    prompt: "hello B",
+    title: "Chat B Root",
+    env: { ...cleanEnv, ANTIGRAVITY_CONVERSATION_ID: "conv-beta-2" },
+    runsDir,
+    swarmRoot: dir,
+  });
+  assert.equal(convB.conversationId, "conv-beta-2");
+
+  // listRunsTree strictly isolates by conversationId
+  const treeA = store.listRunsTree({ runsDir, conversationId: "conv-alpha-1" });
+  assert.equal(treeA.runs.length, 2);
+  assert.ok(treeA.runs.every((r) => r.conversationId === "conv-alpha-1"));
+
+  const treeB = store.listRunsTree({ runsDir, conversationId: "conv-beta-2" });
+  assert.equal(treeB.runs.length, 1);
+  assert.equal(treeB.runs[0].runId, convB.runId);
+
+  // Active run in conv A must never be cleared
+  const activeRun = store.createRun({
+    agent: "claude",
+    title: "Still Running",
+    conversationId: "conv-alpha-1",
+    parentPid: process.pid,
+    runsDir,
+  });
+  store.updateRun(activeRun.runId, { status: "running", pid: process.pid }, { runsDir });
+
+  // 2. delegate.mjs --clear-finished --this-chat --keep-latest 1 cleans only conv-alpha-1 finished runs beyond newest 1
+  const clearOut = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--clear-finished", "--this-chat", "--keep-latest", "1", "--json"],
+    {
+      env: {
+        ...cleanEnv,
+        AGY_SWARM_CONSOLE_DIR: dir,
+        ANTIGRAVITY_CONVERSATION_ID: "conv-alpha-1",
+      },
+      encoding: "utf8",
+      shell: false,
+      windowsHide: true,
+    },
+  );
+  assert.equal(clearOut.status, 0, clearOut.stderr);
+  const parsed = JSON.parse(clearOut.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.removed, 1);
+  assert.equal(parsed.skippedActive, 1);
+  assert.equal(parsed.conversationId, "conv-alpha-1");
+
+  // Chat B run and Chat A active run remain intact
+  assert.ok(store.readRun(convB.runId, { runsDir, reconcileStale: false }));
+  assert.ok(store.readRun(activeRun.runId, { runsDir, reconcileStale: false }));
+  assert.equal(store.listRunsTree({ runsDir, conversationId: "conv-alpha-1" }).runs.length, 2);
+});

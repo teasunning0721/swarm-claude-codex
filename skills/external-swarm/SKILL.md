@@ -32,18 +32,27 @@ Available MCP tools:
 
 ## Live Side-Pane Board & Controls
 
-The `external-swarm/board` sidecar watches the run store and pushes real-time SSE updates (`/api/events`) with polling fallback (`/api/runs`, `/api/runs/:runId`):
+The `external-swarm/board` sidecar watches the run store and serves conditional live polling (`/api/runs?sig=...`, `/api/runs/:runId`) alongside an SSE endpoint (`/api/events`):
 
+- **Per-Conversation Isolation**: Runs automatically capture `ANTIGRAVITY_CONVERSATION_ID` (and propagate `EXTERNAL_SWARM_CONVERSATION_ID` to child MCP/CLI runs). Inside Antigravity, the side pane defaults to **This chat** so different conversations never bleed into each other, with an optional **All chats** switch.
 - **Board Tabs**: `Overview` (live cards and filters), `Tree` (nested parent-child hierarchy), `Graph` (interactive SVG call graph with replay), and `Raw` (JSON tree payload).
-- **Detail Inspector**: Full metadata, collapsible prompt, filterable reasoning/tool/message timeline, parent/child navigation, **Send Follow-up**, and **Kill / Kill Tree**.
-- **Spawn Modal**: Launch new `claude` or `codex` runs directly from the side pane.
+- **Detail Inspector**: Active-run spinner banner + live streaming footer, full metadata, collapsible prompt, filterable reasoning/tool/message timeline, parent/child navigation, **Send Follow-up**, and **Kill / Kill Tree**.
+- **Spawn Modal**: Launch new `claude` or `codex` runs directly from the side pane (tagged to the active chat).
 
 ## Agent Guidelines
 
 1. **Always pass `--title "<task title>"`** when invoking `delegate.mjs` so each subagent node is clearly labeled in the board and tree.
-2. **Surface the side-pane pill** (following `ui-plugin-navigation`) whenever dispatching external CLI subagents while `external-swarm` is enabled:
+2. **Proactively clean up unneeded finished runs**: When finished subagent runs pile up or after wrapping up a task where old run logs are no longer needed, the main agent may clean up finished runs safely (active `running`/`starting` runs are never deleted):
+   ```bash
+   # Clear finished runs in the current Antigravity chat
+   node delegate.mjs --clear-finished --this-chat --json
+   # Or prune finished runs across chats (e.g. keep newest 5 or remove older than 24h)
+   node delegate.mjs --clear-finished --keep-latest 5 --json
+   node delegate.mjs --clear-finished --older-than-hours 24 --json
+   ```
+3. **Surface the side-pane pill** (following `ui-plugin-navigation`) whenever dispatching external CLI subagents while `external-swarm` is enabled:
    ```markdown
    [External Swarm](sidecar://external-swarm/board/)
    ```
    Emit at most one pill per response.
-3. **Plugin management**: Link to `[External Swarm](customization://external-swarm)` when the user wants to enable, disable, or configure the plugin.
+4. **Plugin management**: Link to `[External Swarm](customization://external-swarm)` when the user wants to enable, disable, or configure the plugin.

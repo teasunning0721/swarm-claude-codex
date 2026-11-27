@@ -11,7 +11,9 @@ import {
   spawnRun,
 } from "../lib/runner.mjs";
 import {
+  clearFinishedRunsDetailed,
   isPidAlive,
+  isValidConversationId,
   killRun,
   listRunsTree,
   readRun,
@@ -22,30 +24,37 @@ function printUsage() {
   const usage = [
     "Usage:",
     "  node delegate.mjs <claude|codex> [options] -- <prompt>",
-    "  node delegate.mjs --list [--json]",
+    "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
     "  node delegate.mjs --status <runId> [--json]",
     "  node delegate.mjs --kill <runId> [--cascade] [--json]",
+    "  node delegate.mjs --clear-finished [--this-chat | --conversation-id <id>] [--older-than-hours <n>] [--keep-latest <n>] [--run-id <id>...] [--json]",
     "",
     "Options:",
-    "  --cwd <dir>            Target working directory (default: current directory)",
-    "  --mode <mode>          readonly (default) | write | review",
-    "  --model <model>        Optional model override",
-    "  --effort <level>       Optional effort: low | medium | high | xhigh",
-    "  --title <text>         Short task title displayed in External Swarm panel",
-    "  --resume <id>          Resume an existing session/thread ID",
-    "  --parent-run-id <id>   Parent runId for task-tree lineage",
-    "  --caller <name>        Caller label (antigravity | claude | codex | cli | panel)",
-    "  --base <branch>        Base branch/ref for review mode",
-    "  --uncommitted          Review uncommitted changes (review mode)",
-    "  --timeout <sec>        Timeout in seconds (default: 300)",
-    "  --prompt <text>        Prompt text (use '-' to read from stdin)",
-    "  --danger-full-access   Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
-    "  --list                 List runs in parent-child tree order",
-    "  --status <runId>       Show run status and recent events",
-    "  --kill <runId>         Terminate a running subagent",
-    "  --cascade              With --kill, also terminate child runs",
-    "  --json                 Emit structured JSON result to stdout",
-    "  -h, --help             Show this help message",
+    "  --cwd <dir>               Target working directory (default: current directory)",
+    "  --mode <mode>             readonly (default) | write | review",
+    "  --model <model>           Optional model override",
+    "  --effort <level>          Optional effort: low | medium | high | xhigh",
+    "  --title <text>            Short task title displayed in External Swarm panel",
+    "  --resume <id>             Resume an existing session/thread ID",
+    "  --parent-run-id <id>      Parent runId for task-tree lineage",
+    "  --conversation-id <id>    Host conversation ID (auto-detected from ANTIGRAVITY_CONVERSATION_ID)",
+    "  --this-chat               Scope --list / --clear-finished to current host conversation",
+    "  --caller <name>           Caller label (antigravity | claude | codex | cli | panel)",
+    "  --base <branch>           Base branch/ref for review mode",
+    "  --uncommitted             Review uncommitted changes (review mode)",
+    "  --timeout <sec>           Timeout in seconds (default: 300)",
+    "  --prompt <text>           Prompt text (use '-' to read from stdin)",
+    "  --danger-full-access      Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
+    "  --list                    List runs in parent-child tree order",
+    "  --status <runId>          Show run status and recent events",
+    "  --kill <runId>            Terminate a running subagent",
+    "  --cascade                 With --kill, also terminate child runs",
+    "  --clear-finished, --prune Clean up finished/failed/killed/timeout runs (never touches active runs)",
+    "  --older-than-hours <n>    With --clear-finished, only remove runs older than N hours",
+    "  --keep-latest <n>         With --clear-finished, keep the newest N finished runs",
+    "  --run-id <id>             With --clear-finished, target specific finished runId (repeatable)",
+    "  --json                    Emit structured JSON result to stdout",
+    "  -h, --help                Show this help message",
   ];
   console.error(usage.join("\n"));
 }
@@ -71,6 +80,8 @@ function parseCliArgs(argv) {
     title: "",
     resume: "",
     parentRunId: "",
+    conversationId: "",
+    thisChat: false,
     caller: "",
     base: "",
     uncommitted: false,
@@ -82,6 +93,9 @@ function parseCliArgs(argv) {
     statusRunId: "",
     killRunId: "",
     cascade: false,
+    olderThanHours: null,
+    keepLatest: null,
+    targetRunIds: [],
   };
 
   const positionals = [];
@@ -117,6 +131,14 @@ function parseCliArgs(argv) {
       opts.action = "list";
       continue;
     }
+    if (arg === "--clear-finished" || arg === "--prune") {
+      opts.action = "clear";
+      continue;
+    }
+    if (arg === "--this-chat") {
+      opts.thisChat = true;
+      continue;
+    }
     if (arg === "--cascade") {
       opts.cascade = true;
       continue;
@@ -150,6 +172,31 @@ function parseCliArgs(argv) {
           break;
         case "--parent-run-id":
           opts.parentRunId = value;
+          break;
+        case "--conversation-id":
+          if (!isValidConversationId(value)) {
+            throw new Error(`Invalid --conversation-id value: ${value}`);
+          }
+          opts.conversationId = value.trim();
+          break;
+        case "--older-than-hours": {
+          const parsed = Number.parseFloat(value);
+          if (!Number.isFinite(parsed) || parsed < 0) {
+            throw new Error(`Invalid --older-than-hours value: ${value}`);
+          }
+          opts.olderThanHours = parsed;
+          break;
+        }
+        case "--keep-latest": {
+          const parsed = Number.parseInt(value, 10);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            throw new Error(`Invalid --keep-latest value: ${value}`);
+          }
+          opts.keepLatest = parsed;
+          break;
+        }
+        case "--run-id":
+          opts.targetRunIds.push(value);
           break;
         case "--caller":
           opts.caller = value;
@@ -252,19 +299,65 @@ async function main() {
   }
 
   if (opts.action === "list") {
-    const treeData = listRunsTree();
+    const scopeConvId =
+      opts.conversationId ||
+      (opts.thisChat
+        ? String(
+            process.env.EXTERNAL_SWARM_CONVERSATION_ID ||
+              process.env.ANTIGRAVITY_CONVERSATION_ID ||
+              "",
+          ).trim()
+        : "");
+    const treeData = listRunsTree({ conversationId: scopeConvId });
     if (opts.json) {
-      console.log(JSON.stringify(treeData, null, 2));
+      console.log(JSON.stringify({ ...treeData, conversationId: scopeConvId || null }, null, 2));
     } else {
       const s = treeData.summary;
       console.log(
-        `Runs: total=${s.total} running=${s.running} done=${s.done} failed=${s.failed}`,
+        `Runs${scopeConvId ? ` (chat=${scopeConvId})` : ""}: total=${s.total} running=${s.running} done=${s.done} failed=${s.failed}`,
       );
       if (treeData.tree.length === 0) {
         console.log("(no runs)");
       } else {
         printTreeNodes(treeData.tree);
       }
+    }
+    process.exit(0);
+  }
+
+  if (opts.action === "clear") {
+    const scopeConvId =
+      opts.conversationId ||
+      (opts.thisChat
+        ? String(
+            process.env.EXTERNAL_SWARM_CONVERSATION_ID ||
+              process.env.ANTIGRAVITY_CONVERSATION_ID ||
+              "",
+          ).trim()
+        : "");
+    if (opts.thisChat && !scopeConvId) {
+      throw new Error(
+        "--this-chat requires ANTIGRAVITY_CONVERSATION_ID or EXTERNAL_SWARM_CONVERSATION_ID to be set.",
+      );
+    }
+    const olderThanMs =
+      opts.olderThanHours !== null ? opts.olderThanHours * 3600 * 1000 : null;
+    const res = clearFinishedRunsDetailed({
+      conversationId: scopeConvId,
+      olderThanMs,
+      keepLatest: opts.keepLatest,
+      runIds: opts.targetRunIds.length > 0 ? opts.targetRunIds : null,
+    });
+    const out = {
+      ...res,
+      conversationId: scopeConvId || null,
+    };
+    if (opts.json) {
+      console.log(JSON.stringify(out, null, 2));
+    } else {
+      console.log(
+        `Cleared ${out.removed} finished run${out.removed === 1 ? "" : "s"}${scopeConvId ? ` in chat ${scopeConvId}` : ""} (skippedActive=${out.skippedActive}, remaining=${out.remaining}).`,
+      );
     }
     process.exit(0);
   }
@@ -360,6 +453,7 @@ async function main() {
     effort: opts.effort,
     title: opts.title,
     resume: opts.resume,
+    conversationId: opts.conversationId || undefined,
     parentRunId: opts.parentRunId || undefined,
     caller: opts.caller || undefined,
     base: opts.base,
@@ -375,6 +469,7 @@ async function main() {
     runId: result.runId,
     rootRunId: result.rootRunId,
     parentRunId: result.parentRunId,
+    conversationId: result.conversationId || result.meta?.conversationId || null,
     depth: result.depth,
     agent: result.agent,
     mode: result.mode,
