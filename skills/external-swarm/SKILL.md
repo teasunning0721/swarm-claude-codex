@@ -41,7 +41,8 @@ The `external-swarm/board` sidecar watches the run store and serves conditional 
 
 ## Agent Guidelines
 
-1. **Always pass `--title "<task title>"`** when invoking `delegate.mjs` so each subagent node is clearly labeled in the board and tree.
+1. **Preflight & auto-install missing CLIs or registrations**: If `delegate.mjs` fails with `Unable to locate claude/codex executable` or setup is incomplete, run `node scripts/setup.mjs --verify --json`. Repair registrations with `node scripts/setup.mjs --yes` and automatically install any missing `claude`/`codex` CLI via `node scripts/setup.mjs --yes --install-clis` (or official platform installers in `rules/AGENTS.md`). If a newly installed CLI needs login, guide the user to run `claude` / `codex login` once and then continue.
+2. **Always pass `--title "<task title>"`** when invoking `delegate.mjs` so each subagent node is clearly labeled in the board and tree.
 2. **Proactively clean up unneeded finished runs**: When finished subagent runs pile up or after wrapping up a task where old run logs are no longer needed, the main agent may clean up finished runs safely (active `running`/`starting` runs are never deleted):
    ```bash
    # Clear finished runs in the current Antigravity chat

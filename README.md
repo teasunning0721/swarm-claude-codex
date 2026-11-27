@@ -4,15 +4,26 @@ A self-contained, cross-platform Antigravity plugin and bidirectional stdio MCP 
 
 - **Zero external npm dependencies** (pure Node.js >= 20 ESM)
 - **Cross-platform** (Windows, macOS, Linux)
-- **Bidirectional `claude <-> codex` subagent invocation** with unified parent-child run trees
-- **Official-`swarm`-parity side-pane UI** (`Overview`, `Tree`, `Graph`, `Raw`, `Detail` timeline, live spawn, follow-up, kill/kill-tree)
+- **Bundled always-on AI rule (`rules/AGENTS.md`)** that guides Antigravity to use Claude Code & Codex properly and **auto-install missing CLIs / MCP registrations** when absent
+- **Bidirectional `claude <-> codex` subagent invocation** with unified parent-child run trees & **per-conversation isolation** (`This chat` / `All chats`)
+- **Official-`swarm`-parity side-pane UI** (`Overview`, `Tree`, `Graph`, `Raw`, `Detail` timeline with live running spinner, spawn, follow-up, kill/kill-tree, and main-agent self-service cleanup)
+
+---
+
+## AI Quickstart Prompt (Copy-Paste into Antigravity)
+
+Want your AI assistant to set everything up automatically (including installing missing `claude` / `codex` CLIs)? Paste this into Antigravity:
+
+> Install and set up `https://github.com/teasunning0721/swarm-claude-codex` as an Antigravity plugin (`node scripts/setup.mjs --yes --install-clis`). If `claude` or `codex` CLI is missing on this machine, install it automatically and verify with `node scripts/setup.mjs --verify --json`. Once ready, let me know if any CLI still needs one-time login.
+
+Once installed, the bundled always-on rule (`rules/AGENTS.md`) and skills (`skills/external-swarm`, `skills/delegate-claude-codex`) are automatically loaded by Antigravity so the AI knows how to delegate to Claude Code and Codex, trigger mutual `claude <-> codex` calls, auto-install missing CLIs, isolate runs per chat, and clean up old finished runs.
 
 ---
 
 ## Requirements
 
 - **Node.js** `>= 20.0.0` (tested on Node 20 / 24)
-- **Claude Code CLI** (`claude`) and/or **OpenAI Codex CLI** (`codex`) installed and authenticated on your machine
+- **Claude Code CLI** (`claude`) and/or **OpenAI Codex CLI** (`codex`) — can be installed automatically via `node scripts/setup.mjs --yes --install-clis` if missing
 - **Antigravity** (optional for standalone CLI/MCP usage; required for the native side-pane UI)
 
 ---
@@ -24,7 +35,11 @@ Clone the repository from [https://github.com/teasunning0721/swarm-claude-codex]
 ```bash
 git clone https://github.com/teasunning0721/swarm-claude-codex.git
 cd swarm-claude-codex
+# Register plugin, always-on AI rules, skills, and MCP bridges:
 node scripts/setup.mjs --yes
+
+# Or also auto-install missing Claude Code and/or Codex CLIs in one step:
+node scripts/setup.mjs --yes --install-clis
 ```
 
 Preview planned changes without modifying any files first:
@@ -51,8 +66,11 @@ node scripts/setup.mjs --uninstall --yes
 | --- | --- |
 | `-y, --yes` | Non-interactive confirmation (default) |
 | `--dry-run` | Print planned changes without writing to disk |
-| `--verify` | Verify plugin files, Antigravity `config.json`, skills, Claude `.claude.json`, and Codex `config.toml` |
+| `--verify` | Verify plugin files, `rules/AGENTS.md`, Antigravity `config.json`, skills, Claude `.claude.json`, and Codex `config.toml` |
 | `--uninstall` | Remove `external-swarm` registrations and installed copies |
+| `--install-clis` | Auto-install missing Claude Code and/or Codex CLIs using official installers (skips already-installed CLIs) |
+| `--install-claude` | Auto-install Claude Code CLI if missing |
+| `--install-codex` | Auto-install OpenAI Codex CLI if missing |
 | `--link` | Symlink/junction plugin and skills instead of copying |
 | `--skip-antigravity` | Skip Antigravity plugin files and `config.json` |
 | `--skip-skills` | Skip installing `skills/` into Antigravity skills directory |
@@ -86,10 +104,11 @@ node scripts/delegate.mjs codex --cwd "<repo>" --mode review --uncommitted --tit
 # Multi-turn follow-up using sessionId
 node scripts/delegate.mjs claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Follow-up" --json -- "Summarize remaining risks."
 
-# Inspect tree, run status, or terminate a run tree
-node scripts/delegate.mjs --list --json
+# Inspect tree, run status, terminate a run tree, or clean up finished runs
+node scripts/delegate.mjs --list --this-chat --json
 node scripts/delegate.mjs --status "<runId>" --json
 node scripts/delegate.mjs --kill "<runId>" --cascade --json
+node scripts/delegate.mjs --clear-finished --this-chat --json
 ```
 
 Large prompts can be piped via stdin using `--prompt -`.
@@ -150,6 +169,8 @@ external-swarm/
 ├── plugin.json                  # Antigravity plugin manifest
 ├── package.json                 # Root ESM manifest & scripts (0 npm dependencies)
 ├── assets/logo.svg              # Plugin icon
+├── rules/
+│   └── AGENTS.md                # Always-on AI guide: using Claude/Codex + auto-installing missing CLIs
 ├── lib/
 │   ├── paths.mjs                # Cross-platform store/config paths & CLI discovery
 │   ├── store.mjs                # Atomic meta.json / events.jsonl, tree rollup, process-tree kill

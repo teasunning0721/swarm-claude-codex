@@ -13,7 +13,8 @@ Use [delegate.mjs](./scripts/delegate.mjs) (which delegates to the installed `ex
 
 ## Scope & Guardrails
 
-1. **Native vs. External Subagents**: Keep Antigravity's native `swarm` / `invoke_subagent` tools for normal Antigravity subagents. Use this skill specifically when delegating to **Claude Code** or **Codex** (or running cross-model reviews/comparisons).
+1. **Preflight & Auto-Install Missing CLIs**: If `claude` or `codex` is not installed yet (or `setup.mjs --verify --json` reports `binaries.claude === null` / `binaries.codex === null` or missing MCP registration), run `node "<pluginDir>/scripts/setup.mjs" --yes --install-clis` (or `--install-claude` / `--install-codex`) to auto-install missing CLIs and register the plugin/MCP bridge, then re-verify. If newly installed CLIs require login, prompt the user once to authenticate (`claude` / `codex login` or API keys) and resume.
+2. **Native vs. External Subagents**: Keep Antigravity's native `swarm` / `invoke_subagent` tools for normal Antigravity subagents. Use this skill specifically when delegating to **Claude Code** or **Codex** (or running cross-model reviews/comparisons).
 2. **Default to Read-Only**: Always start with `--mode readonly` or `--mode review`. Only pass `--mode write` when the user explicitly asks Claude or Codex to edit files, and keep write scopes separated if multiple agents run concurrently.
 3. **Always Pass Target `--cwd`**: Pass `--cwd "<workspace-path>"` so the delegated CLI reads the right repository.
 4. **Always Pass `--title`**: Pass `--title "<concise task title>"` so runs appear clearly in the External Swarm task tree.

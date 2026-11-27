@@ -12,6 +12,7 @@ import { buildMcpInjectionArgs, followUpRun, spawnRun } from "../../lib/runner.m
 import * as store from "../../lib/store.mjs";
 import {
   extractTomlSection,
+  getCliInstallPlan,
   parseCodexSectionVerify,
   removeTomlSection,
   runSetup,
@@ -1052,4 +1053,94 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(payload.depth, 0);
   const stored = store.readRun(payload.runId, { reconcileStale: false, runsDir: sb.runsDir });
   assert.equal(stored.title, "Compat Wrapper Integration");
+});
+
+test("F6 extension: bundled rules/AGENTS.md packaging & --install-clis cross-platform auto-installer", (t) => {
+  const sb = makeSandboxEnv(t, "rules-cli-install-");
+
+  // 1. Cross-platform CLI install plans
+  const winClaude = getCliInstallPlan("claude", "win32");
+  assert.match(winClaude.displayCommand, /claude\.ai\/install\.ps1/);
+  const macClaude = getCliInstallPlan("claude", "darwin");
+  assert.match(macClaude.displayCommand, /claude\.ai\/install\.sh/);
+  const linCodex = getCliInstallPlan("codex", "linux");
+  assert.match(linCodex.displayCommand, /@openai\/codex/);
+  assert.throws(() => getCliInstallPlan("unknown", "linux"), /Unsupported CLI agent/);
+
+  // 2. Dry-run with --install-clis when binaries are absent plans installs without mutating
+  const isolatedEnv = {
+    ...sb.env,
+    PATH: "",
+    Path: "",
+    LOCALAPPDATA: path.join(sb.home, "AppData", "Local"),
+    APPDATA: path.join(sb.home, "AppData", "Roaming"),
+  };
+  delete isolatedEnv.CLAUDE_BIN;
+  delete isolatedEnv.CODEX_BIN;
+
+  const dryReport = runSetup(
+    { installClis: true, dryRun: true },
+    { env: isolatedEnv, platform: "linux", homeDir: sb.home, sourcePluginDir: PLUGIN_ROOT },
+  );
+  assert.equal(dryReport.ok, true);
+  assert.equal(dryReport.steps.find((s) => s.target === "cli:claude")?.action, "install");
+  assert.equal(dryReport.steps.find((s) => s.target === "cli:codex")?.action, "install");
+
+  // 3. Real install copies rules/AGENTS.md, skips already-installed claude, installs missing codex via mock executor
+  const fakeClaude = createMockCli(sb.binDir, "claude", "console.log('ok');\n");
+  const installedCalls = [];
+  const execInstall = (plan) => {
+    installedCalls.push(plan.agent);
+    if (plan.agent === "codex") {
+      const binDir = path.join(sb.home, ".local", "bin");
+      fs.mkdirSync(binDir, { recursive: true });
+      const binPath = path.join(binDir, "codex");
+      fs.writeFileSync(binPath, "#!/usr/bin/env sh\necho ok\n", { mode: 0o755 });
+    }
+    return { ok: true, exitCode: 0 };
+  };
+
+  const installReport = runSetup(
+    { yes: true, installClis: true },
+    {
+      env: { ...isolatedEnv, CLAUDE_BIN: fakeClaude },
+      platform: "linux",
+      homeDir: sb.home,
+      sourcePluginDir: PLUGIN_ROOT,
+      execInstall,
+    },
+  );
+  assert.equal(installReport.ok, true);
+  assert.deepEqual(installedCalls, ["codex"]);
+  assert.equal(installReport.steps.find((s) => s.target === "cli:claude")?.action, "already-installed");
+  assert.equal(installReport.steps.find((s) => s.target === "cli:codex")?.action, "installed");
+  assert.ok(installReport.binaries.codex?.bin.endsWith("codex"));
+
+  // Installed plugin copy contains rules/AGENTS.md and passes --verify
+  const installedRule = path.join(installReport.paths.installedPluginDir, "rules", "AGENTS.md");
+  assert.equal(fs.existsSync(installedRule), true, "Expected rules/AGENTS.md to be copied by setup.mjs");
+  const ruleText = fs.readFileSync(installedRule, "utf8");
+  assert.match(ruleText, /--install-clis/);
+  assert.match(ruleText, /external_swarm_spawn/);
+  assert.equal(/CIALLO/i.test(ruleText), false, "rules/AGENTS.md must not contain personal paths");
+
+  const verifyReport = runSetup(
+    { verify: true },
+    { env: isolatedEnv, platform: "linux", homeDir: sb.home, sourcePluginDir: PLUGIN_ROOT },
+  );
+  assert.equal(verifyReport.ok, true, JSON.stringify(verifyReport.verification));
+
+  // 4. Failing installer surfaces ok: false and install-failed step
+  const failReport = runSetup(
+    { yes: true, installCodex: true, skipAntigravity: true, skipSkills: true, skipClaude: true, skipCodex: true },
+    {
+      env: { ...isolatedEnv, CODEX_BIN: path.join(sb.home, "missing-codex") },
+      platform: "linux",
+      homeDir: sb.home,
+      sourcePluginDir: PLUGIN_ROOT,
+      execInstall: () => ({ ok: false, exitCode: 1, error: "network offline" }),
+    },
+  );
+  assert.equal(failReport.ok, false);
+  assert.equal(failReport.steps.find((s) => s.target === "cli:codex")?.action, "install-failed");
 });

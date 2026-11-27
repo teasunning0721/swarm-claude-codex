@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,11 +15,104 @@ import {
 } from "../lib/paths.mjs";
 import { writeJsonAtomic } from "../lib/store.mjs";
 
-const RUNTIME_DIRS = ["assets", "lib", "scripts", "sidecars", "skills"];
+const RUNTIME_DIRS = ["assets", "lib", "rules", "scripts", "sidecars", "skills"];
 const RUNTIME_FILES = ["plugin.json", "package.json", "README.md", "LICENSE"];
 const SKILL_NAMES = ["external-swarm", "delegate-claude-codex"];
 const EXCLUDED_NAMES = new Set([".git", "node_modules", ".agents", "tests"]);
 const EXCLUDED_EXT_RE = /\.(jsonl|log|tmp|bak)$/i;
+
+export function getCliInstallPlan(agent, platform = process.platform) {
+  const normalized = String(agent || "").trim().toLowerCase();
+  if (normalized === "claude") {
+    if (platform === "win32") {
+      return {
+        agent: "claude",
+        platform,
+        command: "powershell",
+        args: [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          "irm https://claude.ai/install.ps1 | iex",
+        ],
+        shell: false,
+        displayCommand: "irm https://claude.ai/install.ps1 | iex",
+        altCommand: "winget install Anthropic.ClaudeCode",
+        authHint: 'Run "claude" once in a terminal to sign in (or set ANTHROPIC_API_KEY).',
+      };
+    }
+    return {
+      agent: "claude",
+      platform,
+      command: "bash",
+      args: ["-lc", "curl -fsSL https://claude.ai/install.sh | bash"],
+      shell: false,
+      displayCommand: "curl -fsSL https://claude.ai/install.sh | bash",
+      altCommand: platform === "darwin" ? "brew install --cask claude-code" : "",
+      authHint: 'Run "claude" once in a terminal to sign in (or set ANTHROPIC_API_KEY).',
+    };
+  }
+
+  if (normalized === "codex") {
+    if (platform === "win32") {
+      return {
+        agent: "codex",
+        platform,
+        command: "npm.cmd",
+        args: ["install", "-g", "@openai/codex"],
+        shell: true,
+        displayCommand: "npm install -g @openai/codex",
+        altCommand: 'powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"',
+        authHint: 'Run "codex login" once in a terminal to sign in (or set OPENAI_API_KEY).',
+      };
+    }
+    return {
+      agent: "codex",
+      platform,
+      command: "npm",
+      args: ["install", "-g", "@openai/codex"],
+      shell: false,
+      displayCommand: "npm install -g @openai/codex",
+      altCommand:
+        platform === "darwin"
+          ? "brew install --cask codex"
+          : "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+      authHint: 'Run "codex login" once in a terminal to sign in (or set OPENAI_API_KEY).',
+    };
+  }
+
+  throw new Error(`Unsupported CLI agent for installation: ${agent}`);
+}
+
+function defaultExecInstall(plan, env = process.env) {
+  const res = spawnSync(plan.command, plan.args, {
+    env,
+    encoding: "utf8",
+    shell: Boolean(plan.shell),
+    windowsHide: true,
+    timeout: 5 * 60 * 1000,
+  });
+  if (res.error) {
+    return {
+      ok: false,
+      exitCode: null,
+      error: res.error.message,
+      stdout: String(res.stdout || ""),
+      stderr: String(res.stderr || ""),
+    };
+  }
+  const ok = res.status === 0;
+  return {
+    ok,
+    exitCode: res.status,
+    error: ok
+      ? ""
+      : (String(res.stderr || res.stdout || "").trim() || `Installer exited with code ${res.status}`),
+    stdout: String(res.stdout || ""),
+    stderr: String(res.stderr || ""),
+  };
+}
 
 export function printSetupUsage(stream = process.stderr) {
   const lines = [
@@ -27,8 +121,11 @@ export function printSetupUsage(stream = process.stderr) {
     "Options:",
     "  -y, --yes             Non-interactive install/uninstall confirmation (default behavior)",
     "  --dry-run             Preview planned changes without modifying any files",
-    "  --verify              Verify plugin, sidecar, skills, and MCP registrations (read-only)",
+    "  --verify              Verify plugin, rules, sidecar, skills, and MCP registrations (read-only)",
     "  --uninstall           Remove external-swarm registrations and installed copies",
+    "  --install-clis        Auto-install missing Claude Code and/or Codex CLIs (skips already installed)",
+    "  --install-claude      Auto-install Claude Code CLI if missing",
+    "  --install-codex       Auto-install OpenAI Codex CLI if missing",
     "  --skip-antigravity    Skip Antigravity plugin files and config.json registration",
     "  --skip-skills         Skip installing skills into Antigravity skills directory",
     "  --skip-claude         Skip registering MCP server in ~/.claude.json",
@@ -46,6 +143,9 @@ export function parseSetupArgs(argv) {
     dryRun: false,
     uninstall: false,
     verify: false,
+    installClis: false,
+    installClaude: false,
+    installCodex: false,
     skipAntigravity: false,
     skipClaude: false,
     skipCodex: false,
@@ -70,6 +170,15 @@ export function parseSetupArgs(argv) {
         break;
       case "--verify":
         opts.verify = true;
+        break;
+      case "--install-clis":
+        opts.installClis = true;
+        break;
+      case "--install-claude":
+        opts.installClaude = true;
+        break;
+      case "--install-codex":
+        opts.installCodex = true;
         break;
       case "--skip-antigravity":
         opts.skipAntigravity = true;
@@ -904,6 +1013,7 @@ export function runSetup(options = {}, context = {}) {
       const issues = [];
       const requiredFiles = [
         "plugin.json",
+        "rules/AGENTS.md",
         "lib/mcp-server.mjs",
         "scripts/delegate.mjs",
         "sidecars/board/sidecar.json",
@@ -1298,11 +1408,71 @@ export function runSetup(options = {}, context = {}) {
     });
   }
 
+  let installOk = true;
+  const requestedAgents = [];
+  if (options.installClis || options.installClaude) requestedAgents.push("claude");
+  if (options.installClis || options.installCodex) requestedAgents.push("codex");
+
+  const execInstall =
+    typeof context.execInstall === "function"
+      ? context.execInstall
+      : (plan) => defaultExecInstall(plan, env);
+
+  for (const agent of requestedAgents) {
+    const existing =
+      agent === "claude"
+        ? findClaudeBin(env, platform, homeDir)
+        : findCodexBin(env, platform, homeDir);
+    if (existing) {
+      steps.push({
+        target: `cli:${agent}`,
+        action: "already-installed",
+        path: existing.bin,
+        source: existing.source,
+        dryRun: options.dryRun,
+      });
+      continue;
+    }
+
+    const plan = getCliInstallPlan(agent, platform);
+    if (options.dryRun) {
+      steps.push({
+        target: `cli:${agent}`,
+        action: "install",
+        command: plan.displayCommand,
+        altCommand: plan.altCommand || undefined,
+        authHint: plan.authHint,
+        dryRun: true,
+      });
+      continue;
+    }
+
+    const res = execInstall(plan, { env, platform, homeDir });
+    const detected =
+      agent === "claude"
+        ? findClaudeBin(env, platform, homeDir)
+        : findCodexBin(env, platform, homeDir);
+    if (!res?.ok) {
+      installOk = false;
+    }
+    steps.push({
+      target: `cli:${agent}`,
+      action: res?.ok ? "installed" : "install-failed",
+      command: plan.displayCommand,
+      altCommand: plan.altCommand || undefined,
+      path: detected?.bin || null,
+      ok: Boolean(res?.ok),
+      error: res?.ok ? undefined : res?.error || "Installation failed",
+      authHint: plan.authHint,
+      dryRun: false,
+    });
+  }
+
   const claudeBin = findClaudeBin(env, platform, homeDir);
   const codexBin = findCodexBin(env, platform, homeDir);
 
   return {
-    ok: true,
+    ok: installOk,
     mode: "install",
     dryRun: options.dryRun,
     paths: { sourcePluginDir, installedPluginDir, ...hostPaths },
@@ -1328,16 +1498,23 @@ function formatHumanSummary(report) {
     }
   } else {
     for (const step of report.steps || []) {
-      lines.push(`- ${step.target}: ${step.action} -> ${step.path}`);
+      const detail = step.path || step.command || "";
+      lines.push(`- ${step.target}: ${step.action}${detail ? ` -> ${detail}` : ""}`);
+      if (step.error) {
+        lines.push(`    * error: ${step.error}`);
+      }
+      if (step.action === "installed" && step.authHint) {
+        lines.push(`    * next: ${step.authHint}`);
+      }
     }
   }
 
   if (report.binaries) {
     lines.push(
-      `- claude binary: ${report.binaries.claude ? `${report.binaries.claude.bin} (${report.binaries.claude.source})` : "not found (advisory)"}`,
+      `- claude binary: ${report.binaries.claude ? `${report.binaries.claude.bin} (${report.binaries.claude.source})` : "not found (run with --install-clis or --install-claude to auto-install)"}`,
     );
     lines.push(
-      `- codex binary: ${report.binaries.codex ? `${report.binaries.codex.bin} (${report.binaries.codex.source})` : "not found (advisory)"}`,
+      `- codex binary: ${report.binaries.codex ? `${report.binaries.codex.bin} (${report.binaries.codex.source})` : "not found (run with --install-clis or --install-codex to auto-install)"}`,
     );
   }
 
