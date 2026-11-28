@@ -461,11 +461,33 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   await cdp.click("#btn-spawn-close");
   await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
 
-  // 2. Overview & Tree cards show Needs Input badge
+  // 2. Overview & Tree cards show Needs Input badge, and Running filter does not duplicate active rows
   const overviewNeedsInput = await cdp.evaluate(
     `Boolean(document.querySelector('#runs-list .run-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]'))`,
   );
   assert.equal(overviewNeedsInput, true, "Overview card must display Needs Input badge");
+
+  const allViewOverview = await cdp.evaluate(`({
+    activeVisible: !document.querySelector('#overview-active').classList.contains('hidden'),
+    listHeadingVisible: !document.querySelector('#runs-list-heading').classList.contains('hidden'),
+    listHeadingText: document.querySelector('#runs-list-heading').textContent.trim(),
+  })`);
+  assert.equal(allViewOverview.activeVisible, true, "All view with mixed runs should show Active Workstreams");
+  assert.equal(allViewOverview.listHeadingVisible, true, "All view should label All Runs below Active Workstreams");
+  assert.match(allViewOverview.listHeadingText, /^All Runs \(\d+\)$/);
+
+  await cdp.click('.stat-pill[data-filter="running"]');
+  const runningFilterOverview = await cdp.evaluate(`({
+    activeHidden: document.querySelector('#overview-active').classList.contains('hidden'),
+    activeRowCount: document.querySelectorAll('#overview-active .active-row').length,
+    listHeadingHidden: document.querySelector('#runs-list-heading').classList.contains('hidden'),
+    runCardCount: document.querySelectorAll('#runs-list .run-card').length,
+  })`);
+  assert.equal(runningFilterOverview.activeHidden, true, "Running filter must hide duplicate Active Workstreams strip");
+  assert.equal(runningFilterOverview.activeRowCount, 0);
+  assert.equal(runningFilterOverview.listHeadingHidden, true);
+  assert.equal(runningFilterOverview.runCardCount, 1, "Running filter must show exact running count without duplication");
+  await cdp.click('.stat-pill[data-filter="all"]');
 
   await cdp.click("#tabbtn-tree");
   await cdp.waitForSelector(`#tree-list .tree-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]`);

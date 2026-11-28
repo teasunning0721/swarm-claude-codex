@@ -751,19 +751,19 @@
     `;
   }
 
-  function renderActiveWorkstreams() {
+  function renderActiveWorkstreams(visible = getFilteredRuns()) {
     const el = $("overview-active");
-    if (!el) return;
-    const activeRuns = state.runs.filter((r) => ACTIVE_STATUSES.has(r.status));
-    if (
-      activeRuns.length === 0 ||
-      state.statusFilter === "done" ||
-      state.statusFilter === "stopped" ||
-      state.statusFilter === "failed"
-    ) {
+    if (!el) return false;
+    if (state.statusFilter !== "all") {
       el.classList.add("hidden");
       el.innerHTML = "";
-      return;
+      return false;
+    }
+    const activeRuns = visible.filter((r) => ACTIVE_STATUSES.has(r.status));
+    if (activeRuns.length === 0 || activeRuns.length === visible.length) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return false;
     }
     el.classList.remove("hidden");
     const rows = activeRuns.map((run) => {
@@ -792,6 +792,7 @@
       `;
     });
     el.innerHTML = `<div class="section-heading">Active Workstreams (${activeRuns.length})</div><div class="active-strip">${rows.join("")}</div>`;
+    return true;
   }
 
   function renderRunCardHtml(run) {
@@ -1041,7 +1042,15 @@
     state.boardKey = sig;
 
     renderOverviewMetrics();
-    renderActiveWorkstreams();
+    const showActiveStrip = renderActiveWorkstreams(visible);
+    const listHeading = $("runs-list-heading");
+    if (listHeading) {
+      const showHeading = showActiveStrip && visible.length > 0;
+      listHeading.classList.toggle("hidden", !showHeading);
+      if (showHeading) {
+        listHeading.textContent = `All Runs (${visible.length})`;
+      }
+    }
 
     const listEl = $("runs-list");
     const emptyEl = $("empty-state");
