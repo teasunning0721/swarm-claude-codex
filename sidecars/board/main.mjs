@@ -157,6 +157,23 @@ const STATIC_ASSETS = new Map([
   ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
 ]);
 
+const UI_WATCH_FILES = ["index.html", "styles.css", "graph.js", "app.js"];
+
+function computeUiAssetVersion() {
+  const parts = [];
+  for (const file of UI_WATCH_FILES) {
+    try {
+      const st = fs.statSync(path.join(__dirname, file));
+      parts.push(`${file}:${Math.trunc(st.mtimeMs)}:${st.size}`);
+    } catch {
+      parts.push(`${file}:0:0`);
+    }
+  }
+  return parts.join("|");
+}
+
+let uiAssetVersion = computeUiAssetVersion();
+
 class HttpError extends Error {
   constructor(status, message) {
     super(message);
@@ -348,6 +365,8 @@ const MAX_SSE_CLIENTS = (() => {
 })();
 let fsWatcher = null;
 let settingsWatcher = null;
+let uiWatcher = null;
+let uiWatchTimer = null;
 let broadcastTimer = null;
 let changeEpoch = 0;
 
@@ -427,6 +446,28 @@ function startRunsWatcher() {
     });
   } catch {
     settingsWatcher = null;
+  }
+  try {
+    const uiSet = new Set(UI_WATCH_FILES);
+    uiWatcher = fs.watch(__dirname, { recursive: false }, (_ev, filename) => {
+      const name = filename ? String(filename) : "";
+      if (name && !uiSet.has(name)) return;
+      if (uiWatchTimer) clearTimeout(uiWatchTimer);
+      uiWatchTimer = setTimeout(() => {
+        uiWatchTimer = null;
+        const nextVer = computeUiAssetVersion();
+        if (nextVer !== uiAssetVersion) {
+          uiAssetVersion = nextVer;
+          scheduleBroadcast(true);
+        }
+      }, 100);
+      uiWatchTimer.unref();
+    });
+    uiWatcher.on("error", () => {
+      // Ignore UI watcher errors on unsupported filesystems.
+    });
+  } catch {
+    uiWatcher = null;
   }
 }
 
@@ -518,6 +559,7 @@ const server = http.createServer(async (req, res) => {
       defaultCwd: process.cwd(),
       runsDir,
       version: PKG_VERSION,
+      uiVersion: uiAssetVersion,
       claude: {
         available: Boolean(claude),
         bin: claude?.bin || null,
@@ -621,10 +663,10 @@ const server = http.createServer(async (req, res) => {
     const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
     const clientSig = url.searchParams.get("sig");
     if (clientSig && clientSig === sig) {
-      sendJson(res, 200, { unchanged: true, sig, updatedAt: payload.updatedAt });
+      sendJson(res, 200, { unchanged: true, sig, uiVersion: uiAssetVersion, updatedAt: payload.updatedAt });
       return;
     }
-    sendJson(res, 200, { ...payload, sig });
+    sendJson(res, 200, { ...payload, sig, uiVersion: uiAssetVersion });
     return;
   }
 
@@ -1177,6 +1219,14 @@ function shutdown() {
   if (settingsWatcher) {
     try {
       settingsWatcher.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (uiWatchTimer) clearTimeout(uiWatchTimer);
+  if (uiWatcher) {
+    try {
+      uiWatcher.close();
     } catch {
       // ignore
     }

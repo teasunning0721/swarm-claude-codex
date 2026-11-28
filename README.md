@@ -183,7 +183,8 @@ Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/b
 - **Detail View**:
   - Live active-run spinner banner and streaming footer.
   - **Needs Input Q&A Card**: Displays the subagent's pending question, optional clickable choice chips, and an inline answer box (`Send Answer`).
-  - **Compact / Detailed Toggle**: Switch between high-signal milestones/notes/questions/final replies (`Compact`) and full granular reasoning/tool chatter (`Detailed`).
+  - **Compact / Detailed Toggle & Codex-Style Collapsible Commands**: Switch between high-signal milestones/notes/questions/final replies (`Compact`) and full granular reasoning/tool chatter (`Detailed`). Shell commands (`CMD▶`/`CMD✓`/`CMD✕`) and tool rows collapse by default into clean single-line previews (stripping noisy shell wrappers like `pwsh.exe -Command` / `bash -lc`, with exit-code and output line-count chips) and expand on click with full command, output, and copy actions, plus a one-click `Expand tools` / `Collapse tools` button.
+  - **Live UI Asset Hot-Reload**: Edits to `sidecars/board/` frontend files are automatically detected by the sidecar (`uiVersion`) and reloaded in idle side-pane tabs while preserving the active tab/run view.
   - **Worktree Badge & Changed Files Summary**: View the isolated branch name, trigger **Clean Worktree** when done, and expand the collapsible changed-files list (`M` / `A` / `D` / `??`).
   - **Export MD**: Copy or export a formatted Markdown report of the run and all descendants.
   - **Controls**: Parent/child jump links, **Send Follow-up**, **∞ No Limit** (disable timeout on an active run), and **Kill / Kill Tree**.

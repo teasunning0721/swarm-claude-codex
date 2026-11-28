@@ -2404,6 +2404,167 @@ pre {
   word-break: break-word;
 }
 
+/* Codex-style collapsible command & tool timeline rows */
+.ev-row.ev-collapsible {
+  padding: 0;
+  gap: 0;
+}
+.ev-row.ev-collapsible.is-err {
+  border-left-color: var(--sw-error);
+  background: color-mix(in srgb, var(--sw-error) 5%, var(--sw-card));
+}
+.ev-row.ev-collapsible.is-cmd-start {
+  border-left-color: color-mix(in srgb, var(--sw-tool) 58%, transparent);
+}
+.ev-cmd-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 10px 6px 8px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.ev-cmd-toggle:hover {
+  background: var(--sw-hover);
+}
+.ev-cmd-toggle:active {
+  background: var(--sw-press);
+}
+.ev-cmd-toggle:focus-visible {
+  outline: 2px solid var(--sw-ring);
+  outline-offset: -2px;
+  border-radius: var(--r-lg);
+}
+.ev-chevron {
+  flex: none;
+  color: var(--sw-fg-faint);
+  transition: transform 0.14s ease, color 0.14s ease;
+}
+.ev-cmd-toggle:hover .ev-chevron {
+  color: var(--sw-fg);
+}
+.ev-row.ev-collapsible.is-open .ev-chevron {
+  transform: rotate(90deg);
+  color: var(--sw-fg-muted);
+}
+.ev-cmd-toggle .ev-badge {
+  flex: none;
+}
+.ev-cmd-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--sw-mono);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--sw-fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ev-row.ev-collapsible.is-open .ev-cmd-preview {
+  color: var(--sw-fg);
+}
+.ev-cmd-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-left: 2px;
+}
+.ev-cmd-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  font-family: var(--sw-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ev-cmd-pill.ok {
+  color: var(--sw-success);
+  background: color-mix(in srgb, var(--sw-success) 14%, transparent);
+}
+.ev-cmd-pill.err {
+  color: var(--sw-error);
+  background: color-mix(in srgb, var(--sw-error) 16%, transparent);
+}
+.ev-cmd-pill.lines {
+  color: var(--sw-fg-muted);
+  background: var(--sw-fill);
+  font-weight: 500;
+}
+.ev-cmd-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--sw-line);
+  background: color-mix(in srgb, var(--sw-field) 55%, var(--sw-card));
+  min-width: 0;
+  max-width: 100%;
+}
+.ev-cmd-detail[hidden] {
+  display: none !important;
+}
+.ev-cmd-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.ev-cmd-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ev-cmd-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--sw-fg-faint);
+}
+.ev-cmd-full {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  background: var(--sw-field);
+  border: 1px solid var(--sw-line);
+  font-family: var(--sw-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--sw-fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+.ev-cmd-detail .ev-code {
+  margin-top: 0;
+  max-height: 300px;
+}
+.timeline.is-compact .ev-row.ev-collapsible {
+  padding: 0;
+  gap: 0;
+}
+.timeline.is-compact .ev-cmd-toggle {
+  padding: 5px 9px 5px 7px;
+}
+
 .ev-code {
   margin-top: 6px;
   padding: 8px 10px;
@@ -2734,6 +2895,7 @@ pre {
   .tabs { gap: 14px; }
   .badge-model { max-width: 130px; }
   .badge-worktree { max-width: 130px; }
+  .ev-cmd-pill.lines { display: none; }
   .tree-children { margin-left: 10px; padding-left: 10px; }
   .tree-node > .tree-children > .tree-node::before { left: -10px; width: 8px; }
   .meta-card { grid-template-columns: repeat(2, minmax(0, 1fr)); }

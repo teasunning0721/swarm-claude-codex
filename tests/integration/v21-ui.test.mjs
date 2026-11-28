@@ -140,9 +140,14 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
     assert.equal(unauth.status, 401, `Expected 401 without token on ${ep}`);
   }
 
-  // 2. GET /api/capabilities includes discovered local models
+  // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
+  assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
+  assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
+  const runsSnap = await sidecar.fetchJson("/api/runs");
+  assert.equal(runsSnap.status, 200);
+  assert.equal(runsSnap.json?.uiVersion, cap.json.uiVersion, "/api/runs must include matching uiVersion");
   assert.ok(cap.json?.models && typeof cap.json.models === "object", "capabilities.models must exist");
   assert.ok(Array.isArray(cap.json.models.claude), "models.claude must be an array");
   assert.ok(Array.isArray(cap.json.models.codex), "models.codex must be an array");
@@ -385,6 +390,21 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     [
       { kind: "system", label: "START", text: "Started codex subprocess" },
       { kind: "think", label: "THINK", text: "Internal hidden reasoning chatter" },
+      {
+        kind: "tool",
+        label: "CMD▶",
+        text: `$ "C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -Command 'Get-Location; ls site -Recurse'`,
+      },
+      {
+        kind: "tool",
+        label: "CMD✓",
+        text: `$ "C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe" -Command 'Get-Location; ls site -Recurse' [exit=0]\nline-out-1\nline-out-2\n<img src=x onerror="window.__xss_v21=4">`,
+      },
+      {
+        kind: "warn",
+        label: "CMD✓",
+        text: `$ /bin/bash -lc 'npm test -- --grep failing' [exit=1]\nAssertionError: expected 1 to equal 2`,
+      },
       { kind: "tool", label: "TOOL", text: "Read src/index.mjs\nline1\nline2" },
       { kind: "note", label: "NOTE", text: "Milestone note kept in compact mode" },
       { kind: "question", label: "ASK", text: "Compact question event" },
@@ -494,10 +514,85 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   const detailedCheck = await cdp.evaluate(`({
     detailedOn: document.querySelector('#detail-density-toggle [data-density="detailed"]').classList.contains('on'),
     timelineText: document.querySelector('#timeline').textContent,
+    collapsibleRows: [...document.querySelectorAll('#timeline .ev-row.ev-collapsible')].map((row) => ({
+      badge: row.querySelector('.ev-badge')?.textContent?.trim(),
+      preview: row.querySelector('.ev-cmd-preview')?.textContent?.trim(),
+      expanded: row.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      detailHidden: Boolean(row.querySelector('.ev-cmd-detail')?.hidden),
+      exitPill: row.querySelector('.ev-cmd-pill.ok, .ev-cmd-pill.err')?.textContent?.trim() || '',
+      linesPill: row.querySelector('.ev-cmd-pill.lines')?.textContent?.trim() || '',
+    })),
+    toggleAllLabel: document.querySelector('#btn-toggle-all-tools')?.textContent?.trim(),
+    toggleAllVisible: !document.querySelector('#btn-toggle-all-tools')?.classList.contains('hidden'),
   })`);
   assert.equal(detailedCheck.detailedOn, true);
   assert.match(detailedCheck.timelineText, /Internal hidden reasoning chatter/);
   assert.match(detailedCheck.timelineText, /Read src\/index\.mjs/);
+  assert.equal(detailedCheck.collapsibleRows.length, 4, "Expected 4 collapsible command/tool rows");
+  assert.equal(detailedCheck.toggleAllVisible, true, "Expand tools button must be visible");
+  assert.equal(detailedCheck.toggleAllLabel, "Expand tools");
+
+  // All command & tool rows MUST start collapsed by default with unwrapped clean previews
+  for (const row of detailedCheck.collapsibleRows) {
+    assert.equal(row.expanded, "false", `Expected ${row.badge} to default collapsed`);
+    assert.equal(row.detailHidden, true, `Expected ${row.badge} detail body hidden by default`);
+  }
+  assert.equal(detailedCheck.collapsibleRows[0].badge, "CMD▶");
+  assert.equal(detailedCheck.collapsibleRows[0].preview, "$ Get-Location; ls site -Recurse");
+  assert.equal(detailedCheck.collapsibleRows[1].badge, "CMD✓");
+  assert.equal(detailedCheck.collapsibleRows[1].preview, "$ Get-Location; ls site -Recurse");
+  assert.equal(detailedCheck.collapsibleRows[1].exitPill, "exit 0");
+  assert.equal(detailedCheck.collapsibleRows[1].linesPill, "3 ln");
+  assert.equal(detailedCheck.collapsibleRows[2].badge, "CMD✕");
+  assert.equal(detailedCheck.collapsibleRows[2].preview, "$ npm test -- --grep failing");
+  assert.equal(detailedCheck.collapsibleRows[2].exitPill, "exit 1");
+  assert.equal(detailedCheck.collapsibleRows[3].badge, "TOOL");
+  assert.equal(detailedCheck.collapsibleRows[3].preview, "Read src/index.mjs");
+
+  // Click CMD✓ header -> expands cleanly and exposes full raw command & output
+  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible .ev-cmd-toggle')[1].click()`);
+  const expandedCmdState = await cdp.evaluate(`(() => {
+    const row = document.querySelectorAll('#timeline .ev-row.ev-collapsible')[1];
+    return {
+      isOpen: row.classList.contains('is-open'),
+      expanded: row.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      detailHidden: Boolean(row.querySelector('.ev-cmd-detail')?.hidden),
+      fullCmd: row.querySelector('.ev-cmd-full')?.textContent || '',
+      outCode: row.querySelector('.ev-code')?.textContent || '',
+    };
+  })()`);
+  assert.equal(expandedCmdState.isOpen, true);
+  assert.equal(expandedCmdState.expanded, "true");
+  assert.equal(expandedCmdState.detailHidden, false);
+  assert.match(expandedCmdState.fullCmd, /pwsh\.exe/i, "Expanded command must keep full raw command");
+  assert.match(expandedCmdState.outCode, /line-out-2/, "Expanded output must show stdout lines");
+
+  // Expanded state persists across filter switch (All -> Tools -> All)
+  await cdp.click('.ev-filter[data-ev-filter="tool"]');
+  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length === 1);
+  await cdp.click('.ev-filter[data-ev-filter="all"]');
+  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible').length === 4);
+  const persistedAfterFilter = await cdp.evaluate(
+    `document.querySelectorAll('#timeline .ev-row.ev-collapsible')[1].classList.contains('is-open')`,
+  );
+  assert.equal(persistedAfterFilter, true, "Expanded command state must persist across filter switch");
+
+  // Expand all tools -> Collapse all tools
+  await cdp.click("#btn-toggle-all-tools");
+  const afterExpandAll = await cdp.evaluate(`({
+    openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
+    btnText: document.querySelector('#btn-toggle-all-tools').textContent.trim(),
+  })`);
+  assert.equal(afterExpandAll.openCount, 4);
+  assert.equal(afterExpandAll.btnText, "Collapse tools");
+
+  await cdp.click("#btn-toggle-all-tools");
+  const afterCollapseAll = await cdp.evaluate(`({
+    openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
+    btnText: document.querySelector('#btn-toggle-all-tools').textContent.trim(),
+  })`);
+  assert.equal(afterCollapseAll.openCount, 0);
+  assert.equal(afterCollapseAll.btnText, "Expand tools");
 
   // Flip to Compact -> hides tool, think, routine START; keeps note, question, warn, child_spawn, text, final
   await cdp.click('#detail-density-toggle [data-density="compact"]');
@@ -516,9 +611,10 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   assert.match(compactText, /Final assistant summary visible in compact mode/);
   assert.match(compactText, /Run finished cleanly/);
 
-  // Flip back to Detailed
+  // Flip back to Detailed and expand one command before narrow viewport overflow check
   await cdp.click('#detail-density-toggle [data-density="detailed"]');
   await cdp.waitForFunction(() => document.querySelector("#timeline").textContent.includes("Read src/index.mjs"));
+  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible .ev-cmd-toggle')[1].click()`);
 
   // 5. Changed Files disclosure
   const changedCount = await cdp.text("#changed-files-count");

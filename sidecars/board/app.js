@@ -9,6 +9,9 @@
   const POLL_STALE_MS = 6000;
   const MAX_DETAIL_EVENTS = 1500;
   const SHIMMER_CYCLE_MS = 1900;
+  const HOT_RELOAD_STORAGE_KEY = "external_swarm_hot_reload_v1";
+  const COLLAPSIBLE_WARN_LABELS = new Set(["CMD✓", "CMD▶", "CMD✕", "T-ERR", "M-ERR"]);
+  const TOOL_RESULT_LABELS = new Set(["T-OK", "T-ERR", "M-OK", "M-ERR"]);
 
   function resolveInitialTab() {
     try {
@@ -64,6 +67,9 @@
     renderedQuestionKey: "",
     autoFollow: true,
     expandedEvents: new Set(),
+    expandedTools: new Set(),
+    uiVersion: "",
+    pendingReload: false,
     detailKey: "",
     boardKey: "",
     treeKey: "",
@@ -624,7 +630,9 @@
     state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
+    state.expandedTools.clear();
     if ($("timeline")) $("timeline").innerHTML = "";
+    $("btn-toggle-all-tools")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
     closeExportModal();
@@ -650,7 +658,9 @@
     state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
+    state.expandedTools.clear();
     if ($("timeline")) $("timeline").innerHTML = "";
+    $("btn-toggle-all-tools")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
     $("prompt-section").open = false;
@@ -1760,7 +1770,292 @@
     }
   }
 
+  function isCollapsibleToolEvent(ev) {
+    const kind = ev?.kind || "text";
+    if (kind === "tool") return true;
+    if (kind === "warn") {
+      const label = String(ev?.label || "").trim();
+      if (COLLAPSIBLE_WARN_LABELS.has(label)) return true;
+    }
+    return false;
+  }
+
+  function fnv1aHex(str) {
+    let hash = 0x811c9dc5;
+    const s = String(str || "");
+    for (let i = 0; i < s.length; i += 1) {
+      hash ^= s.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16);
+  }
+
+  function toolEventKey(ev, index) {
+    if (!ev || typeof ev !== "object") return `idx:${index}`;
+    return `${ev.ts ?? index}:${fnv1aHex(eventFingerprint(ev))}`;
+  }
+
+  function stripOuterShellQuotes(str) {
+    const s = String(str || "").trim();
+    if (s.length >= 2) {
+      if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1).trim();
+      if (s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1).trim();
+    }
+    if (s.length >= 2 && (s.startsWith("'") || s.startsWith('"')) && s.endsWith("…")) {
+      return s.slice(1).trim();
+    }
+    return s;
+  }
+
+  function unwrapShellCommand(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+
+    let prefix = "";
+    let body = trimmed;
+    if (body.startsWith("Bash $ ")) {
+      prefix = "$ ";
+      body = body.slice(7).trim();
+    } else if (body.startsWith("$ ")) {
+      prefix = "$ ";
+      body = body.slice(2).trim();
+    } else {
+      return trimmed.replace(/\s+/g, " ");
+    }
+
+    const envAdjusted = body.replace(/^(?:\/usr\/bin\/)?env\s+/i, "");
+
+    let inner = null;
+    const psMatch = envAdjusted.match(
+      /^(?:"[^"]*?(?:pwsh|powershell)(?:\.exe)?"|(?:[^\s]*?[/\\])?(?:pwsh|powershell)(?:\.exe)?)\s+(?:(?:-[A-Za-z]+(?:\s+(?:Bypass|RemoteSigned|Unrestricted|AllSigned|Default|UTF8))?)\s+)*-(?:Command|c)\s+([\s\S]+)$/i,
+    );
+    if (psMatch) {
+      inner = stripOuterShellQuotes(psMatch[1]);
+    } else {
+      const shMatch = envAdjusted.match(
+        /^(?:"[^"]*?(?:ba|z|da|k|a)?sh(?:\.exe)?"|(?:[^\s]*?[/\\])?(?:ba|z|da|k|a)?sh(?:\.exe)?)\s+-[a-zA-Z]*c\s+([\s\S]+)$/i,
+      );
+      if (shMatch) {
+        inner = stripOuterShellQuotes(shMatch[1]);
+      } else {
+        const cmdMatch = envAdjusted.match(
+          /^(?:"[^"]*?cmd(?:\.exe)?"|(?:[^\s]*?[/\\])?cmd(?:\.exe)?)\s+(?:\/[A-Za-z]\s+)*\/c\s+([\s\S]+)$/i,
+        );
+        if (cmdMatch) {
+          inner = stripOuterShellQuotes(cmdMatch[1]);
+        }
+      }
+    }
+
+    const clean = (inner || body).replace(/\s+/g, " ").trim();
+    return `${prefix}${clean}`;
+  }
+
+  function parseToolEvent(ev) {
+    const kind = ev?.kind || "tool";
+    const rawLabel = String(ev?.label || kind.toUpperCase()).trim();
+    const text = String(ev?.text || "");
+    const isCmdStart = rawLabel === "CMD▶";
+    const isCmdEnd = rawLabel === "CMD✓" || rawLabel === "CMD✕";
+    const isResultOnly = TOOL_RESULT_LABELS.has(rawLabel);
+
+    let rawCommand = "";
+    let output = "";
+    let exitCode = null;
+    let displayLabel = rawLabel;
+    let primarySectionLabel = "Command";
+    let outputSectionLabel = "Output";
+
+    if (isCmdStart) {
+      rawCommand = text;
+      primarySectionLabel = "Command";
+    } else if (isCmdEnd) {
+      const exitMatch = text.match(/\s+\[exit=(-?\d+)\](?=\r?\n|$)/);
+      if (exitMatch && typeof exitMatch.index === "number") {
+        rawCommand = text.slice(0, exitMatch.index);
+        exitCode = Number(exitMatch[1]);
+        const afterExit = text.slice(exitMatch.index + exitMatch[0].length);
+        output = afterExit.replace(/^\r?\n/, "");
+      } else {
+        const nlIdx = text.indexOf("\n");
+        if (nlIdx >= 0) {
+          rawCommand = text.slice(0, nlIdx);
+          output = text.slice(nlIdx + 1);
+        } else {
+          rawCommand = text;
+        }
+      }
+      if (exitCode !== null && exitCode !== 0 && displayLabel === "CMD✓") {
+        displayLabel = "CMD✕";
+      }
+      primarySectionLabel = "Command";
+    } else if (isResultOnly) {
+      output = text;
+      primarySectionLabel = "";
+      outputSectionLabel = kind === "warn" ? "Error" : "Result";
+    } else {
+      const nlIdx = text.indexOf("\n");
+      if (nlIdx >= 0) {
+        rawCommand = text.slice(0, nlIdx);
+        output = text.slice(nlIdx + 1);
+      } else {
+        rawCommand = text;
+      }
+      primarySectionLabel =
+        rawLabel === "FILE"
+          ? "Changes"
+          : rawCommand.startsWith("Bash $ ") || rawCommand.startsWith("$ ")
+            ? "Command"
+            : "Tool";
+    }
+
+    const trimmedCommand = rawCommand.replace(/\s+$/, "");
+    const trimmedOutput = output.replace(/\s+$/, "");
+    const hasOutput = trimmedOutput.length > 0;
+    const outputLines = hasOutput
+      ? trimmedOutput.replace(/\r\n/g, "\n").split("\n").length
+      : 0;
+    const cmdLines = trimmedCommand
+      ? trimmedCommand.replace(/\r\n/g, "\n").split("\n").length
+      : 0;
+
+    let preview = "";
+    if (isResultOnly) {
+      const firstNonEmpty =
+        trimmedOutput
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || "(empty result)";
+      preview = firstNonEmpty.replace(/\s+/g, " ");
+    } else {
+      preview = unwrapShellCommand(trimmedCommand) || "(empty)";
+    }
+
+    const isError =
+      kind === "warn" ||
+      kind === "error" ||
+      (exitCode !== null && exitCode !== 0);
+
+    return {
+      kind,
+      displayLabel,
+      rawCommand: trimmedCommand,
+      output: trimmedOutput,
+      hasOutput,
+      outputLines,
+      cmdLines,
+      exitCode,
+      preview,
+      isError,
+      isCmdStart,
+      isResultOnly,
+      primarySectionLabel,
+      outputSectionLabel,
+    };
+  }
+
+  function updateToggleAllToolsButton() {
+    const btn = $("btn-toggle-all-tools");
+    const container = $("timeline");
+    if (!btn || !container) return;
+    const rows = container.querySelectorAll(".ev-row.ev-collapsible[data-tool-key]");
+    if (rows.length === 0) {
+      btn.classList.add("hidden");
+      return;
+    }
+    btn.classList.remove("hidden");
+    let openCount = 0;
+    rows.forEach((row) => {
+      if (row.classList.contains("is-open")) openCount += 1;
+    });
+    const allOpen = openCount === rows.length;
+    btn.textContent = allOpen ? "Collapse tools" : "Expand tools";
+    btn.dataset.action = allOpen ? "collapse" : "expand";
+  }
+
+  function buildCollapsibleToolNode(ev, index) {
+    const parsed = parseToolEvent(ev);
+    const tKey = toolEventKey(ev, index);
+    const isOpen = state.expandedTools.has(tKey);
+    const el = document.createElement("article");
+    const rowClasses = ["ev-row", `kind-${parsed.kind}`, "ev-collapsible"];
+    if (isOpen) rowClasses.push("is-open");
+    if (parsed.isError) rowClasses.push("is-err");
+    if (parsed.isCmdStart) rowClasses.push("is-cmd-start");
+    el.className = rowClasses.join(" ");
+    el.dataset.evIndex = String(index);
+    el.dataset.toolKey = tKey;
+
+    const exitPillHtml =
+      parsed.exitCode !== null && Number.isFinite(parsed.exitCode)
+        ? `<span class="ev-cmd-pill ${parsed.exitCode === 0 ? "ok" : "err"}">exit ${parsed.exitCode}</span>`
+        : "";
+
+    let linesBadgeCount = 0;
+    if (parsed.hasOutput && (!parsed.isResultOnly || parsed.outputLines > 1)) {
+      linesBadgeCount = parsed.outputLines;
+    } else if (!parsed.hasOutput && parsed.cmdLines > 1) {
+      linesBadgeCount = parsed.cmdLines;
+    }
+    const linesPillHtml =
+      linesBadgeCount > 0
+        ? `<span class="ev-cmd-pill lines">${linesBadgeCount} ln</span>`
+        : "";
+
+    const detailSections = [];
+    if (parsed.rawCommand) {
+      detailSections.push(`
+        <div class="ev-cmd-section">
+          <div class="ev-cmd-section-head">
+            <span class="ev-cmd-section-label">${esc(parsed.primarySectionLabel)}</span>
+            <button type="button" class="ghost-btn xs ev-copy-btn" data-copy-target="cmd" title="Copy ${esc(parsed.primarySectionLabel.toLowerCase())}">Copy</button>
+          </div>
+          <pre class="ev-cmd-full">${esc(parsed.rawCommand)}</pre>
+        </div>
+      `);
+    }
+    if (parsed.hasOutput) {
+      const outHeading =
+        parsed.outputLines > 1
+          ? `${parsed.outputSectionLabel} · ${parsed.outputLines} lines`
+          : parsed.outputSectionLabel;
+      detailSections.push(`
+        <div class="ev-cmd-section">
+          <div class="ev-cmd-section-head">
+            <span class="ev-cmd-section-label">${esc(outHeading)}</span>
+            <button type="button" class="ghost-btn xs ev-copy-btn" data-copy-target="out" title="Copy ${esc(parsed.outputSectionLabel.toLowerCase())}">Copy</button>
+          </div>
+          <pre class="ev-code">${esc(parsed.output)}</pre>
+        </div>
+      `);
+    }
+
+    const badgeTone = parsed.isError ? "error" : parsed.kind;
+    el.innerHTML = `
+      <button type="button" class="ev-cmd-toggle" data-toggle-tool="${esc(tKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(parsed.preview)}">
+        <svg class="icon ev-chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M6 3.5 10.5 8 6 12.5"/>
+        </svg>
+        <span class="ev-badge ${esc(badgeTone)}">${esc(parsed.displayLabel)}</span>
+        <span class="ev-cmd-preview">${esc(parsed.preview)}</span>
+        <span class="ev-cmd-meta">
+          ${exitPillHtml}
+          ${linesPillHtml}
+          <span class="ev-ts" title="${esc(fmtFull(ev.ts))}">${esc(fmtTs(ev.ts))}</span>
+        </span>
+      </button>
+      <div class="ev-cmd-detail"${isOpen ? "" : " hidden"}>
+        ${detailSections.join("")}
+      </div>
+    `;
+    return el;
+  }
+
   function buildEventNode(ev, index) {
+    if (isCollapsibleToolEvent(ev)) {
+      return buildCollapsibleToolNode(ev, index);
+    }
+
     const kind = ev.kind || "text";
     const label = ev.label || kind.toUpperCase();
     const text = String(ev.text || "");
@@ -1776,18 +2071,6 @@
         <div class="ev-body sys-body">${esc(text)}</div>
         ${childId ? `<button type="button" class="ev-child-link" data-open-run="${esc(childId)}">Open child run: ${esc(childLabel)}</button>` : ""}
       `;
-    } else if (kind === "tool") {
-      const nlIdx = text.indexOf("\n");
-      if (nlIdx > 0) {
-        const cmdLine = text.slice(0, nlIdx);
-        const output = text.slice(nlIdx + 1);
-        bodyHtml = `
-          <div class="ev-cmd-head">${esc(cmdLine)}</div>
-          <pre class="ev-code">${esc(output)}</pre>
-        `;
-      } else {
-        bodyHtml = `<div class="ev-cmd-head">${esc(text)}</div>`;
-      }
     } else if (kind === "think") {
       const isLong = text.length > 420;
       const isOpen = state.expandedEvents.has(index);
@@ -1892,6 +2175,7 @@
       state.renderedFilter = state.detailEventFilter;
       state.renderedDensity = state.detailDensity;
       emptyEl.classList.remove("hidden");
+      updateToggleAllToolsButton();
       return;
     }
     emptyEl.classList.add("hidden");
@@ -1935,6 +2219,7 @@
     state.renderedFilteredSigs = nextSigs;
     state.renderedFilter = state.detailEventFilter;
     state.renderedDensity = state.detailDensity;
+    updateToggleAllToolsButton();
 
     if (state.autoFollow) {
       scrollToBottom();
@@ -2031,6 +2316,7 @@
   function closeSpawnModal() {
     state.spawnModalOpen = false;
     $("spawn-modal").classList.add("hidden");
+    maybeFlushPendingReload();
   }
 
   async function submitSpawnModal() {
@@ -2102,9 +2388,77 @@
   // -------------------------------------------------------------------------
   // Data fetching & conditional live polling
   // -------------------------------------------------------------------------
+  function isUiBusyForReload() {
+    if (state.spawnModalOpen || state.exportModalOpen) return true;
+    const fu = $("followup-prompt")?.value?.trim();
+    const qa = $("question-answer-input")?.value?.trim();
+    return Boolean(fu || qa);
+  }
+
+  function performUiHotReload() {
+    try {
+      sessionStorage.setItem(
+        HOT_RELOAD_STORAGE_KEY,
+        JSON.stringify({
+          view: state.view,
+          activeTab: state.activeTab,
+          selectedRunId: state.selectedRunId,
+          scope: state.scope,
+          savedAt: Date.now(),
+        }),
+      );
+    } catch {
+      // Sandboxed iframe may disallow sessionStorage
+    }
+    window.location.reload();
+  }
+
+  function checkUiHotReload(nextVersion) {
+    const ver = typeof nextVersion === "string" ? nextVersion.trim() : "";
+    if (!ver) return;
+    if (!state.uiVersion) {
+      state.uiVersion = ver;
+      return;
+    }
+    if (ver === state.uiVersion) return;
+    if (isUiBusyForReload()) {
+      if (!state.pendingReload) {
+        state.pendingReload = true;
+        toast("Plugin UI updated — reloading when idle");
+      }
+      return;
+    }
+    state.pendingReload = false;
+    performUiHotReload();
+  }
+
+  function maybeFlushPendingReload() {
+    if (state.pendingReload && !isUiBusyForReload()) {
+      state.pendingReload = false;
+      performUiHotReload();
+    }
+  }
+
+  function consumeHotReloadState() {
+    try {
+      const raw = sessionStorage.getItem(HOT_RELOAD_STORAGE_KEY);
+      if (!raw) return null;
+      sessionStorage.removeItem(HOT_RELOAD_STORAGE_KEY);
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return null;
+      if (Date.now() - Number(parsed.savedAt || 0) > 15000) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
   async function fetchCapabilities() {
     try {
       state.capabilities = await apiFetch("/api/capabilities", { method: "GET" });
+      if (state.capabilities?.uiVersion) {
+        checkUiHotReload(state.capabilities.uiVersion);
+      }
       if (state.capabilities?.settings) {
         applySettings(state.capabilities.settings);
       }
@@ -2131,6 +2485,9 @@
       const qs = params.toString();
       const query = qs ? `/api/runs?${qs}` : "/api/runs";
       const data = await apiFetch(query, { method: "GET" });
+      if (data?.uiVersion) {
+        checkUiHotReload(data.uiVersion);
+      }
       if (data && data.unchanged === true) {
         state.lastOk = Date.now();
         if (typeof data.sig === "string") state.lastSig = data.sig;
@@ -2409,6 +2766,7 @@
   function closeExportModal() {
     state.exportModalOpen = false;
     $("export-modal")?.classList.add("hidden");
+    maybeFlushPendingReload();
   }
 
   function downloadExportMarkdown() {
@@ -2969,10 +3327,59 @@
     scrollToBottom();
   });
 
+  $("btn-toggle-all-tools")?.addEventListener("click", () => {
+    const container = $("timeline");
+    if (!container) return;
+    const rows = [...container.querySelectorAll(".ev-row.ev-collapsible[data-tool-key]")];
+    if (rows.length === 0) return;
+    const shouldExpand = $("btn-toggle-all-tools")?.dataset.action !== "collapse";
+    for (const row of rows) {
+      const key = row.dataset.toolKey;
+      if (!key) continue;
+      if (shouldExpand) state.expandedTools.add(key);
+      else state.expandedTools.delete(key);
+      row.classList.toggle("is-open", shouldExpand);
+      const toggle = row.querySelector(".ev-cmd-toggle");
+      if (toggle) toggle.setAttribute("aria-expanded", String(shouldExpand));
+      const detail = row.querySelector(".ev-cmd-detail");
+      if (detail) detail.hidden = !shouldExpand;
+    }
+    updateToggleAllToolsButton();
+  });
+
   $("timeline").addEventListener("click", (e) => {
     const childLink = e.target.closest("[data-open-run]");
     if (childLink) {
       void openRunDetail(childLink.dataset.openRun);
+      return;
+    }
+
+    const copyBtn = e.target.closest(".ev-copy-btn[data-copy-target]");
+    if (copyBtn) {
+      e.stopPropagation();
+      const section = copyBtn.closest(".ev-cmd-section");
+      const pre = section?.querySelector("pre");
+      if (pre) {
+        const label =
+          copyBtn.dataset.copyTarget === "cmd" ? "Command copied" : "Output copied";
+        void copyText(pre.textContent || "", label);
+      }
+      return;
+    }
+
+    const toolToggle = e.target.closest(".ev-cmd-toggle[data-toggle-tool]");
+    if (toolToggle) {
+      const key = toolToggle.dataset.toggleTool;
+      const row = toolToggle.closest(".ev-row.ev-collapsible");
+      const detail = row?.querySelector(".ev-cmd-detail");
+      if (!key || !row || !detail) return;
+      const opening = !state.expandedTools.has(key);
+      if (opening) state.expandedTools.add(key);
+      else state.expandedTools.delete(key);
+      row.classList.toggle("is-open", opening);
+      toolToggle.setAttribute("aria-expanded", String(opening));
+      detail.hidden = !opening;
+      updateToggleAllToolsButton();
       return;
     }
 
@@ -3067,10 +3474,22 @@
   }
 
   // Boot
+  const restored = consumeHotReloadState();
+  if (restored) {
+    if (restored.scope === "all" || (restored.scope === "chat" && state.conversationId)) {
+      state.scope = restored.scope;
+    }
+    if (VALID_TABS.has(restored.activeTab)) {
+      state.activeTab = restored.activeTab;
+    }
+  }
   renderScopeBar();
   switchTab(state.activeTab);
   void fetchCapabilities();
   void fetchRuns({ force: true }).finally(() => {
+    if (restored?.view === "detail" && restored.selectedRunId && state.runsById.has(restored.selectedRunId)) {
+      void openRunDetail(restored.selectedRunId);
+    }
     scheduleNextPoll();
   });
 })();
