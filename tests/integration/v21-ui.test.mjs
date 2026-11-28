@@ -160,6 +160,34 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
     `Expected discovered codex model in ${JSON.stringify(cap.json.models.codex)}`,
   );
 
+  // 2b. GET & POST /api/settings exposes & validates Claude 1M, Codex 666K, Full Access & Official Plugin defaults
+  const initSettings = await sidecar.fetchJson("/api/settings");
+  assert.equal(initSettings.status, 200);
+  assert.equal(initSettings.json?.settings?.claudeContextWindow, "1m");
+  assert.equal(initSettings.json?.settings?.codexContextWindow, 666000);
+  assert.equal(initSettings.json?.settings?.codexAutoCompactTokens, 580000);
+  assert.equal(initSettings.json?.settings?.defaultFullAccess, true);
+  assert.equal(initSettings.json?.settings?.claudeChromeEnabled, true);
+  assert.equal(initSettings.json?.settings?.enableOfficialPlugins, true);
+
+  const badSettings = await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ defaultFullAccess: "nope" }),
+  });
+  assert.equal(badSettings.status, 400);
+
+  const updatedSettings = await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ codexContextWindow: "700k", claudeContextWindow: "1m" }),
+  });
+  assert.equal(updatedSettings.status, 200);
+  assert.equal(updatedSettings.json?.settings?.codexContextWindow, 700000);
+
+  await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ reset: true }),
+  });
+
   // 3. POST /api/runs/spawn validates worktree must be boolean
   const badWt = await sidecar.fetchJson("/api/runs/spawn", {
     method: "POST",
@@ -191,6 +219,8 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   );
   assert.ok(doneWt.worktree?.managed, "Expected managed worktree metadata on run");
   assert.equal(doneWt.worktree.cleaned, false);
+  assert.equal(doneWt.contextWindow, "1M", "Default Claude spawn should record 1M contextWindow");
+  assert.equal(doneWt.mode, "readonly+full", "Default spawn should enable full access");
   assert.ok(fs.existsSync(doneWt.worktree.path), "Expected worktree directory to exist before cleanup");
 
   const sigBeforeClean = (await sidecar.fetchJson("/api/runs")).json.sig;
@@ -346,6 +376,7 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     cwd: repoDir,
     title: "UI Needs Input Run",
     prompt: "Wait for answer",
+    contextWindow: "1M",
     runsDir: sb.runsDir,
   });
   updateRun(askRun.runId, { status: "running", pid: process.pid }, { runsDir: sb.runsDir });
@@ -372,6 +403,7 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
       caller: "antigravity",
       title: "UI Rich Detail Run",
       status: "done",
+      contextWindow: "666K",
       cwd: wtCreated.worktreePath,
       worktree: {
         path: wtCreated.worktreePath,
@@ -434,6 +466,9 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     options: [...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value),
     hasWorktreeCheckbox: Boolean(document.querySelector('#spawn-worktree')),
     worktreeCheckedInitially: Boolean(document.querySelector('#spawn-worktree')?.checked),
+    fullAccessCheckedInitially: Boolean(document.querySelector('#spawn-full-access')?.checked),
+    officialPluginsCheckedInitially: Boolean(document.querySelector('#spawn-official-plugins')?.checked),
+    contextPlaceholder: document.querySelector('#spawn-context')?.getAttribute('placeholder'),
   })`);
   assert.equal(claudeDatalist.listAttr, "spawn-model-list");
   assert.ok(
@@ -442,30 +477,39 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   );
   assert.equal(claudeDatalist.hasWorktreeCheckbox, true);
   assert.equal(claudeDatalist.worktreeCheckedInitially, false);
+  assert.equal(claudeDatalist.fullAccessCheckedInitially, true, "Full Access should default checked in Spawn Modal");
+  assert.equal(claudeDatalist.officialPluginsCheckedInitially, true, "Official Plugins should default checked in Spawn Modal");
+  assert.equal(claudeDatalist.contextPlaceholder, "Default (1M)");
 
-  // Switch agent to codex -> datalist updates
+  // Switch agent to codex -> datalist & context placeholder update
   await cdp.evaluate(`(() => {
     const sel = document.querySelector('#spawn-agent');
     sel.value = 'codex';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
-  const codexOptions = await cdp.evaluate(
-    `[...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value)`,
-  );
+  const codexModalState = await cdp.evaluate(`({
+    options: [...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value),
+    contextPlaceholder: document.querySelector('#spawn-context')?.getAttribute('placeholder'),
+  })`);
   assert.ok(
-    codexOptions.includes("codex-datalist-model-1"),
-    `Expected codex model in datalist after switching agent: ${JSON.stringify(codexOptions)}`,
+    codexModalState.options.includes("codex-datalist-model-1"),
+    `Expected codex model in datalist after switching agent: ${JSON.stringify(codexModalState.options)}`,
   );
+  assert.equal(codexModalState.contextPlaceholder, "Default (666K)");
 
   // Check overflow on Spawn Modal at 320px later; close modal now
   await cdp.click("#btn-spawn-close");
   await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
 
   // 2. Overview & Tree cards show Needs Input badge, and Running filter does not duplicate active rows
-  const overviewNeedsInput = await cdp.evaluate(
-    `Boolean(document.querySelector('#runs-list .run-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]'))`,
-  );
-  assert.equal(overviewNeedsInput, true, "Overview card must display Needs Input badge");
+  const overviewBadges = await cdp.evaluate(`({
+    needsInput: Boolean(document.querySelector('#runs-list .run-card[data-run-id="${askRun.runId}"] [data-testid="badge-needs-input"]')),
+    claudeCtx: document.querySelector('#runs-list .run-card[data-run-id="${askRun.runId}"] .badge-context')?.textContent?.trim(),
+    codexCtx: document.querySelector('#runs-list .run-card[data-run-id="${wtRunId}"] .badge-context')?.textContent?.trim(),
+  })`);
+  assert.equal(overviewBadges.needsInput, true, "Overview card must display Needs Input badge");
+  assert.equal(overviewBadges.claudeCtx, "1M ctx", "Claude run card must display 1M ctx badge");
+  assert.equal(overviewBadges.codexCtx, "666K ctx", "Codex run card must display 666K ctx badge");
 
   const allViewOverview = await cdp.evaluate(`({
     activeVisible: !document.querySelector('#overview-active').classList.contains('hidden'),

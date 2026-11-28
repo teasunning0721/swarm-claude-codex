@@ -80,6 +80,12 @@
       autoTimeoutEnabled: true,
       defaultTimeoutSec: 3600,
       effectiveTimeoutSec: 3600,
+      claudeContextWindow: "1m",
+      codexContextWindow: 666000,
+      codexAutoCompactTokens: 580000,
+      defaultFullAccess: true,
+      claudeChromeEnabled: true,
+      enableOfficialPlugins: true,
       envOverrides: { autoTimeout: null, defaultTimeoutSec: null },
     },
     workspaceUris: [],
@@ -868,6 +874,7 @@
             ${indicatorHtml}
             <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
             <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
+            ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
             <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
             ${needsInputPillHtml}
             ${worktreePillHtml}
@@ -941,9 +948,25 @@
           ? Number(settings.defaultTimeoutSec)
           : 3600,
       effectiveTimeoutSec: settings.effectiveTimeoutSec ?? null,
+      claudeContextWindow:
+        typeof settings.claudeContextWindow === "string" && settings.claudeContextWindow.trim()
+          ? settings.claudeContextWindow.trim()
+          : "1m",
+      codexContextWindow:
+        Number.isFinite(Number(settings.codexContextWindow)) && Number(settings.codexContextWindow) >= 0
+          ? Number(settings.codexContextWindow)
+          : 666000,
+      codexAutoCompactTokens:
+        Number.isFinite(Number(settings.codexAutoCompactTokens)) && Number(settings.codexAutoCompactTokens) >= 0
+          ? Number(settings.codexAutoCompactTokens)
+          : 580000,
+      defaultFullAccess: settings.defaultFullAccess !== false,
+      claudeChromeEnabled: settings.claudeChromeEnabled !== false,
+      enableOfficialPlugins: settings.enableOfficialPlugins !== false,
       envOverrides: settings.envOverrides || { autoTimeout: null, defaultTimeoutSec: null },
     };
     renderTimeoutControl();
+    updateSpawnModelList();
   }
 
   function renderTimeoutControl() {
@@ -1587,6 +1610,7 @@
     $("detail-badges").innerHTML = `
       <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
       <span class="badge badge-model">${esc(modelBadgeText(run))}</span>
+      ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
       <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
       <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
       ${run.needsInput ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>` : ""}
@@ -2274,6 +2298,17 @@
     if (modelInput) {
       modelInput.placeholder = defaultModel ? `default (${defaultModel})` : "default";
     }
+    const ctxInput = $("spawn-context");
+    if (ctxInput) {
+      if (agent === "claude") {
+        const cCtx = String(state.settings?.claudeContextWindow || "1m").toUpperCase();
+        ctxInput.placeholder = cCtx === "DEFAULT" ? "Default (CLI)" : `Default (${cCtx})`;
+      } else {
+        const gCtx = Number(state.settings?.codexContextWindow ?? 666000);
+        const label = gCtx > 0 ? (gCtx >= 1000 ? `${Math.round(gCtx / 1000)}K` : String(gCtx)) : "CLI";
+        ctxInput.placeholder = `Default (${label})`;
+      }
+    }
   }
 
   function updateSpawnCapabilityHint() {
@@ -2298,10 +2333,19 @@
     $("spawn-prompt").value = "";
     $("spawn-model").value = "";
     $("spawn-effort").value = "";
-    $("spawn-mode").value = "readonly";
+    $("spawn-mode").value = state.settings.defaultFullAccess !== false ? "write" : "readonly";
     $("spawn-cwd").value = cwd || resolveDefaultCwd();
+    if ($("spawn-context")) {
+      $("spawn-context").value = "";
+    }
     if ($("spawn-timeout")) {
       $("spawn-timeout").value = "";
+    }
+    if ($("spawn-full-access")) {
+      $("spawn-full-access").checked = state.settings.defaultFullAccess !== false;
+    }
+    if ($("spawn-official-plugins")) {
+      $("spawn-official-plugins").checked = state.settings.enableOfficialPlugins !== false;
     }
     if ($("spawn-worktree")) {
       $("spawn-worktree").checked = false;
@@ -2341,7 +2385,14 @@
     const title = $("spawn-title").value.trim();
     const cwd = $("spawn-cwd").value.trim();
     const parentRunId = $("spawn-parent").value.trim();
+    const contextWindow = $("spawn-context") ? $("spawn-context").value.trim() : "";
     const timeoutChoice = $("spawn-timeout") ? $("spawn-timeout").value.trim() : "";
+    const dangerFullAccess = $("spawn-full-access")
+      ? Boolean($("spawn-full-access").checked)
+      : state.settings.defaultFullAccess !== false;
+    const enableOfficialPlugins = $("spawn-official-plugins")
+      ? Boolean($("spawn-official-plugins").checked)
+      : state.settings.enableOfficialPlugins !== false;
     const worktree = Boolean($("spawn-worktree")?.checked);
     const prompt = $("spawn-prompt").value;
 
@@ -2360,6 +2411,10 @@
       cwd: cwd || undefined,
       parentRunId: parentRunId || undefined,
       conversationId: state.conversationId || undefined,
+      contextWindow: contextWindow || undefined,
+      dangerFullAccess,
+      enableOfficialPlugins,
+      enableChrome: agent === "claude" ? enableOfficialPlugins && state.settings.claudeChromeEnabled !== false : undefined,
       worktree,
       prompt,
       caller: "panel",

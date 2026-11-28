@@ -331,7 +331,7 @@ function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
 function runsSignature(payload) {
   const s = payload.settings;
   const settingsSig = s
-    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.persisted?.updatedAt || 0}`
+    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.claudeContextWindow || ""}:${s.codexContextWindow ?? ""}:${s.defaultFullAccess ? 1 : 0}:${s.claudeChromeEnabled ? 1 : 0}:${s.enableOfficialPlugins ? 1 : 0}:${s.persisted?.updatedAt || 0}`
     : "";
   const runsSig = payload.runs
     .map((r) => {
@@ -605,6 +605,11 @@ const server = http.createServer(async (req, res) => {
       if (body.reset !== undefined && typeof body.reset !== "boolean") {
         throw new HttpError(400, "Invalid reset (expected boolean)");
       }
+      for (const boolKey of ["defaultFullAccess", "claudeChromeEnabled", "enableOfficialPlugins"]) {
+        if (body[boolKey] !== undefined && typeof body[boolKey] !== "boolean") {
+          throw new HttpError(400, `Invalid ${boolKey} (expected boolean)`);
+        }
+      }
       if (body.defaultTimeoutSec !== undefined) {
         if (
           body.defaultTimeoutSec === null ||
@@ -622,6 +627,12 @@ const server = http.createServer(async (req, res) => {
         {
           autoTimeoutEnabled: body.autoTimeoutEnabled,
           defaultTimeoutSec: body.defaultTimeoutSec,
+          claudeContextWindow: body.claudeContextWindow,
+          codexContextWindow: body.codexContextWindow,
+          codexAutoCompactTokens: body.codexAutoCompactTokens,
+          defaultFullAccess: body.defaultFullAccess,
+          claudeChromeEnabled: body.claudeChromeEnabled,
+          enableOfficialPlugins: body.enableOfficialPlugins,
           reset: body.reset === true,
         },
         { swarmRoot: getSwarmRoot(), runsDir: getRunsDir() },
@@ -756,6 +767,31 @@ const server = http.createServer(async (req, res) => {
       if (body.worktree !== undefined && typeof body.worktree !== "boolean") {
         throw new HttpError(400, "Invalid worktree (expected boolean)");
       }
+      if (body.dangerFullAccess !== undefined && typeof body.dangerFullAccess !== "boolean") {
+        throw new HttpError(400, "Invalid dangerFullAccess (expected boolean)");
+      }
+      if (body.enableChrome !== undefined && typeof body.enableChrome !== "boolean") {
+        throw new HttpError(400, "Invalid enableChrome (expected boolean)");
+      }
+      if (body.enableOfficialPlugins !== undefined && typeof body.enableOfficialPlugins !== "boolean") {
+        throw new HttpError(400, "Invalid enableOfficialPlugins (expected boolean)");
+      }
+      if (
+        body.contextWindow !== undefined &&
+        body.contextWindow !== null &&
+        typeof body.contextWindow !== "string" &&
+        typeof body.contextWindow !== "number"
+      ) {
+        throw new HttpError(400, "Invalid contextWindow");
+      }
+      if (
+        body.autoCompactTokens !== undefined &&
+        body.autoCompactTokens !== null &&
+        typeof body.autoCompactTokens !== "string" &&
+        typeof body.autoCompactTokens !== "number"
+      ) {
+        throw new HttpError(400, "Invalid autoCompactTokens");
+      }
 
       const conversationId = parseOptionalConversationId(body.conversationId);
 
@@ -780,7 +816,11 @@ const server = http.createServer(async (req, res) => {
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
         worktree: Boolean(body.worktree),
-        dangerFullAccess: Boolean(body.dangerFullAccess),
+        dangerFullAccess: body.dangerFullAccess,
+        contextWindow: body.contextWindow ?? undefined,
+        autoCompactTokens: body.autoCompactTokens ?? undefined,
+        enableChrome: body.enableChrome,
+        enableOfficialPlugins: body.enableOfficialPlugins,
         conversationId: conversationId || undefined,
         parentRunId: parentRunId || undefined,
         caller: resolvedCaller,
@@ -892,6 +932,9 @@ const server = http.createServer(async (req, res) => {
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
         dangerFullAccess: body.dangerFullAccess,
+        contextWindow: body.contextWindow ?? undefined,
+        enableChrome: body.enableChrome,
+        enableOfficialPlugins: body.enableOfficialPlugins,
         caller: resolvedCaller,
         wait: false,
       });

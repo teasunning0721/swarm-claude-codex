@@ -124,8 +124,11 @@ Runs launched through `external-swarm` automatically inject the **9-tool** `exte
 
 ## Useful Options
 
-- `--model <id>`: Override model.
+- `--model <id>`: Override model (non-Haiku Claude models automatically receive `[1m]` when 1M context is active).
 - `--effort <low|medium|high|xhigh>`: Override reasoning effort.
+- `--context <size>` / `--autocompact <tokens>`: Override per-run context window (defaults: Claude `1m` with `--autocompact 1M`, Codex `666000` with `580000` auto-compact; pass `default` / `0` for native CLI defaults).
+- `--full-access` / `--danger-full-access` / `--sandboxed` (`--no-full-access`): Full Access (`bypassPermissions` for Claude; `danger-full-access` + `approval_policy="never"` for Codex) is enabled by default; pass `--sandboxed` for a restricted sandboxed run.
+- `--chrome` / `--no-chrome` / `--no-official-plugins`: Browser control (`--chrome` on Claude, official browser/computer-use/plugin feature flags + `chrome-devtools` MCP bridging/auto-approval on Codex) is enabled by default; opt out per run if needed.
 - `--title "<text>"`: Concise task title displayed on the **External Swarm** side-pane board.
 - `--worktree`: Run in an isolated managed Git worktree (`ext-swarm/<runId>` under `<swarmRoot>/worktrees/<runId>`) — recommended for parallel `--mode write` runs in the same Git repo.
 - `--wait <runId[,runId2]>` / `--wait-mode <any|all>`: Event-driven wait for runs to finish (or enter `Needs Input` in `any` mode) instead of tight polling loops.
@@ -139,9 +142,8 @@ Runs launched through `external-swarm` automatically inject the **9-tool** `exte
 - `--caller <name>`: Override caller label (`antigravity`, `claude`, `codex`, `cli`, `panel`).
 - `--timeout <seconds|off>`: Subprocess timeout (default `3600` / 1 hour, overridable via `--auto-timeout`, `--default-timeout`, or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC`). Pass `--no-timeout` or `--timeout off` for unlimited runtime on a single run. For nested `claude <-> codex` chains, ensure the parent timeout exceeds child timeouts (or disable auto-timeout) or use `wait: false` with `external_swarm_wait`.
 - `--no-timeout`: Disable automatic timeout for this run (run indefinitely until completion or manual kill).
-- `--config` / `--auto-timeout <on|off>` / `--default-timeout <sec>` / `--disable-timeout <runId>`: Inspect or persistently toggle auto-timeout globally, or remove the timeout on an active run.
+- `--config` / `--auto-timeout <on|off>` / `--default-timeout <sec>` / `--claude-context <size>` / `--codex-context <tokens>` / `--codex-autocompact <tokens>` / `--full-access-default <on|off>` / `--claude-chrome <on|off>` / `--official-plugins <on|off>` / `--disable-timeout <runId>`: Inspect or persistently configure global defaults, or remove the timeout on an active run.
 - `--prompt "<text>"`: Alternative to passing prompt after `--` (use `--prompt -` to read from stdin).
-- `--danger-full-access`: Opt-in unsandboxed mode (only when explicitly required).
 
 ## External Swarm Side-Pane UI Plugin
 

@@ -492,6 +492,10 @@
           </select>
         </label>
         <label class="field">
+          <span class="field-label">Context Window (optional)</span>
+          <input id="spawn-context" name="contextWindow" type="text" data-testid="spawn-context" placeholder="Default (1M)" autocomplete="off">
+        </label>
+        <label class="field">
           <span class="field-label">Auto-stop Timeout</span>
           <select id="spawn-timeout" name="timeout" data-testid="spawn-timeout">
             <option value="">Default (1h)</option>
@@ -501,6 +505,20 @@
             <option value="7200">2 hours</option>
             <option value="14400">4 hours</option>
           </select>
+        </label>
+        <label class="field-checkbox" for="spawn-full-access">
+          <input id="spawn-full-access" name="dangerFullAccess" type="checkbox" checked data-testid="spawn-full-access">
+          <span class="field-checkbox-copy">
+            <span class="field-checkbox-title">Full Access (Unsandboxed)</span>
+            <span class="field-checkbox-hint">Claude bypassPermissions · Codex danger-full-access + approval_policy=never</span>
+          </span>
+        </label>
+        <label class="field-checkbox" for="spawn-official-plugins">
+          <input id="spawn-official-plugins" name="enableOfficialPlugins" type="checkbox" checked data-testid="spawn-official-plugins">
+          <span class="field-checkbox-copy">
+            <span class="field-checkbox-title">Browser Control &amp; Official Plugins</span>
+            <span class="field-checkbox-hint">Enable Claude --chrome, chrome-devtools MCP, and Codex browser/computer-use plugins</span>
+          </span>
         </label>
         <label class="field-checkbox" for="spawn-worktree">
           <input id="spawn-worktree" name="worktree" type="checkbox" data-testid="spawn-worktree">

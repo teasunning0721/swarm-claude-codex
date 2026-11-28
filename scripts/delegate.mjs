@@ -21,6 +21,7 @@ import {
   killRun,
   listRunsTree,
   markWorktreeCleaned,
+  parseBooleanSettingToken,
   readRun,
   readRunEvents,
   readSettings,
@@ -80,13 +81,23 @@ function printUsage() {
     "  --uncommitted             Review uncommitted changes (review mode)",
     "  --timeout <sec|off>       Timeout in seconds (default: 3600, or 'off'/'infinite' for no timeout)",
     "  --no-timeout              Disable automatic timeout for this run (unlimited runtime)",
-    "  --config, --settings      Show or update persistent External Swarm timeout settings",
+    "  --config, --settings      Show or update persistent External Swarm runtime & timeout settings",
     "  --auto-timeout <on|off>   Persistently enable or disable global auto-timeout (off = unlimited)",
     "  --default-timeout <sec>   Persistently set default auto-timeout duration in seconds (default: 3600)",
-    "  --reset-config            Reset persistent timeout settings back to defaults (on, 3600s)",
+    "  --claude-context <size>   Persistently set default Claude context window (default: 1m; e.g. 1m, 200k, default)",
+    "  --codex-context <tokens>  Persistently set default Codex/GPT context window (default: 666000 / 666k)",
+    "  --codex-autocompact <n>   Persistently set default Codex auto-compact token limit (default: 580000 / 580k)",
+    "  --full-access-default <on|off> Persistently set default full-access execution (default: on)",
+    "  --claude-chrome <on|off>  Persistently enable/disable Claude --chrome browser control (default: on)",
+    "  --official-plugins <on|off> Persistently enable/disable browser & official plugin bridging (default: on)",
+    "  --reset-config            Reset persistent settings back to built-in defaults",
     "  --disable-timeout <runId> Disable auto-timeout for an active running subagent",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
-    "  --danger-full-access      Opt-in unsandboxed execution (Codex danger-full-access / Claude bypassPermissions)",
+    "  --context <size>          Per-run context window override (Claude: 1m/200k/default; Codex: 666k/666000/default)",
+    "  --full-access, --danger-full-access Force unsandboxed full access (default: on via settings)",
+    "  --sandboxed, --no-full-access       Opt into sandboxed/restricted execution for this run",
+    "  --chrome / --no-chrome              Enable or disable Claude in Chrome integration for this run",
+    "  --no-official-plugins               Disable automatic browser/official plugin bridging for this run",
     "  --list                    List runs in parent-child tree order",
     "  --status <runId>          Show run status and recent events",
     "  --wait <runId[,runId2]>   Wait (event-driven) for one or more runs to finish or request input",
@@ -139,11 +150,21 @@ function parseCliArgs(argv) {
     noTimeout: false,
     configAutoTimeout: undefined,
     configDefaultTimeoutSec: undefined,
+    configClaudeContextWindow: undefined,
+    configCodexContextWindow: undefined,
+    configCodexAutoCompactTokens: undefined,
+    configDefaultFullAccess: undefined,
+    configClaudeChromeEnabled: undefined,
+    configEnableOfficialPlugins: undefined,
     configReset: false,
     disableTimeoutRunId: "",
     prompt: "",
     promptFromStdin: false,
-    dangerFullAccess: false,
+    dangerFullAccess: undefined,
+    contextWindow: undefined,
+    autoCompactTokens: undefined,
+    enableChrome: undefined,
+    enableOfficialPlugins: undefined,
     worktree: false,
     json: false,
     statusRunId: "",
@@ -184,8 +205,24 @@ function parseCliArgs(argv) {
       opts.json = true;
       continue;
     }
-    if (arg === "--danger-full-access") {
+    if (arg === "--danger-full-access" || arg === "--full-access") {
       opts.dangerFullAccess = true;
+      continue;
+    }
+    if (arg === "--sandboxed" || arg === "--no-full-access") {
+      opts.dangerFullAccess = false;
+      continue;
+    }
+    if (arg === "--chrome") {
+      opts.enableChrome = true;
+      continue;
+    }
+    if (arg === "--no-chrome") {
+      opts.enableChrome = false;
+      continue;
+    }
+    if (arg === "--no-official-plugins") {
+      opts.enableOfficialPlugins = false;
       continue;
     }
     if (arg === "--worktree") {
@@ -327,6 +364,51 @@ function parseCliArgs(argv) {
           opts.action = "config";
           break;
         }
+        case "--claude-context":
+          opts.configClaudeContextWindow = value;
+          opts.action = "config";
+          break;
+        case "--codex-context":
+          opts.configCodexContextWindow = value;
+          opts.action = "config";
+          break;
+        case "--codex-autocompact":
+          opts.configCodexAutoCompactTokens = value;
+          opts.action = "config";
+          break;
+        case "--full-access-default": {
+          const parsed = parseBooleanSettingToken(value);
+          if (parsed === null) {
+            throw new Error(`Invalid --full-access-default value: ${value} (expected on or off)`);
+          }
+          opts.configDefaultFullAccess = parsed;
+          opts.action = "config";
+          break;
+        }
+        case "--claude-chrome": {
+          const parsed = parseBooleanSettingToken(value);
+          if (parsed === null) {
+            throw new Error(`Invalid --claude-chrome value: ${value} (expected on or off)`);
+          }
+          opts.configClaudeChromeEnabled = parsed;
+          opts.action = "config";
+          break;
+        }
+        case "--official-plugins": {
+          const parsed = parseBooleanSettingToken(value);
+          if (parsed === null) {
+            throw new Error(`Invalid --official-plugins value: ${value} (expected on or off)`);
+          }
+          opts.configEnableOfficialPlugins = parsed;
+          opts.action = "config";
+          break;
+        }
+        case "--context":
+          opts.contextWindow = value;
+          break;
+        case "--autocompact":
+          opts.autoCompactTokens = value;
+          break;
         case "--disable-timeout":
           opts.action = "disable-timeout";
           opts.disableTimeoutRunId = value;
@@ -466,11 +548,23 @@ async function main() {
     const hasUpdate =
       opts.configAutoTimeout !== undefined ||
       opts.configDefaultTimeoutSec !== undefined ||
+      opts.configClaudeContextWindow !== undefined ||
+      opts.configCodexContextWindow !== undefined ||
+      opts.configCodexAutoCompactTokens !== undefined ||
+      opts.configDefaultFullAccess !== undefined ||
+      opts.configClaudeChromeEnabled !== undefined ||
+      opts.configEnableOfficialPlugins !== undefined ||
       opts.configReset;
     const settings = hasUpdate
       ? updateSettings({
           autoTimeoutEnabled: opts.configAutoTimeout,
           defaultTimeoutSec: opts.configDefaultTimeoutSec,
+          claudeContextWindow: opts.configClaudeContextWindow,
+          codexContextWindow: opts.configCodexContextWindow,
+          codexAutoCompactTokens: opts.configCodexAutoCompactTokens,
+          defaultFullAccess: opts.configDefaultFullAccess,
+          claudeChromeEnabled: opts.configClaudeChromeEnabled,
+          enableOfficialPlugins: opts.configEnableOfficialPlugins,
           reset: opts.configReset,
         })
       : readSettings();
@@ -482,14 +576,20 @@ async function main() {
         : "OFF (unlimited)";
       console.log(`External Swarm auto-timeout: ${modeText}`);
       console.log(`Default timeout: ${settings.defaultTimeoutSec}s`);
+      console.log(`Claude default context: ${settings.claudeContextWindow}`);
+      console.log(
+        `Codex/GPT default context: ${settings.codexContextWindow || "default"} (auto-compact: ${settings.codexAutoCompactTokens || "default"})`,
+      );
+      console.log(`Default full access: ${settings.defaultFullAccess ? "ON" : "OFF"}`);
+      console.log(
+        `Browser & official plugins: ${settings.enableOfficialPlugins ? "ON" : "OFF"} (Claude --chrome: ${settings.claudeChromeEnabled ? "ON" : "OFF"})`,
+      );
       console.log(`Settings file: ${settings.settingsPath}`);
-      if (
-        settings.envOverrides.autoTimeout !== null ||
-        settings.envOverrides.defaultTimeoutSec !== null
-      ) {
-        console.log(
-          `Active env overrides: ${JSON.stringify(settings.envOverrides)}`,
-        );
+      const activeEnv = Object.fromEntries(
+        Object.entries(settings.envOverrides || {}).filter(([, v]) => v !== null),
+      );
+      if (Object.keys(activeEnv).length > 0) {
+        console.log(`Active env overrides: ${JSON.stringify(activeEnv)}`);
       }
     }
     process.exit(0);
@@ -854,6 +954,10 @@ async function main() {
     noTimeout: opts.noTimeout,
     prompt: opts.prompt,
     dangerFullAccess: opts.dangerFullAccess,
+    contextWindow: opts.contextWindow,
+    autoCompactTokens: opts.autoCompactTokens,
+    enableChrome: opts.enableChrome,
+    enableOfficialPlugins: opts.enableOfficialPlugins,
     worktree: opts.worktree,
     wait: true,
   });
@@ -867,6 +971,8 @@ async function main() {
     depth: result.depth,
     agent: result.agent,
     mode: result.mode,
+    dangerFullAccess: Boolean(result.dangerFullAccess),
+    contextWindow: result.contextWindow || result.meta?.contextWindow || null,
     cwd: result.cwd,
     model: result.model,
     sessionId: result.sessionId,

@@ -57,7 +57,7 @@ Then auto-repair whatever is missing:
 - **Required flags**:
   - `--cwd "<workspace-path>"`: point to the target repository.
   - `--title "<concise task title>"`: label the run clearly on the External Swarm board and tree.
-  - `--mode readonly` (default) or `--mode review`: use read-only/review unless the user explicitly asks Claude or Codex to edit files (`--mode write`).
+  - `--mode readonly` / `--mode write` / `--mode review`: External Swarm defaults to **Full Access** (`bypassPermissions` for Claude; `danger-full-access` + `approval_policy="never"` for Codex), **Claude 1M context** (`[1m]` + `--autocompact 1M`), **Codex/GPT 666K context** (`model_context_window=666000`, `model_auto_compact_token_limit=580000`), and **Browser Control + Official Plugins** (`--chrome`, `chrome-devtools` MCP, Codex `browser`/`chrome`/`computer-use`/`plugins` features with `default_tools_approval_mode="auto"`). Pass `--sandboxed` (`dangerFullAccess: false`) when a restricted sandboxed run is explicitly desired, or `--context <size>` to override context window.
   - `--json`: capture `runId`, `sessionId`, `text`, `worktree`, `changedFiles`, and `exitCode` cleanly.
 - **Parallel write isolation (`--worktree`)**: Whenever launching parallel `--mode write` subagents in the same Git repository, pass `--worktree` (or `worktree: true` via MCP) so each subagent edits an isolated managed branch (`ext-swarm/<runId>`) outside the repo working tree. Clean up after review/merge with `--cleanup-worktree "<runId>"`.
 - **Examples**:

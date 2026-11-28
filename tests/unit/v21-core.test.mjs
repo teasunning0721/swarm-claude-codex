@@ -14,8 +14,13 @@ import {
 } from "../../lib/models.mjs";
 import {
   buildClaudeInvocation,
+  buildCodexInvocation,
   buildMcpInjectionArgs,
+  discoverHostMcpServers,
   followUpRun,
+  formatClaudeAutocompactArg,
+  formatContextBadge,
+  normalizeClaudeModelForContext,
   spawnRun,
 } from "../../lib/runner.mjs";
 import * as store from "../../lib/store.mjs";
@@ -1192,7 +1197,324 @@ test("v2.1 regression: cleanupManagedWorktree refuses non-managed branches, mism
 });
 
 // ---------------------------------------------------------------------------
-// 7. Portability scan across v2.1 backend-core files
+// 7. High-context (Claude 1M / Codex 666K), Full Access & Official Plugin defaults
+// ---------------------------------------------------------------------------
+test("settings defaults, parsing, updates, env overrides, and reset for 1M/666K/full-access/plugins", (t) => {
+  const root = makeTempDir(t, "ctx-settings-");
+  const swarmRoot = path.join(root, "swarm");
+  const cleanEnv = { ...process.env };
+  for (const key of [
+    "EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW",
+    "EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW",
+    "EXTERNAL_SWARM_CODEX_AUTOCOMPACT",
+    "EXTERNAL_SWARM_FULL_ACCESS",
+    "EXTERNAL_SWARM_CLAUDE_CHROME",
+    "EXTERNAL_SWARM_OFFICIAL_PLUGINS",
+  ]) {
+    delete cleanEnv[key];
+  }
+
+  const defaults = store.readSettings({ swarmRoot, env: cleanEnv });
+  assert.equal(defaults.claudeContextWindow, "1m");
+  assert.equal(defaults.codexContextWindow, 666000);
+  assert.equal(defaults.codexAutoCompactTokens, 580000);
+  assert.equal(defaults.defaultFullAccess, true);
+  assert.equal(defaults.claudeChromeEnabled, true);
+  assert.equal(defaults.enableOfficialPlugins, true);
+
+  const updated = store.updateSettings(
+    {
+      claudeContextWindow: "200k",
+      codexContextWindow: "800k",
+      defaultFullAccess: false,
+      claudeChromeEnabled: false,
+      enableOfficialPlugins: false,
+    },
+    { swarmRoot, env: cleanEnv },
+  );
+  assert.equal(updated.claudeContextWindow, "200k");
+  assert.equal(updated.codexContextWindow, 800000);
+  assert.equal(updated.codexAutoCompactTokens, 696000);
+  assert.equal(updated.defaultFullAccess, false);
+  assert.equal(updated.claudeChromeEnabled, false);
+  assert.equal(updated.enableOfficialPlugins, false);
+
+  const envOverridden = store.readSettings({
+    swarmRoot,
+    env: {
+      ...cleanEnv,
+      EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW: "1M",
+      EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW: "666k",
+      EXTERNAL_SWARM_CODEX_AUTOCOMPACT: "580k",
+      EXTERNAL_SWARM_FULL_ACCESS: "on",
+      EXTERNAL_SWARM_CLAUDE_CHROME: "1",
+      EXTERNAL_SWARM_OFFICIAL_PLUGINS: "true",
+    },
+  });
+  assert.equal(envOverridden.claudeContextWindow, "1m");
+  assert.equal(envOverridden.codexContextWindow, 666000);
+  assert.equal(envOverridden.codexAutoCompactTokens, 580000);
+  assert.equal(envOverridden.defaultFullAccess, true);
+  assert.equal(envOverridden.claudeChromeEnabled, true);
+  assert.equal(envOverridden.enableOfficialPlugins, true);
+
+  const afterReset = store.updateSettings({ reset: true }, { swarmRoot, env: cleanEnv });
+  assert.equal(afterReset.claudeContextWindow, "1m");
+  assert.equal(afterReset.codexContextWindow, 666000);
+  assert.equal(afterReset.codexAutoCompactTokens, 580000);
+  assert.equal(afterReset.defaultFullAccess, true);
+  assert.equal(afterReset.claudeChromeEnabled, true);
+  assert.equal(afterReset.enableOfficialPlugins, true);
+});
+
+test("Claude 1M & Codex 666K invocation builders, official plugin flags, and chrome-devtools MCP bridging", (t) => {
+  // Model normalization & context badges
+  assert.equal(normalizeClaudeModelForContext("claude-opus-5-5", "1m"), "claude-opus-5-5[1m]");
+  assert.equal(normalizeClaudeModelForContext("opus", "1m"), "opus[1m]");
+  assert.equal(normalizeClaudeModelForContext("claude-opus-5-5[1m]", "1m"), "claude-opus-5-5[1m]");
+  assert.equal(normalizeClaudeModelForContext("claude-sonnet-4-6[200k]", "1m"), "claude-sonnet-4-6[200k]");
+  assert.equal(normalizeClaudeModelForContext("claude-haiku-4-5", "1m"), "claude-haiku-4-5");
+  assert.equal(normalizeClaudeModelForContext("!PATH!", "1m"), "!PATH!");
+  assert.equal(formatClaudeAutocompactArg("1m"), "1M");
+  assert.equal(formatClaudeAutocompactArg("default"), "");
+  assert.equal(formatContextBadge("claude", "1m"), "1M");
+  assert.equal(formatContextBadge("codex", 666000), "666K");
+
+  // Claude invocation with 1M context, --chrome, full access
+  const claudeFull = buildClaudeInvocation({
+    mode: "write",
+    dangerFullAccess: true,
+    model: "claude-opus-5-5",
+    contextWindow: "1m",
+    enableChrome: true,
+    prompt: "hello",
+  });
+  const mIdx = claudeFull.args.indexOf("--model");
+  assert.equal(claudeFull.args[mIdx + 1], "claude-opus-5-5[1m]");
+  const acIdx = claudeFull.args.indexOf("--autocompact");
+  assert.equal(claudeFull.args[acIdx + 1], "1M");
+  assert.ok(claudeFull.args.includes("--chrome"));
+  const pmIdx = claudeFull.args.indexOf("--permission-mode");
+  assert.equal(claudeFull.args[pmIdx + 1], "bypassPermissions");
+
+  // Codex invocation across exec, resume, and review
+  for (const modeCase of [
+    { mode: "write" },
+    { mode: "write", resume: "sess-abc" },
+    { mode: "review", base: "main" },
+  ]) {
+    const inv = buildCodexInvocation({
+      ...modeCase,
+      dangerFullAccess: true,
+      contextWindow: 666000,
+      autoCompactTokens: 580000,
+      enableOfficialPlugins: true,
+      prompt: "check",
+    });
+    assert.ok(inv.args.includes("--disable") && inv.args.includes("hooks"));
+    assert.ok(inv.args.includes('approval_policy="never"'));
+    assert.ok(inv.args.includes("model_context_window=666000"));
+    assert.ok(inv.args.includes("model_auto_compact_token_limit=580000"));
+    assert.ok(inv.args.includes("features.plugins=true"));
+    assert.ok(inv.args.includes("features.browser_use=true"));
+    assert.ok(inv.args.includes("features.browser_use_external=true"));
+    assert.ok(inv.args.includes("features.browser_use_full_cdp_access=true"));
+    assert.ok(inv.args.includes("features.computer_use=true"));
+  }
+
+  // Codex MCP injection auto-approves existing servers and bridges chrome-devtools from host config
+  const fakeHome = makeTempDir(t, "host-mcp-");
+  const claudeCfgPath = path.join(fakeHome, ".claude.json");
+  const codexHome = path.join(fakeHome, ".codex");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(
+    claudeCfgPath,
+    JSON.stringify({
+      mcpServers: {
+        "chrome-devtools": {
+          command: "npx",
+          args: ["-y", "chrome-devtools-mcp@latest"],
+          env: { CHROME_DEBUG: "1" },
+        },
+        unity: { command: "node", args: ["unity.mjs"] },
+      },
+    }),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(codexHome, "config.toml"),
+    '[mcp_servers.unity]\ncommand = "node"\nargs = ["unity.mjs"]\n',
+    "utf8",
+  );
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    USERPROFILE: fakeHome,
+    CLAUDE_CONFIG_PATH: claudeCfgPath,
+    CODEX_HOME: codexHome,
+  };
+  const hostServers = discoverHostMcpServers({ env, homeDir: fakeHome });
+  assert.ok(hostServers.claudeServerNames.includes("chrome-devtools"));
+  assert.ok(hostServers.codexServerNames.includes("unity"));
+  assert.equal(hostServers.chromeDevtoolsSpec?.command, "npx");
+
+  const codexMcpArgs = buildMcpInjectionArgs("codex", {
+    env,
+    enableOfficialPlugins: true,
+    runsDir: path.join(fakeHome, "runs"),
+    parentRunId: "run_parent_mcp",
+    rootRunId: "run_parent_mcp",
+  });
+  // First 6 args remain unchanged for F5 compatibility
+  assert.equal(codexMcpArgs[0], "-c");
+  assert.match(codexMcpArgs[1], /^mcp_servers\.external_swarm\.command=/);
+  assert.ok(
+    codexMcpArgs.includes('mcp_servers.unity.default_tools_approval_mode="auto"'),
+    `Expected unity MCP auto-approval in ${JSON.stringify(codexMcpArgs)}`,
+  );
+  assert.ok(
+    codexMcpArgs.includes('mcp_servers.chrome-devtools.command="npx"'),
+    `Expected bridged chrome-devtools command in ${JSON.stringify(codexMcpArgs)}`,
+  );
+  assert.ok(
+    codexMcpArgs.includes('mcp_servers.chrome-devtools.default_tools_approval_mode="auto"'),
+    `Expected bridged chrome-devtools auto-approval in ${JSON.stringify(codexMcpArgs)}`,
+  );
+});
+
+test("spawnRun and followUpRun default to 1M/666K, full access, plugins, and support sandboxed opt-out", async (t) => {
+  const root = makeTempDir(t, "spawn-defaults-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const claudeBin = createMockCli(
+    path.join(root, "bin"),
+    "claude",
+    `
+const args = process.argv.slice(2);
+for await (const _ of process.stdin) {}
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-claude-1m", model: "claude-opus-5-5[1m]" }));
+console.log(JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5[1m]", content: [{ type: "text", text: JSON.stringify(args) }] } }));
+console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false }));
+`,
+  );
+  const codexBin = createMockCli(
+    path.join(root, "bin"),
+    "codex",
+    `
+const args = process.argv.slice(2);
+for await (const _ of process.stdin) {}
+console.log(JSON.stringify({ type: "thread.started", thread_id: "sess-codex-666k" }));
+console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: JSON.stringify(args) } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }));
+`,
+  );
+
+  const cleanEnv = {
+    ...process.env,
+    AGY_SWARM_CONSOLE_DIR: swarmRoot,
+    CLAUDE_BIN: claudeBin,
+    CODEX_BIN: codexBin,
+  };
+  for (const key of [
+    "EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW",
+    "EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW",
+    "EXTERNAL_SWARM_CODEX_AUTOCOMPACT",
+    "EXTERNAL_SWARM_FULL_ACCESS",
+    "EXTERNAL_SWARM_CLAUDE_CHROME",
+    "EXTERNAL_SWARM_OFFICIAL_PLUGINS",
+  ]) {
+    delete cleanEnv[key];
+  }
+
+  // Claude default spawn -> 1M, --chrome, bypassPermissions
+  const cRes = await spawnRun({
+    agent: "claude",
+    bin: claudeBin,
+    cwd: workDir,
+    model: "claude-opus-5-5",
+    prompt: "default claude",
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(cRes.ok, true, cRes.stderrTail);
+  assert.equal(cRes.dangerFullAccess, true);
+  assert.equal(cRes.contextWindow, "1M");
+  assert.equal(cRes.meta.contextWindow, "1M");
+  assert.equal(cRes.meta.mode, "readonly+full");
+  const cArgs = JSON.parse(cRes.text);
+  assert.equal(cArgs[cArgs.indexOf("--model") + 1], "claude-opus-5-5[1m]");
+  assert.equal(cArgs[cArgs.indexOf("--autocompact") + 1], "1M");
+  assert.ok(cArgs.includes("--chrome"));
+  assert.equal(cArgs[cArgs.indexOf("--permission-mode") + 1], "bypassPermissions");
+
+  // Codex default spawn -> 666K, 580K compact, danger-full-access + approval_policy="never", official plugin features
+  const xRes = await spawnRun({
+    agent: "codex",
+    bin: codexBin,
+    cwd: workDir,
+    prompt: "default codex",
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(xRes.ok, true, xRes.stderrTail);
+  assert.equal(xRes.dangerFullAccess, true);
+  assert.equal(xRes.contextWindow, "666K");
+  assert.equal(xRes.meta.contextWindow, "666K");
+  assert.equal(xRes.meta.mode, "readonly+full");
+  const xArgs = JSON.parse(xRes.text);
+  assert.equal(xArgs[xArgs.indexOf("-s") + 1], "danger-full-access");
+  assert.ok(xArgs.includes('approval_policy="never"'));
+  assert.ok(xArgs.includes("model_context_window=666000"));
+  assert.ok(xArgs.includes("model_auto_compact_token_limit=580000"));
+  assert.ok(xArgs.includes("features.browser_use=true"));
+
+  // Explicit sandboxed opt-out on Codex + custom context window -> inherited by followUpRun
+  const xSandboxed = await spawnRun({
+    agent: "codex",
+    bin: codexBin,
+    cwd: workDir,
+    mode: "readonly",
+    dangerFullAccess: false,
+    contextWindow: 400000,
+    enableOfficialPlugins: false,
+    prompt: "sandboxed codex",
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(xSandboxed.ok, true, xSandboxed.stderrTail);
+  assert.equal(xSandboxed.dangerFullAccess, false);
+  assert.equal(xSandboxed.contextWindow, "400K");
+  assert.equal(xSandboxed.meta.mode, "readonly");
+  const xsArgs = JSON.parse(xSandboxed.text);
+  assert.equal(xsArgs[xsArgs.indexOf("-s") + 1], "read-only");
+  assert.equal(xsArgs.includes('approval_policy="never"'), false);
+  assert.ok(xsArgs.includes("model_context_window=400000"));
+  assert.equal(xsArgs.includes("features.browser_use=true"), false);
+
+  const followRes = await followUpRun(xSandboxed.runId, {
+    bin: codexBin,
+    prompt: "follow-up check",
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(followRes.ok, true, followRes.stderrTail);
+  assert.equal(followRes.dangerFullAccess, false);
+  assert.equal(followRes.contextWindow, "400K");
+});
+
+// ---------------------------------------------------------------------------
+// 8. Portability scan across v2.1 backend-core files
 // ---------------------------------------------------------------------------
 test("v2.1 backend-core files contain zero hardcoded personal username or machine-specific paths", () => {
   const forbiddenUser = ["CIA", "LLO"].join("");

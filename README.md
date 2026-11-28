@@ -10,6 +10,7 @@ A self-contained, cross-platform Antigravity plugin and bidirectional stdio MCP 
 - **Zero external npm dependencies** (pure Node.js >= 20 ESM)
 - **Cross-platform** (Windows, macOS, Linux) with POSIX `0o700`/`0o600` run-store permission hardening and symlink protection
 - **Bundled always-on AI rule (`rules/AGENTS.md`)** and **Antigravity lifecycle hooks (`hooks.json`)** (`PreInvocation` + `Stop`) that keep the host agent notified about `Needs Input`, newly finished runs, and active background subagents — and auto-install missing CLIs / MCP registrations when absent
+- **High-context, Full Access & Official Plugin Defaults**: Launches **Claude Code** with **1M context** (`[1m]` model suffix + `--autocompact 1M`) and **`--chrome`** browser integration, and **Codex / GPT** with **666K context** (`model_context_window=666000`, `model_auto_compact_token_limit=580000`) plus official browser/computer-use/plugin features enabled, **Full Access** by default (`bypassPermissions` / `danger-full-access` + `approval_policy="never"`, opt-out via `--sandboxed`), and automatic `chrome-devtools` MCP bridging & auto-approval across hosts
 - **Git Worktree parallel write isolation** (`--worktree` / `worktree: true`) so concurrent write-mode subagents never collide on the main working tree
 - **Bidirectional `claude <-> codex` subagent invocation** across **9 `external_swarm_*` MCP tools** (`spawn`, `followup`, `status`, `list`, `kill`, `settings`, `wait`, `note`, `ask`) with unified parent-child run trees & **per-conversation isolation** (`This chat` / `All chats`)
 - **Official-`swarm`-parity side-pane UI** (`Overview`, `Tree`, `Graph`, `Raw`, `Detail` with Compact/Detailed timeline, Needs Input inline reply box, Changed Files summary, Export Markdown, local model autocomplete, `Stopped` vs `Failed` counters, and unlimited timeout controls)
@@ -188,7 +189,7 @@ Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/b
   - **Worktree Badge & Changed Files Summary**: View the isolated branch name, trigger **Clean Worktree** when done, and expand the collapsible changed-files list (`M` / `A` / `D` / `??`).
   - **Export MD**: Copy or export a formatted Markdown report of the run and all descendants.
   - **Controls**: Parent/child jump links, **Send Follow-up**, **∞ No Limit** (disable timeout on an active run), and **Kill / Kill Tree**.
-- **Spawn Modal**: Includes **local model autocomplete** (`lib/models.mjs` inspecting `~/.codex/config.toml` and `~/.claude/settings.json`) and a **Git Worktree Isolation** checkbox.
+- **Spawn Modal**: Includes **local model autocomplete** (`lib/models.mjs` inspecting `~/.codex/config.toml` and `~/.claude/settings.json`), per-run **Context Window** override (default `1M` for Claude, `666K` for Codex), **Full Access** and **Browser / Official Plugins** toggles (both enabled by default), and a **Git Worktree Isolation** checkbox.
 
 ---
 
@@ -211,6 +212,12 @@ Environment overrides:
 - `CLAUDE_BIN` / `CODEX_BIN` — Explicit CLI binary overrides
 - `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Override default subprocess timeout in seconds (default `3600`, or `"off"` / `"infinite"` to disable)
 - `EXTERNAL_SWARM_AUTO_TIMEOUT` — Force auto-timeout on/off via environment (`on`/`true`/`1` or `off`/`false`/`0` for unlimited runtime)
+- `EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW` — Override default Claude context window (default `"1m"`, or `"default"` / `"200k"`)
+- `EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW` — Override default Codex context window tokens (default `666000`, accepts `"666k"` / `"1m"` / `"0"`)
+- `EXTERNAL_SWARM_CODEX_AUTOCOMPACT` — Override default Codex auto-compact token limit (default `580000`)
+- `EXTERNAL_SWARM_FULL_ACCESS` — Override default Full Access mode (`on`/`true`/`1` default, or `off`/`false`/`0` for sandboxed default)
+- `EXTERNAL_SWARM_CLAUDE_CHROME` — Override default Claude `--chrome` browser integration (`on`/`true`/`1` default)
+- `EXTERNAL_SWARM_OFFICIAL_PLUGINS` — Override default official browser/plugin features & `chrome-devtools` MCP bridging (`on`/`true`/`1` default)
 - `AGY_MAX_DELEGATION_DEPTH` — Override max recursion depth (default `4`)
 
 ---

@@ -902,6 +902,12 @@ pre {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.badge-context {
+  font-family: var(--sw-mono);
+  font-weight: 500;
+  color: var(--sw-primary);
+  background: color-mix(in srgb, var(--sw-primary) 12%, transparent);
+}
 .badge-mode {
   font-family: var(--sw-mono);
   font-weight: 500;
