@@ -344,15 +344,15 @@
         <pre id="stderr-body" class="stderr-body"></pre>
       </section>
 
-      <!-- Follow-up Composer -->
+      <!-- Follow-up / Live Steer Composer -->
       <form id="followup-form" class="followup-card" data-testid="ext-swarm-followup-form">
         <div class="followup-head">
-          <span class="followup-label">Send Follow-up</span>
+          <span id="followup-label" class="followup-label">Send Follow-up</span>
           <span id="followup-hint" class="followup-hint"></span>
         </div>
         <textarea id="followup-prompt" name="followup" data-testid="followup-input" rows="2" placeholder="Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)..."></textarea>
         <div class="followup-foot">
-          <div class="followup-opts">
+          <div id="followup-opts" class="followup-opts">
             <div class="select sm">
               <select id="followup-mode" name="mode" aria-label="Follow-up mode">
                 <option value="">Same mode</option>
@@ -371,6 +371,10 @@
               </select>
             </div>
           </div>
+          <label id="steer-interrupt-wrap" class="checkbox-label steer-interrupt-wrap hidden" title="Interrupt the active step first before applying your steering message">
+            <input id="steer-interrupt" type="checkbox" data-testid="steer-interrupt">
+            <span>Interrupt step</span>
+          </label>
           <button id="btn-followup-send" type="submit" class="primary-btn sm" data-testid="followup-send">Send Follow-up</button>
         </div>
       </form>

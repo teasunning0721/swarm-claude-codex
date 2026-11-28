@@ -819,6 +819,7 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
     "external_swarm_wait",
     "external_swarm_note",
     "external_swarm_ask",
+    "external_swarm_steer",
   ]);
 
   // 1b) external_swarm_settings read/update/reset round-trip via MCP

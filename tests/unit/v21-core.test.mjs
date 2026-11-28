@@ -14,14 +14,17 @@ import {
 } from "../../lib/models.mjs";
 import {
   buildClaudeInvocation,
+  buildCodexAppServerInvocation,
   buildCodexInvocation,
   buildMcpInjectionArgs,
+  detectLiveSteerProtocol,
   discoverHostMcpServers,
   followUpRun,
   formatClaudeAutocompactArg,
   formatContextBadge,
   normalizeClaudeModelForContext,
   spawnRun,
+  steerRun,
 } from "../../lib/runner.mjs";
 import * as store from "../../lib/store.mjs";
 import {
@@ -1514,7 +1517,229 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
 });
 
 // ---------------------------------------------------------------------------
-// 8. Portability scan across v2.1 backend-core files
+// 8. Live Mid-Run Steering / Interjection Channel (Claude stream-json & Codex app-server)
+// ---------------------------------------------------------------------------
+test("live steer channel: store queue, Claude stream-json mid-turn steer, Codex app-server turn/steer & interrupt", async (t) => {
+  const root = makeTempDir(t, "live-steer-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1) Pure invocation builders & MCP allowlist include live steer
+  const claudeLiveInv = buildClaudeInvocation({
+    bin: "claude",
+    mode: "write",
+    dangerFullAccess: true,
+    liveSteer: true,
+    prompt: "Initial prompt",
+    mcpContext: {
+      injectMcp: true,
+      mcpConfigPath: path.join(root, "mcp.json"),
+      autoAllowMcpTools: true,
+    },
+  });
+  assert.ok(claudeLiveInv.args.includes("--input-format"));
+  assert.equal(claudeLiveInv.args[claudeLiveInv.args.indexOf("--input-format") + 1], "stream-json");
+  assert.ok(claudeLiveInv.args.includes("--replay-user-messages"));
+  assert.equal(claudeLiveInv.keepStdinOpen, true);
+  assert.equal(claudeLiveInv.liveSteerProtocol, "claude-stream-json");
+  assert.equal(JSON.parse(claudeLiveInv.stdinText.trim()).message.content, "Initial prompt");
+  const allowedFlagIdx = claudeLiveInv.args.indexOf("--allowedTools");
+  assert.ok(
+    claudeLiveInv.args[allowedFlagIdx + 1].includes("mcp__external_swarm__external_swarm_steer"),
+    "CLAUDE_MCP_ALLOWED_TOOLS must include external_swarm_steer",
+  );
+
+  const codexAppInv = buildCodexAppServerInvocation({
+    bin: "codex",
+    mode: "write",
+    dangerFullAccess: true,
+    contextWindow: 666000,
+    autoCompactTokens: 580000,
+    enableOfficialPlugins: true,
+    cwd: workDir,
+    prompt: "Build feature",
+    mcpArgs: [],
+  });
+  assert.equal(codexAppInv.args[0], "app-server");
+  assert.equal(codexAppInv.args[1], "--stdio");
+  assert.equal(codexAppInv.keepStdinOpen, true);
+  assert.equal(codexAppInv.liveSteerProtocol, "codex-app-server");
+  assert.ok(codexAppInv.args.includes("model_context_window=666000"));
+  assert.ok(codexAppInv.args.includes("features.browser_use=true"));
+
+  // 2) Claude stream-json live mid-turn steer round-trip
+  const liveClaudeBin = createMockCli(
+    binDir,
+    "claude-live",
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const received = [];
+let finished = false;
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude-live-sess-1", model: "claude-opus-5-5[1m]" }));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const content = msg?.message?.content || "";
+  received.push(content);
+  if (received.length === 1) {
+    console.log(JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5[1m]", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "sleep 1" } }] } }));
+  } else if (!finished) {
+    finished = true;
+    console.log(JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5[1m]", content: [{ type: "text", text: "STEERED:" + content }] } }));
+    console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "STEERED:" + content, num_turns: 1 }));
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+  // Synthetic mock stubs must NOT auto-detect as official binaries without liveSteer:true
+  assert.equal(detectLiveSteerProtocol("claude", liveClaudeBin, { env: process.env }), null);
+
+  const claudeHandle = await spawnRun({
+    agent: "claude",
+    bin: liveClaudeBin,
+    cwd: workDir,
+    prompt: "Start long work",
+    liveSteer: true,
+    injectMcp: false,
+    wait: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+
+  await new Promise((r) => setTimeout(r, 120));
+  const claudeSteerRes = await steerRun(
+    claudeHandle.runId,
+    { message: "Redirect to Task B", sender: "antigravity", mode: "steer", waitForDeliveryMs: 3000 },
+    { runsDir },
+  );
+  assert.equal(claudeSteerRes.ok, true, claudeSteerRes.reason);
+  assert.equal(claudeSteerRes.delivered, true);
+  assert.equal(claudeSteerRes.deliveryMethod, "claude-stream-json");
+
+  const claudeFinal = await claudeHandle.promise;
+  assert.equal(claudeFinal.ok, true, claudeFinal.stderrTail);
+  assert.equal(claudeFinal.text, "STEERED:Redirect to Task B");
+  assert.equal(claudeFinal.steerChannel?.protocol, "claude-stream-json");
+
+  // Steering a finished run must cleanly fail with guidance to use follow-up
+  const afterDoneSteer = await steerRun(
+    claudeHandle.runId,
+    { message: "Too late" },
+    { runsDir },
+  );
+  assert.equal(afterDoneSteer.ok, false);
+  assert.match(afterDoneSteer.reason, /not active/i);
+
+  // Markdown export includes Live Steers section
+  const md = store.buildTreeMarkdown(claudeHandle.runId, { runsDir });
+  assert.match(md, /\*\*Live Steers \(1\)\*\*/);
+  assert.match(md, /Redirect to Task B/);
+
+  // 3) Codex app-server live turn/steer AND turn/interrupt round-trip
+  const liveCodexBin = createMockCli(
+    binDir,
+    "codex-live",
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let threadId = "01900000-0000-7000-8000-000000007777";
+let turnSeq = 0;
+let activeTurnId = "";
+let steerSeen = [];
+function send(obj) { console.log(JSON.stringify(obj)); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex" } });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    activeTurnId = "turn-" + (++turnSeq);
+    const inputText = msg.params?.input?.[0]?.text || "";
+    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: activeTurnId, status: "inProgress" } } });
+    send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: activeTurnId } } });
+    send({ jsonrpc: "2.0", method: "item/started", params: { threadId, turnId: activeTurnId, item: { type: "commandExecution", id: "cmd-" + turnSeq, command: "echo step-" + turnSeq } } });
+    if (inputText.includes("INTERRUPT_TARGET")) {
+      // Final turn after interrupt completes immediately
+      send({ jsonrpc: "2.0", method: "item/completed", params: { threadId, turnId: activeTurnId, item: { type: "commandExecution", id: "cmd-" + turnSeq, command: "echo step-" + turnSeq, exitCode: 0, aggregatedOutput: "ok" } } });
+      send({ jsonrpc: "2.0", method: "item/completed", params: { threadId, turnId: activeTurnId, item: { type: "agentMessage", id: "msg-" + turnSeq, text: "CODEX_FINAL:" + steerSeen.join("|") + "::" + inputText } } });
+      send({ jsonrpc: "2.0", method: "thread/tokenUsage/updated", params: { threadId, turnId: activeTurnId, tokenUsage: { total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 45, reasoningOutputTokens: 10, totalTokens: 165 } } } });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: activeTurnId, status: "completed", items: [] } } });
+      activeTurnId = "";
+    }
+    return;
+  }
+  if (msg.method === "turn/steer") {
+    const txt = msg.params?.input?.[0]?.text || "";
+    steerSeen.push(txt);
+    send({ jsonrpc: "2.0", id: msg.id, result: { turnId: activeTurnId } });
+    return;
+  }
+  if (msg.method === "turn/interrupt") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: activeTurnId, status: "interrupted", items: [] } } });
+    activeTurnId = "";
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+
+  const codexHandle = await spawnRun({
+    agent: "codex",
+    bin: liveCodexBin,
+    cwd: workDir,
+    prompt: "Initial codex work",
+    liveSteer: true,
+    injectMcp: false,
+    wait: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+
+  await new Promise((r) => setTimeout(r, 150));
+  const codexSteer1 = await steerRun(
+    codexHandle.runId,
+    { message: "MID_NOTE_1", sender: "claude", mode: "steer", waitForDeliveryMs: 3000 },
+    { runsDir },
+  );
+  assert.equal(codexSteer1.ok, true, codexSteer1.reason);
+  assert.equal(codexSteer1.delivered, true);
+  assert.equal(codexSteer1.deliveryMethod, "codex-app-server");
+
+  const codexSteer2 = await steerRun(
+    codexHandle.runId,
+    { message: "INTERRUPT_TARGET_NOW", sender: "antigravity", mode: "interrupt", waitForDeliveryMs: 3000 },
+    { runsDir },
+  );
+  assert.equal(codexSteer2.ok, true, codexSteer2.reason);
+  assert.equal(codexSteer2.delivered, true);
+  assert.equal(codexSteer2.deliveryMethod, "codex-app-server:interrupt-turn");
+
+  const codexFinal = await codexHandle.promise;
+  assert.equal(codexFinal.ok, true, codexFinal.stderrTail);
+  assert.equal(codexFinal.sessionId, "01900000-0000-7000-8000-000000007777");
+  assert.equal(codexFinal.text, "CODEX_FINAL:MID_NOTE_1::INTERRUPT_TARGET_NOW");
+  assert.equal(codexFinal.usage?.inputTokens, 120);
+  assert.equal(codexFinal.usage?.outputTokens, 45);
+});
+
+// ---------------------------------------------------------------------------
+// 9. Portability scan across v2.1 backend-core files
 // ---------------------------------------------------------------------------
 test("v2.1 backend-core files contain zero hardcoded personal username or machine-specific paths", () => {
   const forbiddenUser = ["CIA", "LLO"].join("");

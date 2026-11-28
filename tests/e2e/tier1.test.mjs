@@ -1287,6 +1287,7 @@ test("T1-A8-01: MCP initialize and tools/list expose all 9 external_swarm_* tool
     "external_swarm_wait",
     "external_swarm_note",
     "external_swarm_ask",
+    "external_swarm_steer",
   ]) {
     assert.ok(names.includes(expected), `Missing MCP tool: ${expected} (got ${names.join(", ")})`);
   }

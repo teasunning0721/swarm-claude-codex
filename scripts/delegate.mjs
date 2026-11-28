@@ -9,6 +9,7 @@ import {
   VALID_EFFORTS,
   VALID_MODES,
   spawnRun,
+  steerRun,
 } from "../lib/runner.mjs";
 import {
   answerRunQuestion,
@@ -58,6 +59,8 @@ function printUsage() {
     "  node delegate.mjs --wait <runId[,runId2]> [--wait-mode any|all] [--timeout <sec>] [--json]",
     "  node delegate.mjs --answer <runId> --text <reply> [--question-id <id>] [--json]",
     "  node delegate.mjs --answer <runId> [--question-id <id>] [--json] -- <reply>",
+    "  node delegate.mjs --steer <runId> --text <message> [--interrupt] [--json]",
+    "  node delegate.mjs --steer <runId> [--interrupt] [--json] -- <message>",
     "  node delegate.mjs --cleanup-worktree <runId> [--force] [--json]",
     "  node delegate.mjs --export-md <runId> [--json]",
     "  node delegate.mjs --kill <runId> [--cascade] [--json]",
@@ -103,7 +106,9 @@ function printUsage() {
     "  --wait <runId[,runId2]>   Wait (event-driven) for one or more runs to finish or request input",
     "  --wait-mode <any|all>     With --wait, resolve on first match ('any', default) or all runs ('all')",
     "  --answer <runId>          Answer a pending question on a run that needs input",
-    "  --text <reply>            With --answer, reply text (or pass after `--`; use '-' for stdin)",
+    "  --steer <runId>           Send a live mid-run steering / interjection message to an active run",
+    "  --interrupt               With --steer, interrupt the active turn/step before applying steering",
+    "  --text <reply>            With --answer or --steer, message text (or pass after `--`; use '-' for stdin)",
     "  --question-id <id>        With --answer, optional target pending questionId",
     "  --cleanup-worktree <id>   Remove a run's managed git worktree and branch",
     "  --force                   With --cleanup-worktree, force removal even with uncommitted changes",
@@ -176,6 +181,8 @@ function parseCliArgs(argv) {
     answerText: "",
     answerFromStdin: false,
     questionId: "",
+    steerRunId: "",
+    steerInterrupt: false,
     cleanupWorktreeRunId: "",
     force: false,
     exportMdRunId: "",
@@ -231,6 +238,10 @@ function parseCliArgs(argv) {
     }
     if (arg === "--force") {
       opts.force = true;
+      continue;
+    }
+    if (arg === "--interrupt") {
+      opts.steerInterrupt = true;
       continue;
     }
     if (arg === "--uncommitted") {
@@ -448,6 +459,10 @@ function parseCliArgs(argv) {
           opts.action = "answer";
           opts.answerRunId = value.trim();
           break;
+        case "--steer":
+          opts.action = "steer";
+          opts.steerRunId = value.trim();
+          break;
         case "--text":
           if (value === "-") {
             opts.answerFromStdin = true;
@@ -474,7 +489,7 @@ function parseCliArgs(argv) {
     positionals.push(arg);
   }
 
-  if (opts.action === "answer") {
+  if (opts.action === "answer" || opts.action === "steer") {
     if (!opts.answerText && !opts.answerFromStdin && positionals.length > 0) {
       opts.answerText = positionals.join(" ").trim();
     }
@@ -810,6 +825,39 @@ async function main() {
       console.log(`Answered ${opts.answerRunId}${res.question?.id ? ` (${res.question.id})` : ""}.`);
     } else {
       console.error(`Failed to answer ${opts.answerRunId}: ${res?.reason || "unknown error"}`);
+    }
+    process.exit(res?.ok ? 0 : 1);
+  }
+
+  if (opts.action === "steer") {
+    if (!isValidRunId(opts.steerRunId)) {
+      throw new Error(`Invalid runId for --steer: ${opts.steerRunId}`);
+    }
+    if (opts.answerFromStdin) {
+      opts.answerText = (await readStdinText()).trim();
+    }
+    const steerMsg = String(opts.answerText || "").trim();
+    if (!steerMsg) {
+      throw new Error("--steer requires message text (pass via --text \"...\" or after `--`).");
+    }
+    const sender =
+      opts.caller ||
+      String(process.env.EXTERNAL_SWARM_CALLER || "").trim() ||
+      (process.env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : "cli");
+    const res = await steerRun(opts.steerRunId, {
+      message: steerMsg,
+      sender,
+      mode: opts.steerInterrupt ? "interrupt" : "steer",
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res?.ok) {
+      const stateText = res.delivered
+        ? `delivered live via ${res.deliveryMethod || "live-channel"}`
+        : `queued (${res.deliveryMethod || "inbox-only"})`;
+      console.log(`Steered ${opts.steerRunId}: ${stateText}.`);
+    } else {
+      console.error(`Failed to steer ${opts.steerRunId}: ${res?.reason || "unknown error"}`);
     }
     process.exit(res?.ok ? 0 : 1);
   }

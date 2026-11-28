@@ -75,8 +75,10 @@ Then auto-repair whatever is missing:
   # Multi-turn follow-up on an existing session (automatically reuses an uncleaned managed worktree)
   node "$DELEGATE" claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Claude follow-up" --json -- "Verify edge case B."
 
-  # Event-driven wait, interactive Q&A answer, worktree cleanup, and Markdown report export
+  # Event-driven wait, live mid-run steering / interjection, interactive Q&A answer, worktree cleanup, and Markdown report export
   node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode any --timeout 300 --json
+  node "$DELEGATE" --steer "<runId>" --text "Adjust approach: also cover edge case C." --json
+  node "$DELEGATE" --steer "<runId>" --interrupt --text "Stop current refactor and switch to approach B." --json
   node "$DELEGATE" --answer "<runId>" --text "Use option B" --json
   node "$DELEGATE" --cleanup-worktree "<runId>" --json
   node "$DELEGATE" --export-md "<runId>"
@@ -96,9 +98,10 @@ Then auto-repair whatever is missing:
 
 Runs started via `delegate.mjs` automatically inject the `external_swarm` stdio MCP server and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` (default max depth `4`).
 
-- Available MCP tools inside spawned `claude` / `codex` sessions (9 tools):
+- Available MCP tools inside spawned `claude` / `codex` sessions (10 tools):
   - `external_swarm_spawn` (supports `wait`, `worktree: true`, `noTimeout`)
   - `external_swarm_followup` (auto-reuses managed worktree when still present)
+  - `external_swarm_steer` (send a live mid-run steering / interjection message to an active `claude` or `codex` run without killing or restarting it; supports `mode: "steer" | "interrupt"`)
   - `external_swarm_wait` (event-driven wait on `runIds` with `mode: "any" | "all"` instead of polling)
   - `external_swarm_note` (post `info` / `warn` / `milestone` progress updates to the live timeline)
   - `external_swarm_ask` (ask user/parent a question with optional `choices[]`; flags run `Needs Input` and awaits reply)
@@ -106,6 +109,7 @@ Runs started via `delegate.mjs` automatically inject the `external_swarm` stdio 
   - `external_swarm_list`
   - `external_swarm_kill`
   - `external_swarm_settings`
+- **Live mid-run steering ("插话 / 引导通道")**: Active Claude runs (`--input-format stream-json`) and active Codex runs (`codex app-server --stdio` with `turn/steer` & `turn/interrupt`) automatically expose a real-time steering channel. Whenever you need to guide, course-correct, or add instructions to a currently running subagent, use `delegate.mjs --steer "<runId>" --text "..."` (add `--interrupt` to interrupt the current step first) or MCP `external_swarm_steer` — no need to wait for completion or kill/restart the subagent.
 - When instructing Claude Code or Codex to collaborate or run long subtasks, encourage them to emit milestone updates with `external_swarm_note`, request blocking user/parent decisions with `external_swarm_ask`, pass `worktree: true` for parallel write subtasks, and await async children with `external_swarm_wait`.
 
 ## 4. Lifecycle Hooks, Live Side-Pane Monitoring & Cleanup

@@ -83,6 +83,10 @@ node "$DELEGATE" codex  --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<
 node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode any --timeout 300 --json
 node "$DELEGATE" --wait "<runId1>,<runId2>" --wait-mode all --timeout 600 --json
 
+# Live mid-run steering / interjection into an active running Claude or Codex subagent (zero restart)
+node "$DELEGATE" --steer "<runId>" --text "Also check edge case B before finalizing." --json
+node "$DELEGATE" --steer "<runId>" --interrupt --text "Stop current step and switch to approach B." --json
+
 # Answer a pending external_swarm_ask question on a Needs Input run
 node "$DELEGATE" --answer "<runId>" --text "Proceed with option B" --json
 
@@ -120,7 +124,7 @@ Runs launched inside Antigravity automatically record `ANTIGRAVITY_CONVERSATION_
 
 Bundled `hooks.json` lifecycle hooks (`PreInvocation` + `Stop`) automatically deliver watermarked, prompt-injection-safe reminders when runs in the current chat need input, newly finish, or remain active before stopping.
 
-Runs launched through `external-swarm` automatically inject the **9-tool** `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_wait`, `external_swarm_note`, `external_swarm_ask`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can collaborate cleanly as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
+Runs launched through `external-swarm` automatically inject the **10-tool** `external_swarm` MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_steer`, `external_swarm_wait`, `external_swarm_note`, `external_swarm_ask`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings`) and propagate `EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, and `AGY_DELEGATION_DEPTH` so `claude` and `codex` can collaborate cleanly as child nodes in the same task tree (default max depth: `4`, configurable via `AGY_MAX_DELEGATION_DEPTH`).
 
 ## Useful Options
 

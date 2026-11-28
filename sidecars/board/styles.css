@@ -2067,6 +2067,27 @@ pre {
   border-radius: var(--r-lg);
   border: 1px solid var(--sw-card-border);
   background: var(--sw-card);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.followup-card.is-steer-mode {
+  border-color: color-mix(in srgb, var(--sw-primary) 45%, var(--sw-card-border));
+  background: color-mix(in srgb, var(--sw-primary) 5%, var(--sw-card));
+}
+.followup-card.is-steer-mode .followup-label {
+  color: var(--sw-primary);
+}
+.steer-interrupt-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-2xs);
+  color: var(--sw-fg-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.steer-interrupt-wrap.hidden {
+  display: none;
 }
 .followup-head {
   display: flex;
@@ -2299,6 +2320,10 @@ pre {
   border-left: 3px solid var(--sw-primary);
   background: color-mix(in srgb, var(--sw-primary) 5%, var(--sw-card));
 }
+.ev-row.kind-steer {
+  border-left: 3px solid var(--sw-primary);
+  background: color-mix(in srgb, var(--sw-primary) 10%, var(--sw-card));
+}
 
 .ev-head {
   display: flex;
@@ -2356,6 +2381,10 @@ pre {
 .ev-badge.note {
   color: var(--sw-primary);
   background: color-mix(in srgb, var(--sw-primary) 15%, transparent);
+}
+.ev-badge.steer {
+  color: var(--sw-primary);
+  background: color-mix(in srgb, var(--sw-primary) 20%, transparent);
 }
 
 .ev-ts {

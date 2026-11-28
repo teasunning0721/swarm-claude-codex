@@ -23,9 +23,10 @@ Every run dispatched through `scripts/delegate.mjs`, the sidecar UI, or the `ext
 
 Subagents launched by External Swarm receive inline MCP configuration for the `external_swarm` stdio server (`lib/mcp-server.mjs`), plus parent-child lineage environment variables (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, `EXTERNAL_SWARM_CALLER`, `AGY_DELEGATION_DEPTH`, `AGY_SWARM_CONSOLE_DIR`).
 
-Available MCP tools (9 tools):
+Available MCP tools (10 tools):
 - `external_swarm_spawn`: Spawn a `claude` or `codex` child subagent (`wait: true` by default, `wait: false` for async launch, `worktree: true` for isolated Git worktree edits, `noTimeout: true` for unlimited runtime).
 - `external_swarm_followup`: Resume an existing run's session (`--resume` / `exec resume`) with a follow-up prompt (automatically reuses an uncleaned managed worktree when present).
+- `external_swarm_steer`: Inject a live mid-run steering or interjection message into a currently running Claude (`stream-json`) or Codex (`app-server` `turn/steer` / `turn/interrupt`) subagent without killing or restarting it.
 - `external_swarm_wait`: Event-driven wait (`fs.watch` + low-frequency fallback) for one or more async `runIds` (`mode: "any" | "all"`, `timeoutSec`) instead of tight polling loops.
 - `external_swarm_note`: Emit structured progress updates (`level: "info" | "warn" | "milestone"`) onto the run's live timeline.
 - `external_swarm_ask`: Post a question (`prompt`, optional `choices[]`), highlight the run as `Needs Input` in the side pane, and optionally wait (`wait !== false`) until answered via the side pane or `delegate.mjs --answer`.
@@ -58,6 +59,8 @@ The `external-swarm/board` sidecar watches the run store and serves conditional 
    ```bash
    # Wait for async runs without tight polling loops
    node delegate.mjs --wait "<runId1>,<runId2>" --wait-mode any --json
+   # Steer or interject into a currently running subagent live (add --interrupt to redirect immediately)
+   node delegate.mjs --steer "<runId>" --text "<guidance>" --json
    # Answer a Needs Input question from external_swarm_ask
    node delegate.mjs --answer "<runId>" --text "<reply>" --json
    # Export a Markdown report for a run tree

@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Antigravity Lifecycle Hooks (`hooks.json` & `hooks/swarm-hook.mjs`)**: Native `PreInvocation` and `Stop` plugin hooks with zero-HTTP local state checks, per-conversation watermarks, strict fail-open JSON output, and prompt-injection-safe templates to surface `Needs Input` alerts, newly completed runs, and active-run reminders automatically.
-- **Interactive Coordination MCP Tools (9 tools total)**:
+- **Live Mid-Run Steering / Interjection Channel (`--steer`, `external_swarm_steer`, Side-Pane `Live Steer`)**:
+  - **Claude Live Stream Channel (`--input-format stream-json`)**: Keeps stdin open on supported Claude Code binaries and injects steering messages directly mid-turn with zero restart or context loss.
+  - **Codex Live App-Server Channel (`codex app-server --stdio`)**: Drives Codex sessions over JSON-RPC 2.0 (`thread/start`, `thread/resume`, `turn/start`, `review/start`) with native `turn/steer` mid-turn interjection and `turn/interrupt` immediate step redirection, while seamlessly parsing all app-server events onto the live timeline.
+  - **Cross-Process Steer Queue (`lib/store.mjs`)**: Atomic lock-protected `queueRunSteer`, `markRunSteerStatus`, and `waitForSteerDelivery` let Antigravity CLI (`delegate.mjs --steer <runId> [--interrupt]`), Claude/Codex MCP (`external_swarm_steer`), and the side-pane Detail View (`POST /api/runs/:runId/steer`) steer any active subagent live.
+- **Interactive Coordination MCP Tools (10 tools total)**:
   - `external_swarm_wait` — event-driven (`fs.watch` + low-frequency fallback) wait for `"any"` or `"all"` async runs to finish or request input without tight polling loops.
   - `external_swarm_note` — append structured `info`, `warn`, or `milestone` progress updates to a run's live timeline.
   - `external_swarm_ask` — pause and request user/parent input with optional clickable choices (`Needs Input` status + interactive answer card in the side pane).

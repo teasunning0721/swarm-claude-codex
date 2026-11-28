@@ -135,7 +135,11 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   onCleanup(() => sidecar.stop());
 
   // 1. Auth enforcement on new POST endpoints
-  for (const ep of ["/api/runs/run_0001/answer", "/api/runs/run_0001/worktree/cleanup"]) {
+  for (const ep of [
+    "/api/runs/run_0001/answer",
+    "/api/runs/run_0001/steer",
+    "/api/runs/run_0001/worktree/cleanup",
+  ]) {
     const unauth = await sidecar.fetchJson(ep, { method: "POST", body: "{}", useToken: false });
     assert.equal(unauth.status, 401, `Expected 401 without token on ${ep}`);
   }
@@ -320,6 +324,33 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   });
   assert.equal(ansAgain.status, 409);
 
+  // 5b. POST /api/runs/:id/steer validation, 404, 409 on finished run, and 200 on active run
+  assert.equal(
+    (await sidecar.fetchJson(`/api/runs/${askRun.runId}/steer`, { method: "POST", body: JSON.stringify({ message: "   " }) })).status,
+    400,
+  );
+  assert.equal(
+    (await sidecar.fetchJson(`/api/runs/${askRun.runId}/steer`, { method: "POST", body: JSON.stringify({ message: "hi", mode: "bad" }) })).status,
+    400,
+  );
+  assert.equal(
+    (await sidecar.fetchJson("/api/runs/missing_steer_run/steer", { method: "POST", body: JSON.stringify({ message: "hi" }) })).status,
+    404,
+  );
+  assert.equal(
+    (await sidecar.fetchJson(`/api/runs/${wtRunId}/steer`, { method: "POST", body: JSON.stringify({ message: "too late" }) })).status,
+    409,
+  );
+  const sigBeforeSteer = (await sidecar.fetchJson("/api/runs")).json.sig;
+  const steerOk = await sidecar.fetchJson(`/api/runs/${askRun.runId}/steer`, {
+    method: "POST",
+    body: JSON.stringify({ message: "Also verify edge case C", mode: "steer" }),
+  });
+  assert.equal(steerOk.status, 200, `Steer failed: ${steerOk.text}`);
+  assert.equal(steerOk.json.ok, true);
+  assert.equal(steerOk.json.steer?.message, "Also verify edge case C");
+  assert.notEqual(steerOk.json.sig, sigBeforeSteer, "runsSignature must detect live steer");
+
   // 6. GET /api/runs/:id/export (JSON & ?format=raw & 404 & 400)
   assert.equal((await sidecar.fetchJson("/api/runs/ab/export")).status, 400);
   assert.equal((await sidecar.fetchJson("/api/runs/missing_export_run/export")).status, 404);
@@ -377,6 +408,7 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     title: "UI Needs Input Run",
     prompt: "Wait for answer",
     contextWindow: "1M",
+    steerChannel: { supported: true, protocol: "claude-stream-json" },
     runsDir: sb.runsDir,
   });
   updateRun(askRun.runId, { status: "running", pid: process.pid }, { runsDir: sb.runsDir });
@@ -566,6 +598,37 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   const answeredRun = readRun(askRun.runId, { reconcileStale: false, runsDir: sb.runsDir });
   assert.equal(answeredRun?.needsInput, false);
   assert.equal(answeredRun?.pendingQuestion?.answer, "Proceed with canary rollout");
+
+  // 3b. Active run detail composer switches into Live Steer mode and submits a real steer event
+  const steerComposer = await cdp.evaluate(`({
+    mode: document.querySelector('#followup-form')?.getAttribute('data-composer-mode'),
+    isSteerClass: document.querySelector('#followup-form')?.classList.contains('is-steer-mode'),
+    label: document.querySelector('#followup-label')?.textContent?.trim(),
+    btnText: document.querySelector('#btn-followup-send')?.textContent?.trim(),
+    inputDisabled: Boolean(document.querySelector('#followup-prompt')?.disabled),
+    hint: document.querySelector('#followup-hint')?.textContent?.trim(),
+    interruptVisible: !document.querySelector('#steer-interrupt-wrap')?.classList.contains('hidden'),
+  })`);
+  assert.equal(steerComposer.mode, "steer");
+  assert.equal(steerComposer.isSteerClass, true);
+  assert.equal(steerComposer.label, "Live Steer");
+  assert.equal(steerComposer.btnText, "Send Steer");
+  assert.equal(steerComposer.inputDisabled, false);
+  assert.match(steerComposer.hint || "", /Claude live stream/i);
+  assert.equal(steerComposer.interruptVisible, true);
+
+  await cdp.evaluate(`(() => {
+    const ta = document.querySelector('#followup-prompt');
+    ta.value = 'Focus on auth edge case <img src=x onerror="window.__xss_v21=5">';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#btn-followup-send').click();
+  })()`);
+  await cdp.waitForFunction(() =>
+    document.querySelector("#timeline")?.textContent?.includes("Focus on auth edge case"),
+  );
+  const steeredRun = readRun(askRun.runId, { reconcileStale: false, runsDir: sb.runsDir });
+  assert.equal(steeredRun?.steerQueue?.length, 1);
+  assert.match(steeredRun.steerQueue[0].message, /Focus on auth edge case/);
 
   // 4. Open rich detail run -> Compact/Detailed toggle, Changed Files, Export MD, Clean Worktree, and narrow overflow
   await cdp.click("#btn-back");

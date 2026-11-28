@@ -721,10 +721,11 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 
   await mcp.initialize();
 
-  // Verify tools/list exposes all 9 tools and worktree property on spawn
+  // Verify tools/list exposes all 10 tools (including external_swarm_steer) and worktree property on spawn
   const toolsRes = await mcp.request("tools/list", {});
   const tools = toolsRes.result.tools;
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 10);
+  assert.ok(tools.some((x) => x.name === "external_swarm_steer"), "Missing external_swarm_steer MCP tool");
   const spawnTool = tools.find((x) => x.name === "external_swarm_spawn");
   assert.equal(spawnTool?.inputSchema?.properties?.worktree?.type, "boolean");
 
@@ -846,6 +847,29 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     `Expected changedFiles to include worktree_artifact.txt, got ${JSON.stringify(wtRes.payload.changedFiles)}`,
   );
 
+  // 5b) external_swarm_steer queues/delivers a mid-run steering message and surfaces pendingSteers
+  const steerMcpRes = await callTool(mcp, "external_swarm_steer", {
+    runId: parentRun.runId,
+    message: "Prioritize regression tests next",
+    mode: "steer",
+    sender: "claude",
+  });
+  assert.equal(steerMcpRes.isError, false, JSON.stringify(steerMcpRes.payload));
+  assert.equal(steerMcpRes.payload.ok, true);
+  assert.equal(steerMcpRes.payload.steer?.message, "Prioritize regression tests next");
+  assert.equal(steerMcpRes.payload.steer?.sender, "claude");
+
+  const noteAfterSteer = await callTool(mcp, "external_swarm_note", {
+    text: "Checked inbox",
+    level: "info",
+  });
+  assert.equal(noteAfterSteer.isError, false);
+  assert.ok(
+    Array.isArray(noteAfterSteer.payload.pendingSteers) &&
+      noteAfterSteer.payload.pendingSteers.some((s) => s.message.includes("Prioritize regression tests next")),
+    "external_swarm_note should expose queued pendingSteers as inbox fallback",
+  );
+
   const exitInfo = await mcp.close();
   assert.equal(exitInfo.code, 0, mcp.stderr);
 });
@@ -870,6 +894,8 @@ test("v2.1 delegate.mjs --help, --wait, --answer, --export-md, --worktree, and -
     "--wait",
     "--wait-mode",
     "--answer",
+    "--steer",
+    "--interrupt",
     "--text",
     "--cleanup-worktree",
     "--force",
@@ -908,6 +934,29 @@ test("v2.1 delegate.mjs --help, --wait, --answer, --export-md, --worktree, and -
   const ans2Json = JSON.parse(ans2Res.stdout);
   assert.equal(ans2Json.ok, true);
   assert.equal(ans2Json.question?.answer, "Positional reply works");
+
+  // 2b) --steer with --text and --interrupt
+  const steer1Res = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--steer", qRun1.runId, "--text", "Keep scope tight", "--json"],
+    { env: sb.env, encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(steer1Res.status, 0, steer1Res.stderr);
+  const steer1Json = JSON.parse(steer1Res.stdout);
+  assert.equal(steer1Json.ok, true);
+  assert.equal(steer1Json.steer?.message, "Keep scope tight");
+  assert.equal(steer1Json.steer?.mode, "steer");
+
+  const steer2Res = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--steer", qRun1.runId, "--interrupt", "--json", "--", "Switch", "plan", "now"],
+    { env: sb.env, encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(steer2Res.status, 0, steer2Res.stderr);
+  const steer2Json = JSON.parse(steer2Res.stdout);
+  assert.equal(steer2Json.ok, true);
+  assert.equal(steer2Json.steer?.message, "Switch plan now");
+  assert.equal(steer2Json.steer?.mode, "interrupt");
 
   // 3) --wait resolves asynchronously when runs finish
   const waitRunA = store.createRun({ agent: "claude", title: "Wait CLI A", prompt: "a", runsDir: sb.runsDir });

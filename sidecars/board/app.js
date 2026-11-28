@@ -380,7 +380,7 @@
     const kind = ev?.kind || "text";
     if (kind === "think") return "think";
     if (kind === "tool") return "tool";
-    if (kind === "text" || kind === "final" || kind === "note") return "text";
+    if (kind === "text" || kind === "final" || kind === "note" || kind === "steer") return "text";
     if (kind === "warn" || kind === "error" || kind === "question") return "warn";
     if (kind === "child_spawn") return "child_spawn";
     return "system";
@@ -393,6 +393,7 @@
       kind === "final" ||
       kind === "text" ||
       kind === "note" ||
+      kind === "steer" ||
       kind === "question" ||
       kind === "warn" ||
       kind === "error" ||
@@ -402,7 +403,7 @@
     }
     if (kind === "system") {
       const label = String(ev?.label || "").toUpperCase();
-      return label === "ANSWER" || label === "NOTE" || label === "MILESTONE";
+      return label === "ANSWER" || label === "NOTE" || label === "MILESTONE" || label === "INTERRUPT";
     }
     return false;
   }
@@ -1787,19 +1788,52 @@
       stderrBanner.classList.add("hidden");
     }
 
-    // Follow-up composer state
-    const canFollowUp = !active && Boolean(run.sessionId);
+    // Follow-up / Live Steer dual-mode composer state
+    const fuForm = $("followup-form");
+    const fuLabel = $("followup-label");
     const fuInput = $("followup-prompt");
     const fuBtn = $("btn-followup-send");
     const fuHint = $("followup-hint");
-    fuInput.disabled = !canFollowUp;
-    fuBtn.disabled = !canFollowUp;
+    const fuOpts = $("followup-opts");
+    const steerIntWrap = $("steer-interrupt-wrap");
     if (active) {
-      fuHint.textContent = "Wait for run to finish before sending a follow-up";
-    } else if (!run.sessionId) {
-      fuHint.textContent = "No sessionId captured for --resume";
+      fuForm?.classList.add("is-steer-mode");
+      fuForm?.setAttribute("data-composer-mode", "steer");
+      if (fuLabel) fuLabel.textContent = "Live Steer";
+      fuInput.disabled = false;
+      fuBtn.disabled = false;
+      fuInput.placeholder = "Steer or interject while running (Ctrl/Cmd+Enter)...";
+      fuBtn.textContent = "Send Steer";
+      fuOpts?.classList.add("hidden");
+      steerIntWrap?.classList.remove("hidden");
+      const proto = run.steerChannel?.protocol || "";
+      if (run.steerChannel?.supported) {
+        const protoLabel =
+          proto === "claude-stream-json"
+            ? "Claude live stream"
+            : proto === "codex-app-server"
+              ? "Codex live steer"
+              : proto || "live channel";
+        fuHint.textContent = `Live channel · ${protoLabel}`;
+      } else {
+        fuHint.textContent = "Queued inbox · delivered on next check";
+      }
     } else {
-      fuHint.textContent = `Resumes session ${run.sessionId.slice(0, 14)}`;
+      const canFollowUp = Boolean(run.sessionId);
+      fuForm?.classList.remove("is-steer-mode");
+      fuForm?.setAttribute("data-composer-mode", "followup");
+      if (fuLabel) fuLabel.textContent = "Send Follow-up";
+      fuInput.disabled = !canFollowUp;
+      fuBtn.disabled = !canFollowUp;
+      fuInput.placeholder = "Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)...";
+      fuBtn.textContent = "Send Follow-up";
+      fuOpts?.classList.remove("hidden");
+      steerIntWrap?.classList.add("hidden");
+      if (!run.sessionId) {
+        fuHint.textContent = "No sessionId captured for --resume";
+      } else {
+        fuHint.textContent = `Resumes session ${run.sessionId.slice(0, 14)}`;
+      }
     }
   }
 
@@ -2120,7 +2154,7 @@
       }
     } else if (kind === "system" || kind === "final") {
       bodyHtml = `<div class="ev-body sys-body">${esc(text)}</div>`;
-    } else if (kind === "question" || kind === "note") {
+    } else if (kind === "question" || kind === "note" || kind === "steer") {
       bodyHtml = `<div class="ev-body">${esc(text)}</div>`;
     } else {
       bodyHtml = `<div class="ev-body"><pre class="ev-code">${esc(text)}</pre></div>`;
@@ -2711,6 +2745,10 @@
   async function handleFollowUpSubmit() {
     const runId = state.selectedRunId;
     if (!runId) return;
+    const isActive = Boolean(state.detailRun && ACTIVE_STATUSES.has(state.detailRun.status));
+    if (isActive) {
+      return handleSteerSubmit();
+    }
     const promptEl = $("followup-prompt");
     const btn = $("btn-followup-send");
     const prompt = promptEl.value.trim();
@@ -2745,6 +2783,52 @@
       }
     } catch (err) {
       toast(`Follow-up failed: ${err.message}`);
+      btn.disabled = false;
+    }
+  }
+
+  async function handleSteerSubmit() {
+    const runId = state.selectedRunId;
+    if (!runId) return;
+    const promptEl = $("followup-prompt");
+    const btn = $("btn-followup-send");
+    const intEl = $("steer-interrupt");
+    const message = promptEl.value.trim();
+    if (!message) {
+      toast("Enter a steering message");
+      promptEl.focus();
+      return;
+    }
+
+    const mode = intEl?.checked ? "interrupt" : "steer";
+    const convScope = activeConversationScope();
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/steer`, {
+        method: "POST",
+        body: JSON.stringify({
+          message,
+          mode,
+          sender: "panel",
+          conversationId: convScope || undefined,
+        }),
+      });
+      promptEl.value = "";
+      if (intEl) intEl.checked = false;
+      if (Array.isArray(res.runs)) {
+        applyRunsSnapshot(res);
+      }
+      toast(
+        res.delivered
+          ? `Steer delivered live (${res.deliveryMethod || "live"})`
+          : "Steer queued in run inbox",
+      );
+      if (state.view === "detail" && state.selectedRunId === runId) {
+        await fetchRunDetail(runId, { forceRender: true });
+      }
+    } catch (err) {
+      toast(`Steer failed: ${err.message}`);
+    } finally {
       btn.disabled = false;
     }
   }

@@ -12,7 +12,7 @@ A self-contained, cross-platform Antigravity plugin and bidirectional stdio MCP 
 - **Bundled always-on AI rule (`rules/AGENTS.md`)** and **Antigravity lifecycle hooks (`hooks.json`)** (`PreInvocation` + `Stop`) that keep the host agent notified about `Needs Input`, newly finished runs, and active background subagents — and auto-install missing CLIs / MCP registrations when absent
 - **High-context, Full Access & Official Plugin Defaults**: Launches **Claude Code** with **1M context** (`[1m]` model suffix + `--autocompact 1M`) and **`--chrome`** browser integration, and **Codex / GPT** with **666K context** (`model_context_window=666000`, `model_auto_compact_token_limit=580000`) plus official browser/computer-use/plugin features enabled, **Full Access** by default (`bypassPermissions` / `danger-full-access` + `approval_policy="never"`, opt-out via `--sandboxed`), and automatic `chrome-devtools` MCP bridging & auto-approval across hosts
 - **Git Worktree parallel write isolation** (`--worktree` / `worktree: true`) so concurrent write-mode subagents never collide on the main working tree
-- **Bidirectional `claude <-> codex` subagent invocation** across **9 `external_swarm_*` MCP tools** (`spawn`, `followup`, `status`, `list`, `kill`, `settings`, `wait`, `note`, `ask`) with unified parent-child run trees & **per-conversation isolation** (`This chat` / `All chats`)
+- **Bidirectional `claude <-> codex` subagent invocation & Live Mid-Run Steering** across **10 `external_swarm_*` MCP tools** (`spawn`, `followup`, `steer`, `status`, `list`, `kill`, `settings`, `wait`, `note`, `ask`) with real-time Claude `stream-json` & Codex `app-server` (`turn/steer` / `turn/interrupt`) steering channels, unified parent-child run trees, and **per-conversation isolation** (`This chat` / `All chats`)
 - **Official-`swarm`-parity side-pane UI** (`Overview`, `Tree`, `Graph`, `Raw`, `Detail` with Compact/Detailed timeline, Needs Input inline reply box, Changed Files summary, Export Markdown, local model autocomplete, `Stopped` vs `Failed` counters, and unlimited timeout controls)
 
 ---
@@ -115,8 +115,10 @@ node scripts/delegate.mjs codex --cwd "<repo>" --mode review --uncommitted --tit
 # Multi-turn follow-up using sessionId (automatically reuses an active managed worktree)
 node scripts/delegate.mjs claude --cwd "<repo>" --resume "<sessionId>" --parent-run-id "<runId>" --mode readonly --title "Follow-up" --json -- "Summarize remaining risks."
 
-# Event-driven wait, answer interactive questions, export Markdown, and clean up worktrees
+# Event-driven wait, live mid-run steering, answer interactive questions, export Markdown, and clean up worktrees
 node scripts/delegate.mjs --wait "<runId1>,<runId2>" --wait-mode any --timeout 300 --json
+node scripts/delegate.mjs --steer "<runId>" --text "Focus on module B next." --json
+node scripts/delegate.mjs --steer "<runId>" --interrupt --text "Stop current refactor and switch to option B." --json
 node scripts/delegate.mjs --answer "<runId>" --text "Proceed with option B" --json
 node scripts/delegate.mjs --export-md "<runId>"
 node scripts/delegate.mjs --cleanup-worktree "<runId>" --json
@@ -135,10 +137,11 @@ Large prompts can be piped via stdin using `--prompt -`.
 
 ### 2. Bidirectional `claude <-> codex` Mutual Calls (Stdio MCP Bridge)
 
-`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing **9 tools** (prefixed `external_swarm_*` to avoid collisions with built-in plugins):
+`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing **10 tools** (prefixed `external_swarm_*` to avoid collisions with built-in plugins):
 
 - `external_swarm_spawn` — Spawn a `claude` or `codex` child run (`wait: true` by default; `wait: false` for async background execution; `worktree: true` for isolated Git worktree edits; `noTimeout: true` for unlimited runtime). Returns `worktree` and `changedFiles` metadata on completion.
 - `external_swarm_followup` — Resume an existing run's `sessionId` with a follow-up prompt (automatically reuses an uncleaned managed worktree when present).
+- `external_swarm_steer` — Inject a live mid-run steering or interjection message into an active `claude` (`stream-json`) or `codex` (`app-server` `turn/steer` / `turn/interrupt`) run without killing or restarting it (`mode: "steer" | "interrupt"`).
 - `external_swarm_wait` — Event-driven wait (`fs.watch` + low-frequency fallback) for one or more async `runIds` (`mode: "any" | "all"`, `timeoutSec`), resolving immediately when targeted runs finish or request input (`needsInput` in `"any"` mode) — no tight polling loops.
 - `external_swarm_note` — Post a structured progress note (`level: "info" | "warn" | "milestone"`) onto the current or target run's live timeline.
 - `external_swarm_ask` — Ask the user or parent agent a question (`prompt`, optional `choices[]`), mark the run `Needs Input` in the side pane, and optionally wait (`wait !== false`) until answered via the side pane or `delegate.mjs --answer`.

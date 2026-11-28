@@ -35,6 +35,7 @@ import {
   followUpRun,
   getMaxDelegationDepth,
   spawnRun,
+  steerRun,
 } from "../../lib/runner.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -341,7 +342,12 @@ function runsSignature(payload) {
         ? `${r.worktree.branch || ""}:${r.worktree.cleaned ? 1 : 0}`
         : "";
       const qSig = `${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.pendingQuestion?.answeredAt || ""}`;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${qSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
+      const steerLen = Array.isArray(r.steerQueue) ? r.steerQueue.length : 0;
+      const steerDelivered = Array.isArray(r.steerQueue)
+        ? r.steerQueue.filter((s) => s.status === "delivered").length
+        : 0;
+      const steerSig = `${r.steerChannel?.protocol || ""}:${steerLen}:${steerDelivered}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
     })
     .join("|");
   return `${settingsSig}#${runsSig}`;
@@ -953,6 +959,64 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 201, { ok: true, run: spawned.meta });
     } catch (err) {
       const status = mapFollowUpErrorStatus(err);
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  // POST /api/runs/:runId/steer
+  const steerMatch = pathname.match(/^\/api\/runs\/([^/]+)\/steer$/);
+  if (method === "POST" && steerMatch) {
+    try {
+      const runId = decodeRunIdParam(steerMatch[1]);
+      const body = await readJsonBody(req, { required: true });
+      if (typeof body.message !== "string" || !body.message.trim()) {
+        throw new HttpError(400, "message must be a non-empty string");
+      }
+      if (
+        body.mode !== undefined &&
+        body.mode !== null &&
+        (typeof body.mode !== "string" ||
+          !["steer", "interrupt"].includes(body.mode.trim().toLowerCase()))
+      ) {
+        throw new HttpError(400, "Invalid mode (expected 'steer' or 'interrupt')");
+      }
+      const mode =
+        typeof body.mode === "string" && body.mode.trim()
+          ? body.mode.trim().toLowerCase()
+          : "steer";
+      const sender =
+        typeof body.sender === "string" && body.sender.trim()
+          ? body.sender.trim()
+          : "panel";
+      const conversationId = parseOptionalConversationId(body.conversationId);
+      const runsDir = getRunsDir();
+      const result = await steerRun(
+        runId,
+        {
+          message: body.message.trim(),
+          sender,
+          mode,
+          waitForDeliveryMs: 1500,
+        },
+        { runsDir },
+      );
+      if (!result?.ok) {
+        const reason = result?.reason || "Unable to steer run";
+        const status = /not found/i.test(reason) ? 404 : 409;
+        sendJson(res, status, { ok: false, error: reason, run: result?.run || null });
+        return;
+      }
+      changeEpoch += 1;
+      broadcastSnapshot({ force: true });
+      const payload = buildRunsPayload(200, { conversationId });
+      const sig = `${changeEpoch}#${conversationId}#${runsSignature(payload)}#${payload.otherRunsCount ?? 0}`;
+      sendJson(res, 200, { ok: true, ...result, ...payload, sig });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
       sendJson(res, status, {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
