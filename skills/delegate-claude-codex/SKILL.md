@@ -102,11 +102,15 @@ node "$DELEGATE" --list --json
 node "$DELEGATE" --status "<runId>" --json
 node "$DELEGATE" --kill "<runId>" --cascade --json
 
-# Inspect or toggle global auto-timeout (default: 3600s / 1 hour; off = unlimited)
+# Inspect or toggle global settings (auto-timeout, context windows, full access, auto-archive)
 node "$DELEGATE" --config --json
 node "$DELEGATE" --auto-timeout off --json
 node "$DELEGATE" --auto-timeout on --default-timeout 3600 --json
+node "$DELEGATE" --auto-archive on --json
 node "$DELEGATE" --disable-timeout "<runId>" --json
+
+# Archive any leftover completed External Swarm Codex threads in Codex Desktop (human threads untouched)
+node "$DELEGATE" --archive-finished --json
 
 # Self-service cleanup of finished/failed/killed/timeout runs (active runs are never deleted)
 node "$DELEGATE" --clear-finished --this-chat --json

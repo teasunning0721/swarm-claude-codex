@@ -13,6 +13,7 @@ import {
   discoverLocalModels,
 } from "../../lib/models.mjs";
 import {
+  archiveExternalSwarmCodexThreads,
   buildClaudeInvocation,
   buildCodexAppServerInvocation,
   buildCodexInvocation,
@@ -1692,6 +1693,11 @@ rl.on("line", (line) => {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: activeTurnId, status: "interrupted", items: [] } } });
     activeTurnId = "";
+    return;
+  }
+  if (msg.method === "thread/archive") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
   }
 });
 rl.on("close", () => process.exit(0));
@@ -1733,9 +1739,267 @@ rl.on("close", () => process.exit(0));
   const codexFinal = await codexHandle.promise;
   assert.equal(codexFinal.ok, true, codexFinal.stderrTail);
   assert.equal(codexFinal.sessionId, "01900000-0000-7000-8000-000000007777");
+  assert.equal(codexFinal.sessionArchived, true);
   assert.equal(codexFinal.text, "CODEX_FINAL:MID_NOTE_1::INTERRUPT_TARGET_NOW");
   assert.equal(codexFinal.usage?.inputTokens, 120);
   assert.equal(codexFinal.usage?.outputTokens, 45);
+});
+
+// ---------------------------------------------------------------------------
+// 8b. Codex auto-archive on completion, opt-out, follow-up auto-unarchive, and retroactive sweep
+// ---------------------------------------------------------------------------
+test("codex auto-archive: inline thread/archive, follow-up auto-unarchive+re-archive, opt-out, and safe retroactive sweep", async (t) => {
+  const root = makeTempDir(t, "codex-auto-archive-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  const binDir = path.join(root, "bin");
+  const statePath = path.join(root, "mock-codex-state.json");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1) Settings persistence + env override + reset
+  const cleanEnv = { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot };
+  delete cleanEnv.EXTERNAL_SWARM_AUTO_ARCHIVE;
+  assert.equal(store.readSettings({ swarmRoot, runsDir, env: cleanEnv }).autoArchiveSessions, true);
+  assert.equal(
+    store.updateSettings({ autoArchiveSessions: false }, { swarmRoot, runsDir, env: cleanEnv })
+      .autoArchiveSessions,
+    false,
+  );
+  assert.equal(
+    store.readSettings({
+      swarmRoot,
+      runsDir,
+      env: { ...cleanEnv, EXTERNAL_SWARM_AUTO_ARCHIVE: "1" },
+    }).autoArchiveSessions,
+    true,
+  );
+  assert.equal(
+    store.updateSettings({ reset: true }, { swarmRoot, runsDir, env: cleanEnv })
+      .autoArchiveSessions,
+    true,
+  );
+
+  // Seed mock state file shared across Codex app-server invocations
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      nextSeq: 1,
+      threads: {
+        "human-desktop-thread": {
+          id: "human-desktop-thread",
+          originator: "Codex Desktop",
+          source: "vscode",
+          archived: false,
+        },
+        "active-swarm-thread": {
+          id: "active-swarm-thread",
+          originator: "external-swarm",
+          source: "vscode",
+          archived: false,
+        },
+        "leftover-swarm-thread": {
+          id: "leftover-swarm-thread",
+          originator: "external-swarm",
+          source: "vscode",
+          archived: false,
+        },
+      },
+      rpcLog: [],
+    }),
+    "utf8",
+  );
+
+  const mockCodexArchiveBin = createMockCli(
+    binDir,
+    "codex-archive",
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+const statePath = ${JSON.stringify(statePath)};
+function loadState() { return JSON.parse(fs.readFileSync(statePath, "utf8")); }
+function saveState(s) { fs.writeFileSync(statePath, JSON.stringify(s, null, 2), "utf8"); }
+function logRpc(method, extra = {}) {
+  const s = loadState();
+  s.rpcLog.push({ method, ...extra });
+  saveState(s);
+}
+function send(obj) { console.log(JSON.stringify(obj)); }
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let currentThreadId = "";
+let turnSeq = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex" } });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    const s = loadState();
+    const id = "swarm-thread-" + (s.nextSeq++);
+    s.threads[id] = { id, originator: "external-swarm", source: "vscode", archived: false };
+    s.rpcLog.push({ method: "thread/start", threadId: id });
+    saveState(s);
+    currentThreadId = id;
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id, model: "gpt-6.2-astra" } } });
+    send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id, model: "gpt-6.2-astra" } } });
+    return;
+  }
+  if (msg.method === "thread/resume") {
+    const tid = msg.params?.threadId;
+    const s = loadState();
+    s.rpcLog.push({ method: "thread/resume", threadId: tid, wasArchived: Boolean(s.threads[tid]?.archived) });
+    saveState(s);
+    if (s.threads[tid]?.archived) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32600, message: "session " + tid + " is archived. Run codex unarchive " + tid + " to unarchive it first." },
+      });
+      return;
+    }
+    currentThreadId = tid;
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: tid, model: "gpt-6.2-astra" } } });
+    return;
+  }
+  if (msg.method === "thread/unarchive") {
+    const tid = msg.params?.threadId;
+    const s = loadState();
+    if (s.threads[tid]) s.threads[tid].archived = false;
+    s.rpcLog.push({ method: "thread/unarchive", threadId: tid });
+    saveState(s);
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: tid } } });
+    return;
+  }
+  if (msg.method === "thread/archive") {
+    const tid = msg.params?.threadId;
+    const s = loadState();
+    if (s.threads[tid]) s.threads[tid].archived = true;
+    s.rpcLog.push({ method: "thread/archive", threadId: tid });
+    saveState(s);
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "thread/list") {
+    const s = loadState();
+    const wantArchived = Boolean(msg.params?.archived);
+    const data = Object.values(s.threads).filter((x) => Boolean(x.archived) === wantArchived);
+    logRpc("thread/list", { archived: wantArchived, count: data.length });
+    send({ jsonrpc: "2.0", id: msg.id, result: { data, nextCursor: null } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const turnId = "turn-" + (++turnSeq);
+    const prompt = msg.params?.input?.[0]?.text || "";
+    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+    send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: currentThreadId, turn: { id: turnId } } });
+    send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: currentThreadId, turnId, item: { type: "agentMessage", id: "m-" + turnSeq, text: "ECHO:" + prompt } } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: currentThreadId, turn: { id: turnId, status: "completed", items: [] } } });
+    return;
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+
+  // 2) Run 1 (default autoArchiveSessions: true) -> automatically archived inline
+  const run1 = await spawnRun({
+    agent: "codex",
+    bin: mockCodexArchiveBin,
+    cwd: workDir,
+    prompt: "First turn",
+    liveSteer: true,
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(run1.ok, true, run1.stderrTail);
+  assert.equal(run1.sessionId, "swarm-thread-1");
+  assert.equal(run1.sessionArchived, true);
+  assert.equal(store.readRun(run1.runId, { runsDir }).sessionArchived, true);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).threads["swarm-thread-1"].archived, true);
+
+  // 3) Follow-up on archived Run 1 -> detects archived error, unarchives, resumes, and re-archives
+  const run2 = await followUpRun(run1.runId, {
+    bin: mockCodexArchiveBin,
+    prompt: "Second turn on archived thread",
+    liveSteer: true,
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(run2.ok, true, run2.stderrTail);
+  assert.equal(run2.sessionId, "swarm-thread-1");
+  assert.equal(run2.text, "ECHO:Second turn on archived thread");
+  assert.equal(run2.sessionArchived, true);
+
+  const stateAfterFollowup = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(stateAfterFollowup.threads["swarm-thread-1"].archived, true);
+  const methodsForThread1 = stateAfterFollowup.rpcLog
+    .filter((e) => e.threadId === "swarm-thread-1")
+    .map((e) => e.method);
+  assert.deepEqual(methodsForThread1, [
+    "thread/start",
+    "thread/archive",
+    "thread/resume",
+    "thread/unarchive",
+    "thread/resume",
+    "thread/archive",
+  ]);
+
+  // 4) Run 3 with explicit autoArchiveSessions: false -> stays unarchived
+  const run3 = await spawnRun({
+    agent: "codex",
+    bin: mockCodexArchiveBin,
+    cwd: workDir,
+    prompt: "Keep visible",
+    liveSteer: true,
+    autoArchiveSessions: false,
+    injectMcp: false,
+    env: cleanEnv,
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(run3.ok, true, run3.stderrTail);
+  assert.equal(run3.sessionId, "swarm-thread-2");
+  assert.equal(run3.sessionArchived, false);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).threads["swarm-thread-2"].archived, false);
+
+  // 5) Retroactive sweep archives finished external-swarm threads, skips active runs & NEVER touches Codex Desktop
+  const activeRun = store.createRun({
+    agent: "codex",
+    title: "Currently Running",
+    prompt: "active",
+    runsDir,
+  });
+  store.updateRun(
+    activeRun.runId,
+    { status: "running", pid: process.pid, sessionId: "active-swarm-thread" },
+    { runsDir },
+  );
+
+  const sweep = await archiveExternalSwarmCodexThreads({
+    bin: mockCodexArchiveBin,
+    cwd: workDir,
+    runsDir,
+    env: cleanEnv,
+  });
+  assert.equal(sweep.ok, true, sweep.reason);
+  assert.ok(sweep.archivedIds.includes("leftover-swarm-thread"));
+  assert.ok(sweep.archivedIds.includes("swarm-thread-2"));
+  assert.equal(sweep.archivedIds.includes("active-swarm-thread"), false);
+  assert.equal(sweep.archivedIds.includes("human-desktop-thread"), false);
+
+  const finalState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(finalState.threads["leftover-swarm-thread"].archived, true);
+  assert.equal(finalState.threads["swarm-thread-2"].archived, true);
+  assert.equal(finalState.threads["active-swarm-thread"].archived, false);
+  assert.equal(finalState.threads["human-desktop-thread"].archived, false);
+  assert.equal(store.readRun(run3.runId, { runsDir }).sessionArchived, true);
 });
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import {
   VALID_AGENTS,
   VALID_EFFORTS,
   VALID_MODES,
+  archiveExternalSwarmCodexThreads,
   spawnRun,
   steerRun,
 } from "../lib/runner.mjs";
@@ -65,7 +66,8 @@ function printUsage() {
     "  node delegate.mjs --export-md <runId> [--json]",
     "  node delegate.mjs --kill <runId> [--cascade] [--json]",
     "  node delegate.mjs --disable-timeout <runId> [--json]",
-    "  node delegate.mjs --config [--auto-timeout <on|off>] [--default-timeout <sec>] [--reset-config] [--json]",
+    "  node delegate.mjs --config [--auto-timeout <on|off>] [--default-timeout <sec>] [--auto-archive <on|off>] [--reset-config] [--json]",
+    "  node delegate.mjs --archive-finished [--json]",
     "  node delegate.mjs --clear-finished [--this-chat | --conversation-id <id>] [--older-than-hours <n>] [--keep-latest <n>] [--run-id <id>...] [--json]",
     "",
     "Options:",
@@ -93,6 +95,7 @@ function printUsage() {
     "  --full-access-default <on|off> Persistently set default full-access execution (default: on)",
     "  --claude-chrome <on|off>  Persistently enable/disable Claude --chrome browser control (default: on)",
     "  --official-plugins <on|off> Persistently enable/disable browser & official plugin bridging (default: on)",
+    "  --auto-archive <on|off>   Persistently enable/disable auto-archiving completed Codex sessions (default: on)",
     "  --reset-config            Reset persistent settings back to built-in defaults",
     "  --disable-timeout <runId> Disable auto-timeout for an active running subagent",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
@@ -101,6 +104,8 @@ function printUsage() {
     "  --sandboxed, --no-full-access       Opt into sandboxed/restricted execution for this run",
     "  --chrome / --no-chrome              Enable or disable Claude in Chrome integration for this run",
     "  --no-official-plugins               Disable automatic browser/official plugin bridging for this run",
+    "  --archive / --no-archive            Enable or disable auto-archiving this Codex session on completion",
+    "  --archive-finished                  Archive any leftover completed External Swarm Codex threads in Codex Desktop",
     "  --list                    List runs in parent-child tree order",
     "  --status <runId>          Show run status and recent events",
     "  --wait <runId[,runId2]>   Wait (event-driven) for one or more runs to finish or request input",
@@ -161,6 +166,7 @@ function parseCliArgs(argv) {
     configDefaultFullAccess: undefined,
     configClaudeChromeEnabled: undefined,
     configEnableOfficialPlugins: undefined,
+    configAutoArchiveSessions: undefined,
     configReset: false,
     disableTimeoutRunId: "",
     prompt: "",
@@ -170,6 +176,7 @@ function parseCliArgs(argv) {
     autoCompactTokens: undefined,
     enableChrome: undefined,
     enableOfficialPlugins: undefined,
+    autoArchiveSessions: undefined,
     worktree: false,
     json: false,
     statusRunId: "",
@@ -230,6 +237,18 @@ function parseCliArgs(argv) {
     }
     if (arg === "--no-official-plugins") {
       opts.enableOfficialPlugins = false;
+      continue;
+    }
+    if (arg === "--archive") {
+      opts.autoArchiveSessions = true;
+      continue;
+    }
+    if (arg === "--no-archive") {
+      opts.autoArchiveSessions = false;
+      continue;
+    }
+    if (arg === "--archive-finished") {
+      opts.action = "archive-finished";
       continue;
     }
     if (arg === "--worktree") {
@@ -414,6 +433,15 @@ function parseCliArgs(argv) {
           opts.action = "config";
           break;
         }
+        case "--auto-archive": {
+          const parsed = parseBooleanSettingToken(value);
+          if (parsed === null) {
+            throw new Error(`Invalid --auto-archive value: ${value} (expected on or off)`);
+          }
+          opts.configAutoArchiveSessions = parsed;
+          opts.action = "config";
+          break;
+        }
         case "--context":
           opts.contextWindow = value;
           break;
@@ -569,6 +597,7 @@ async function main() {
       opts.configDefaultFullAccess !== undefined ||
       opts.configClaudeChromeEnabled !== undefined ||
       opts.configEnableOfficialPlugins !== undefined ||
+      opts.configAutoArchiveSessions !== undefined ||
       opts.configReset;
     const settings = hasUpdate
       ? updateSettings({
@@ -580,6 +609,7 @@ async function main() {
           defaultFullAccess: opts.configDefaultFullAccess,
           claudeChromeEnabled: opts.configClaudeChromeEnabled,
           enableOfficialPlugins: opts.configEnableOfficialPlugins,
+          autoArchiveSessions: opts.configAutoArchiveSessions,
           reset: opts.configReset,
         })
       : readSettings();
@@ -599,6 +629,9 @@ async function main() {
       console.log(
         `Browser & official plugins: ${settings.enableOfficialPlugins ? "ON" : "OFF"} (Claude --chrome: ${settings.claudeChromeEnabled ? "ON" : "OFF"})`,
       );
+      console.log(
+        `Auto-archive Codex sessions: ${settings.autoArchiveSessions ? "ON" : "OFF"}`,
+      );
       console.log(`Settings file: ${settings.settingsPath}`);
       const activeEnv = Object.fromEntries(
         Object.entries(settings.envOverrides || {}).filter(([, v]) => v !== null),
@@ -608,6 +641,20 @@ async function main() {
       }
     }
     process.exit(0);
+  }
+
+  if (opts.action === "archive-finished") {
+    const res = await archiveExternalSwarmCodexThreads({ cwd: opts.cwd });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log(
+        `Archived ${res.archivedCount} completed External Swarm Codex thread${res.archivedCount === 1 ? "" : "s"}.`,
+      );
+    } else {
+      console.error(`Failed to archive External Swarm Codex threads: ${res.reason || "unknown error"}`);
+    }
+    process.exit(res.ok ? 0 : 1);
   }
 
   if (opts.action === "disable-timeout") {
@@ -1006,6 +1053,7 @@ async function main() {
     autoCompactTokens: opts.autoCompactTokens,
     enableChrome: opts.enableChrome,
     enableOfficialPlugins: opts.enableOfficialPlugins,
+    autoArchiveSessions: opts.autoArchiveSessions,
     worktree: opts.worktree,
     wait: true,
   });
@@ -1024,6 +1072,7 @@ async function main() {
     cwd: result.cwd,
     model: result.model,
     sessionId: result.sessionId,
+    sessionArchived: Boolean(result.sessionArchived ?? result.meta?.sessionArchived),
     exitCode: result.exitCode,
     timedOut: result.timedOut,
     timeoutSec: result.timeoutSec ?? result.meta?.timeoutSec ?? null,

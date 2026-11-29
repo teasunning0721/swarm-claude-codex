@@ -332,7 +332,7 @@ function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
 function runsSignature(payload) {
   const s = payload.settings;
   const settingsSig = s
-    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.claudeContextWindow || ""}:${s.codexContextWindow ?? ""}:${s.defaultFullAccess ? 1 : 0}:${s.claudeChromeEnabled ? 1 : 0}:${s.enableOfficialPlugins ? 1 : 0}:${s.persisted?.updatedAt || 0}`
+    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.claudeContextWindow || ""}:${s.codexContextWindow ?? ""}:${s.defaultFullAccess ? 1 : 0}:${s.claudeChromeEnabled ? 1 : 0}:${s.enableOfficialPlugins ? 1 : 0}:${s.autoArchiveSessions ? 1 : 0}:${s.persisted?.updatedAt || 0}`
     : "";
   const runsSig = payload.runs
     .map((r) => {
@@ -611,7 +611,12 @@ const server = http.createServer(async (req, res) => {
       if (body.reset !== undefined && typeof body.reset !== "boolean") {
         throw new HttpError(400, "Invalid reset (expected boolean)");
       }
-      for (const boolKey of ["defaultFullAccess", "claudeChromeEnabled", "enableOfficialPlugins"]) {
+      for (const boolKey of [
+        "defaultFullAccess",
+        "claudeChromeEnabled",
+        "enableOfficialPlugins",
+        "autoArchiveSessions",
+      ]) {
         if (body[boolKey] !== undefined && typeof body[boolKey] !== "boolean") {
           throw new HttpError(400, `Invalid ${boolKey} (expected boolean)`);
         }
@@ -639,6 +644,7 @@ const server = http.createServer(async (req, res) => {
           defaultFullAccess: body.defaultFullAccess,
           claudeChromeEnabled: body.claudeChromeEnabled,
           enableOfficialPlugins: body.enableOfficialPlugins,
+          autoArchiveSessions: body.autoArchiveSessions,
           reset: body.reset === true,
         },
         { swarmRoot: getSwarmRoot(), runsDir: getRunsDir() },
@@ -782,6 +788,9 @@ const server = http.createServer(async (req, res) => {
       if (body.enableOfficialPlugins !== undefined && typeof body.enableOfficialPlugins !== "boolean") {
         throw new HttpError(400, "Invalid enableOfficialPlugins (expected boolean)");
       }
+      if (body.autoArchiveSessions !== undefined && typeof body.autoArchiveSessions !== "boolean") {
+        throw new HttpError(400, "Invalid autoArchiveSessions (expected boolean)");
+      }
       if (
         body.contextWindow !== undefined &&
         body.contextWindow !== null &&
@@ -827,6 +836,7 @@ const server = http.createServer(async (req, res) => {
         autoCompactTokens: body.autoCompactTokens ?? undefined,
         enableChrome: body.enableChrome,
         enableOfficialPlugins: body.enableOfficialPlugins,
+        autoArchiveSessions: body.autoArchiveSessions,
         conversationId: conversationId || undefined,
         parentRunId: parentRunId || undefined,
         caller: resolvedCaller,
@@ -924,6 +934,9 @@ const server = http.createServer(async (req, res) => {
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
+      if (body.autoArchiveSessions !== undefined && typeof body.autoArchiveSessions !== "boolean") {
+        throw new HttpError(400, "Invalid autoArchiveSessions (expected boolean)");
+      }
       const resolvedCaller =
         typeof body.caller === "string" && body.caller.trim()
           ? body.caller.trim()
@@ -941,6 +954,7 @@ const server = http.createServer(async (req, res) => {
         contextWindow: body.contextWindow ?? undefined,
         enableChrome: body.enableChrome,
         enableOfficialPlugins: body.enableOfficialPlugins,
+        autoArchiveSessions: body.autoArchiveSessions,
         caller: resolvedCaller,
         wait: false,
       });

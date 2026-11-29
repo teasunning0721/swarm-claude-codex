@@ -900,9 +900,29 @@ test("v2.1 delegate.mjs --help, --wait, --answer, --export-md, --worktree, and -
     "--cleanup-worktree",
     "--force",
     "--export-md",
+    "--auto-archive",
+    "--no-archive",
+    "--archive-finished",
   ]) {
     assert.ok(helpRes.stderr.includes(flag), `--help missing ${flag}`);
   }
+
+  // 1b) --config --auto-archive toggle & reset
+  const cfgOff = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--auto-archive", "off", "--json"],
+    { env: sb.env, encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(cfgOff.status, 0, cfgOff.stderr);
+  assert.equal(JSON.parse(cfgOff.stdout).settings?.autoArchiveSessions, false);
+
+  const cfgReset = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--reset-config", "--json"],
+    { env: sb.env, encoding: "utf8", windowsHide: true },
+  );
+  assert.equal(cfgReset.status, 0, cfgReset.stderr);
+  assert.equal(JSON.parse(cfgReset.stdout).settings?.autoArchiveSessions, true);
 
   // 2) --answer with --text and with positional after --
   const qRun1 = store.createRun({

@@ -120,6 +120,7 @@ Runs started via `delegate.mjs` automatically inject the `external_swarm` stdio 
   [External Swarm](sidecar://external-swarm/board/)
   ```
 - **Per-conversation isolation**: Runs launched from Antigravity automatically inherit `ANTIGRAVITY_CONVERSATION_ID` and appear isolated under **This chat** in the side pane.
+- **Automatic Codex session archiving**: Completed Codex runs are automatically archived (`thread/archive`) on completion by default (`autoArchiveSessions: true`) so subagent threads do not flood the Codex Desktop sidebar. Follow-ups (`--resume` / `external_swarm_followup`) seamlessly auto-unarchive, run the turn, and re-archive upon completion. Opt out per run with `--no-archive`, globally with `node "$DELEGATE" --auto-archive off --json`, or retroactively clean up leftover External Swarm Codex threads with `node "$DELEGATE" --archive-finished --json`.
 - **Self-service cleanup**: After wrapping up a workflow or when old finished runs accumulate, clean up finished runs safely without affecting active runs (and remove any finished managed worktrees with `--cleanup-worktree`):
   ```bash
   node "$DELEGATE" --clear-finished --this-chat --json

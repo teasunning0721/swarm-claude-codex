@@ -173,6 +173,7 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   assert.equal(initSettings.json?.settings?.defaultFullAccess, true);
   assert.equal(initSettings.json?.settings?.claudeChromeEnabled, true);
   assert.equal(initSettings.json?.settings?.enableOfficialPlugins, true);
+  assert.equal(initSettings.json?.settings?.autoArchiveSessions, true);
 
   const badSettings = await sidecar.fetchJson("/api/settings", {
     method: "POST",
@@ -180,17 +181,30 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   });
   assert.equal(badSettings.status, 400);
 
+  const badArchiveSettings = await sidecar.fetchJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({ autoArchiveSessions: "nope" }),
+  });
+  assert.equal(badArchiveSettings.status, 400);
+
   const updatedSettings = await sidecar.fetchJson("/api/settings", {
     method: "POST",
-    body: JSON.stringify({ codexContextWindow: "700k", claudeContextWindow: "1m" }),
+    body: JSON.stringify({
+      codexContextWindow: "700k",
+      claudeContextWindow: "1m",
+      autoArchiveSessions: false,
+    }),
   });
   assert.equal(updatedSettings.status, 200);
   assert.equal(updatedSettings.json?.settings?.codexContextWindow, 700000);
+  assert.equal(updatedSettings.json?.settings?.autoArchiveSessions, false);
 
   await sidecar.fetchJson("/api/settings", {
     method: "POST",
     body: JSON.stringify({ reset: true }),
   });
+  const resetSettings = await sidecar.fetchJson("/api/settings");
+  assert.equal(resetSettings.json?.settings?.autoArchiveSessions, true);
 
   // 3. POST /api/runs/spawn validates worktree must be boolean
   const badWt = await sidecar.fetchJson("/api/runs/spawn", {
