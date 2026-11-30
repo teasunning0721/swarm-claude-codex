@@ -393,6 +393,126 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   assert.equal(stripExportedAt(expRawText), stripExportedAt(expJson.json.markdown));
 });
 
+test("v2.1 Sidecar API regressions (P0/P1): strict clear & followup validation, shared worktree 409 guard, and foreign Origin 403", async (t) => {
+  const sb = createIsolatedConfigEnv("ext-swarm-v21-p0p1-api-");
+  const onCleanup = withCleanup(t, sb);
+
+  const repoDir = initTempGitRepo(path.join(sb.root, "git-repo"));
+  const claudeBin = createCliStub(sb.binDir, "claude", {
+    agent: "claude",
+    responseText: "V21_P0P1_OK",
+  });
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin },
+  });
+  onCleanup(() => sidecar.stop());
+
+  // Seed finished run with sessionId for clear & followup validation
+  const doneRun = seedRunMetaAndEvents(sb.runsDir, {
+    runId: "p0p1_done_run",
+    status: "done",
+    cwd: repoDir,
+    sessionId: "sess-p0p1-done",
+  });
+
+  // 1. POST /api/runs/clear rejects invalid keepLatest: -1 and runIds: "bad" with HTTP 400 (and preserves runs)
+  const badKeepLatest = await sidecar.fetchJson("/api/runs/clear", {
+    method: "POST",
+    body: JSON.stringify({ keepLatest: -1 }),
+  });
+  assert.equal(badKeepLatest.status, 400, `Expected 400 for keepLatest: -1, got ${badKeepLatest.status}: ${badKeepLatest.text}`);
+
+  const badRunIds = await sidecar.fetchJson("/api/runs/clear", {
+    method: "POST",
+    body: JSON.stringify({ runIds: "bad" }),
+  });
+  assert.equal(badRunIds.status, 400, `Expected 400 for runIds: "bad", got ${badRunIds.status}: ${badRunIds.text}`);
+  assert.ok(readRun(doneRun.runId, { reconcileStale: false, runsDir: sb.runsDir }), "Rejected clear must not delete runs");
+
+  // 2. POST /api/runs/:id/followup rejects dangerFullAccess: "false" with HTTP 400
+  const badFollowup = await sidecar.fetchJson(`/api/runs/${doneRun.runId}/followup`, {
+    method: "POST",
+    body: JSON.stringify({ prompt: "continue safely", dangerFullAccess: "false" }),
+  });
+  assert.equal(badFollowup.status, 400, `Expected 400 for dangerFullAccess: "false", got ${badFollowup.status}: ${badFollowup.text}`);
+  assert.match(badFollowup.json?.error || "", /dangerFullAccess/i);
+
+  // 3. POST /api/runs/:oldRunId/worktree/cleanup returns HTTP 409 even with force: true when an active follow-up shares that managed worktree
+  const sharedOldId = "p0p1_wt_old";
+  const sharedFollowId = "p0p1_wt_follow";
+  const wtCreated = createManagedWorktree({
+    repoDir,
+    runId: sharedOldId,
+    swarmRoot: sb.swarmDir,
+  });
+  assert.equal(wtCreated.ok, true, `Failed creating temp managed worktree: ${wtCreated.error}`);
+  const sharedWorktree = {
+    path: wtCreated.worktreePath,
+    branch: wtCreated.branch,
+    baseBranch: wtCreated.baseBranch,
+    repoRoot: wtCreated.repoRoot,
+    managed: true,
+    cleaned: false,
+  };
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: sharedOldId,
+    status: "done",
+    cwd: wtCreated.worktreePath,
+    worktree: sharedWorktree,
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: sharedFollowId,
+    parentRunId: sharedOldId,
+    rootRunId: sharedOldId,
+    depth: 1,
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    cwd: wtCreated.worktreePath,
+    worktree: sharedWorktree,
+  });
+
+  const cleanConflict = await sidecar.fetchJson(`/api/runs/${sharedOldId}/worktree/cleanup`, {
+    method: "POST",
+    body: JSON.stringify({ force: true }),
+  });
+  assert.equal(
+    cleanConflict.status,
+    409,
+    `Expected 409 when active follow-up shares worktree even with force: true, got ${cleanConflict.status}: ${cleanConflict.text}`,
+  );
+  assert.ok(
+    String(cleanConflict.json?.error || "").includes(sharedFollowId),
+    `Expected 409 error to identify active holder ${sharedFollowId}: ${cleanConflict.text}`,
+  );
+  assert.equal(fs.existsSync(wtCreated.worktreePath), true, "Shared worktree must stay intact while follow-up is active");
+
+  // Once active follow-up completes, cleanup succeeds and marks both runs cleaned
+  updateRun(sharedFollowId, { status: "done", finishedAt: Date.now() }, { runsDir: sb.runsDir });
+  const cleanAfterDone = await sidecar.fetchJson(`/api/runs/${sharedOldId}/worktree/cleanup`, {
+    method: "POST",
+    body: JSON.stringify({ force: false }),
+  });
+  assert.equal(cleanAfterDone.status, 200, `Cleanup should succeed after follow-up finishes: ${cleanAfterDone.text}`);
+  assert.equal(fs.existsSync(wtCreated.worktreePath), false);
+  assert.equal(readRun(sharedFollowId, { reconcileStale: false, runsDir: sb.runsDir })?.worktree?.cleaned, true);
+
+  // 4. POST /api/runs/spawn with foreign Origin returns HTTP 403
+  const foreignOrigin = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    headers: { Origin: "https://evil.example" },
+    body: JSON.stringify({ agent: "claude", prompt: "hi", cwd: repoDir }),
+  });
+  assert.equal(
+    foreignOrigin.status,
+    403,
+    `Expected 403 for foreign Origin on POST /api/runs/spawn, got ${foreignOrigin.status}: ${foreignOrigin.text}`,
+  );
+});
+
 test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Export MD, Model datalist, Worktree cleanup, and 320px/360px zero overflow", async (t) => {
   if (typeof WebSocket !== "function") {
     t.skip("Global WebSocket API unavailable on this Node.js version");

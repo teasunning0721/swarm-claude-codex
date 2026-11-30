@@ -7,6 +7,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { getRunsDir, getSwarmRoot, realpathNativeSafe } from "../lib/paths.mjs";
 import {
+  isPidAlive,
   isValidConversationId,
   isValidRunId,
   listRuns,
@@ -22,6 +23,44 @@ const DEFAULT_STDIN_TIMEOUT_MS = 250;
 const MAX_STDIN_TIMEOUT_MS = 300;
 const MAX_STDIN_BYTES = 256 * 1024;
 const MAX_DISPLAY_RUN_IDS = 5;
+const HOOK_LOCK_TIMEOUT_MS = 80;
+const HOOK_LOCK_STALE_AGE_MS = 30000;
+const HOOK_LOCK_CORRUPT_GRACE_MS = 50;
+const IS_POSIX = process.platform !== "win32";
+const RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const SLEEP_SAB = new SharedArrayBuffer(4);
+const SLEEP_INT32 = new Int32Array(SLEEP_SAB);
+
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  Atomics.wait(SLEEP_INT32, 0, 0, ms);
+}
+
+function parseLockPayload(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.token === "string" &&
+      parsed.token.length > 0
+    ) {
+      return {
+        pid: parsed.pid,
+        ts: Number.isFinite(Number(parsed.ts)) ? Number(parsed.ts) : null,
+        token: parsed.token,
+      };
+    }
+  } catch {
+    // invalid/corrupt lock JSON
+  }
+  return null;
+}
 
 function parseCliEvent(argv = []) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -149,7 +188,122 @@ function isSafeHookStateTarget(swarmRoot, statePath) {
     return false;
   }
 
+  const lockStat = lstatSafe(`${statePath}.lock`);
+  if (lockStat === false) return false;
+  if (lockStat && (lockStat.isSymbolicLink() || !lockStat.isFile())) {
+    return false;
+  }
+
   return true;
+}
+
+function withHookStateLock(swarmRoot, statePath, fn, timeoutMs = HOOK_LOCK_TIMEOUT_MS) {
+  if (!isSafeHookStateTarget(swarmRoot, statePath)) {
+    return {};
+  }
+  const stateDir = path.dirname(statePath);
+  const lockPath = `${statePath}.lock`;
+  try {
+    if (IS_POSIX) {
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(stateDir, 0o700);
+      } catch {
+        // ignore chmod errors on unsupported filesystems
+      }
+    } else {
+      fs.mkdirSync(stateDir, { recursive: true });
+    }
+  } catch {
+    return {};
+  }
+  if (!isSafeHookStateTarget(swarmRoot, statePath)) {
+    return {};
+  }
+
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  const token = crypto.randomBytes(8).toString("hex");
+  let acquired = false;
+
+  while (true) {
+    try {
+      const fd = IS_POSIX
+        ? fs.openSync(lockPath, "wx", 0o600)
+        : fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, ts: Date.now(), token }),
+          null,
+          "utf8",
+        );
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST" && !RETRYABLE_FS_CODES.has(err?.code)) {
+        return {};
+      }
+      const st = lstatSafe(lockPath);
+      if (st === false) {
+        return {};
+      }
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) {
+          return {};
+        }
+        const ageMs = Date.now() - st.mtimeMs;
+        let content = "";
+        try {
+          content = fs.readFileSync(lockPath, "utf8");
+        } catch {
+          content = "";
+        }
+        const parsed = parseLockPayload(content);
+        const isStale =
+          (!parsed && ageMs >= HOOK_LOCK_CORRUPT_GRACE_MS) ||
+          (parsed && parsed.pid !== process.pid && !isPidAlive(parsed.pid)) ||
+          ageMs > HOOK_LOCK_STALE_AGE_MS;
+        if (isStale) {
+          try {
+            fs.unlinkSync(lockPath);
+            continue;
+          } catch {
+            // another process raced to unlink or holds handle
+          }
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return {};
+      }
+      sleepSync(Math.min(4, remaining));
+    }
+  }
+
+  if (!acquired) return {};
+  try {
+    return fn();
+  } finally {
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        const st = lstatSafe(lockPath);
+        if (!st || st === false || st.isSymbolicLink() || !st.isFile()) break;
+        const current = parseLockPayload(fs.readFileSync(lockPath, "utf8"));
+        if (!current || current.token !== token) {
+          break;
+        }
+        fs.unlinkSync(lockPath);
+        break;
+      } catch (err) {
+        if (err?.code === "ENOENT") break;
+        if (!RETRYABLE_FS_CODES.has(err?.code)) break;
+        sleepSync(2);
+      }
+    }
+  }
 }
 
 function normalizeState(raw) {
@@ -306,91 +460,97 @@ export function evaluateHookEvent(input, { env = process.env, cliEvent = "" } = 
   if (!isSafeHookStateTarget(swarmRoot, statePath)) {
     return {};
   }
-  const stateExists = Boolean(lstatSafe(statePath));
-  const prevState = normalizeState(stateExists ? readJsonSafe(statePath) : null);
 
   if (rawHookEvent === "PreInvocation") {
-    const nextRuns = {};
-    const newlyNeedsInputIds = [];
-    const newlyFinished = [];
-    let hasActiveRun = false;
+    return withHookStateLock(swarmRoot, statePath, () => {
+      const stateExists = Boolean(lstatSafe(statePath));
+      const prevState = normalizeState(stateExists ? readJsonSafe(statePath) : null);
 
-    for (const run of runs) {
-      const id = run.runId;
-      const status = ACTIVE_STATUSES.has(run.status)
-        ? run.status
-        : TERMINAL_STATUSES.has(run.status)
+      const nextRuns = {};
+      const newlyNeedsInputIds = [];
+      const newlyFinished = [];
+      let hasActiveRun = false;
+
+      for (const run of runs) {
+        const id = run.runId;
+        const status = ACTIVE_STATUSES.has(run.status)
           ? run.status
-          : "failed";
-      const isActive = ACTIVE_STATUSES.has(status);
-      const isTerminal = TERMINAL_STATUSES.has(status);
-      if (isActive) {
-        hasActiveRun = true;
+          : TERMINAL_STATUSES.has(run.status)
+            ? run.status
+            : "failed";
+        const isActive = ACTIVE_STATUSES.has(status);
+        const isTerminal = TERMINAL_STATUSES.has(status);
+        if (isActive) {
+          hasActiveRun = true;
+        }
+
+        const needsInput = Boolean(isActive && run.needsInput);
+        const rawQid =
+          typeof run.pendingQuestion?.id === "string" ? run.pendingQuestion.id.trim() : "";
+        const questionId = needsInput
+          ? (SAFE_QUESTION_ID_RE.test(rawQid) ? rawQid : "pending")
+          : "";
+
+        const prev = prevState.runs[id];
+        if (needsInput) {
+          const alreadyNotified = Boolean(
+            prev && prev.needsInput && prev.questionId === questionId,
+          );
+          if (!alreadyNotified) {
+            newlyNeedsInputIds.push(id);
+          }
+        }
+
+        if (isTerminal) {
+          const alreadyTerminal = Boolean(prev && TERMINAL_STATUSES.has(prev.status));
+          if (!alreadyTerminal) {
+            newlyFinished.push({ runId: id, status });
+          }
+        }
+
+        nextRuns[id] = { status, needsInput, questionId };
       }
 
-      const needsInput = Boolean(isActive && run.needsInput);
-      const rawQid =
-        typeof run.pendingQuestion?.id === "string" ? run.pendingQuestion.id.trim() : "";
-      const questionId = needsInput
-        ? (SAFE_QUESTION_ID_RE.test(rawQid) ? rawQid : "pending")
-        : "";
+      const nextState = {
+        runs: nextRuns,
+        remindedActiveKey: hasActiveRun ? prevState.remindedActiveKey : "",
+      };
 
-      const prev = prevState.runs[id];
-      if (needsInput) {
-        const alreadyNotified = Boolean(
-          prev && prev.needsInput && prev.questionId === questionId,
+      if (!stateExists || !statesEqual(prevState, nextState)) {
+        const saved = persistHookState(swarmRoot, statePath, nextState);
+        if (!saved) {
+          return {};
+        }
+      }
+
+      if (newlyNeedsInputIds.length === 0 && newlyFinished.length === 0) {
+        return {};
+      }
+
+      const parts = [];
+      if (newlyNeedsInputIds.length > 0) {
+        parts.push(
+          `External Swarm: ${newlyNeedsInputIds.length} subagent run(s) require input (${formatSafeRunIds(newlyNeedsInputIds)}). Inspect via external_swarm_status or answer in the External Swarm panel.`,
         );
-        if (!alreadyNotified) {
-          newlyNeedsInputIds.push(id);
-        }
+      }
+      if (newlyFinished.length > 0) {
+        const breakdown = formatTerminalBreakdown(newlyFinished);
+        const finishedIds = formatSafeRunIds(newlyFinished.map((item) => item.runId));
+        parts.push(
+          `External Swarm: ${newlyFinished.length} subagent run(s) finished (${breakdown}; runs: ${finishedIds}). Inspect results via external_swarm_status.`,
+        );
       }
 
-      if (isTerminal) {
-        const alreadyTerminal = Boolean(prev && TERMINAL_STATUSES.has(prev.status));
-        if (!alreadyTerminal) {
-          newlyFinished.push({ runId: id, status });
-        }
-      }
-
-      nextRuns[id] = { status, needsInput, questionId };
-    }
-
-    const nextState = {
-      runs: nextRuns,
-      remindedActiveKey: hasActiveRun ? prevState.remindedActiveKey : "",
-    };
-
-    if (!stateExists || !statesEqual(prevState, nextState)) {
-      persistHookState(swarmRoot, statePath, nextState);
-    }
-
-    if (newlyNeedsInputIds.length === 0 && newlyFinished.length === 0) {
-      return {};
-    }
-
-    const parts = [];
-    if (newlyNeedsInputIds.length > 0) {
-      parts.push(
-        `External Swarm: ${newlyNeedsInputIds.length} subagent run(s) require input (${formatSafeRunIds(newlyNeedsInputIds)}). Inspect via external_swarm_status or answer in the External Swarm panel.`,
-      );
-    }
-    if (newlyFinished.length > 0) {
-      const breakdown = formatTerminalBreakdown(newlyFinished);
-      const finishedIds = formatSafeRunIds(newlyFinished.map((item) => item.runId));
-      parts.push(
-        `External Swarm: ${newlyFinished.length} subagent run(s) finished (${breakdown}; runs: ${finishedIds}). Inspect results via external_swarm_status.`,
-      );
-    }
-
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage: parts.join(" "),
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: parts.join(" "),
+            },
           },
-        },
-      ],
-    };
+        ],
+      };
+    });
   }
 
   // Stop event
@@ -405,46 +565,55 @@ export function evaluateHookEvent(input, { env = process.env, cliEvent = "" } = 
 
   const activeRuns = runs.filter((r) => ACTIVE_STATUSES.has(r.status) && isValidRunId(r.runId));
   const activeIds = activeRuns.map((r) => r.runId).sort();
-  if (activeIds.length === 0) {
-    if (prevState.remindedActiveKey !== "") {
-      persistHookState(swarmRoot, statePath, {
-        runs: prevState.runs,
-        remindedActiveKey: "",
-      });
+  if (activeIds.length === 0 && !lstatSafe(statePath)) {
+    return {};
+  }
+
+  return withHookStateLock(swarmRoot, statePath, () => {
+    const stateExists = Boolean(lstatSafe(statePath));
+    const prevState = normalizeState(stateExists ? readJsonSafe(statePath) : null);
+
+    if (activeIds.length === 0) {
+      if (prevState.remindedActiveKey !== "") {
+        persistHookState(swarmRoot, statePath, {
+          runs: prevState.runs,
+          remindedActiveKey: "",
+        });
+      }
+      return {};
     }
-    return {};
-  }
 
-  const activeKey = activeIds.join(",");
-  if (prevState.remindedActiveKey === activeKey) {
-    return {};
-  }
+    const activeKey = activeIds.join(",");
+    if (prevState.remindedActiveKey === activeKey) {
+      return {};
+    }
 
-  // Only emit a continue decision if we successfully recorded the watermark
-  // so Stop cannot loop on a read-only filesystem.
-  const saved = persistHookState(swarmRoot, statePath, {
-    runs: prevState.runs,
-    remindedActiveKey: activeKey,
+    // Only emit a continue decision if we successfully recorded the watermark
+    // so Stop cannot loop on a read-only filesystem.
+    const saved = persistHookState(swarmRoot, statePath, {
+      runs: prevState.runs,
+      remindedActiveKey: activeKey,
+    });
+    if (!saved) {
+      return {};
+    }
+
+    const needsInputIds = activeRuns
+      .filter((r) => Boolean(r.needsInput))
+      .map((r) => r.runId)
+      .sort();
+
+    const activeList = formatSafeRunIds(activeIds);
+    const reason =
+      needsInputIds.length > 0
+        ? `External Swarm: ${activeIds.length} background subagent run(s) are still active (${activeList}), including ${needsInputIds.length} waiting for input (${formatSafeRunIds(needsInputIds)}). Use external_swarm_wait or external_swarm_status before stopping.`
+        : `External Swarm: ${activeIds.length} background subagent run(s) are still active (${activeList}). Use external_swarm_wait or external_swarm_status to check them before finishing, or inform the user they remain running.`;
+
+    return {
+      decision: "continue",
+      reason,
+    };
   });
-  if (!saved) {
-    return {};
-  }
-
-  const needsInputIds = activeRuns
-    .filter((r) => Boolean(r.needsInput))
-    .map((r) => r.runId)
-    .sort();
-
-  const activeList = formatSafeRunIds(activeIds);
-  const reason =
-    needsInputIds.length > 0
-      ? `External Swarm: ${activeIds.length} background subagent run(s) are still active (${activeList}), including ${needsInputIds.length} waiting for input (${formatSafeRunIds(needsInputIds)}). Use external_swarm_wait or external_swarm_status before stopping.`
-      : `External Swarm: ${activeIds.length} background subagent run(s) are still active (${activeList}). Use external_swarm_wait or external_swarm_status to check them before finishing, or inform the user they remain running.`;
-
-  return {
-    decision: "continue",
-    reason,
-  };
 }
 
 async function main() {

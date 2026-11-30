@@ -18,6 +18,7 @@ import {
   countRunEvents,
   disableRunTimeout,
   ensureDirs,
+  findActiveRunsUsingWorktree,
   isValidConversationId,
   isValidRunId,
   killRun,
@@ -183,6 +184,39 @@ class HttpError extends Error {
   }
 }
 
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+const ALLOWED_WEBVIEW_ORIGIN_RE = /^(?:sidecar|vscode-webview|antigravity):\/\//i;
+
+function isAllowedLoopbackHost(rawHost) {
+  if (typeof rawHost !== "string") return false;
+  const trimmed = rawHost.trim();
+  const match = LOOPBACK_HOST_RE.exec(trimmed);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number(match[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
+}
+
+function isAllowedOrigin(rawOrigin) {
+  if (typeof rawOrigin !== "string") return false;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return false;
+  if (trimmed === "null") return true;
+  if (ALLOWED_WEBVIEW_ORIGIN_RE.test(trimmed)) return true;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+}
+
 function validateToken(req, url) {
   if (!UI_TOKEN) return true;
   const provided = req.headers["x-sidecar-token"] || url.searchParams.get("token");
@@ -293,6 +327,43 @@ function parseOptionalConversationId(raw) {
     throw new HttpError(400, "Invalid conversationId");
   }
   return trimmed;
+}
+
+function parseOptionalNonNegativeNumber(raw, fieldName) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "boolean" || (typeof raw !== "number" && typeof raw !== "string")) {
+    throw new HttpError(400, `Invalid ${fieldName} (expected non-negative number)`);
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    throw new HttpError(400, `Invalid ${fieldName} (expected non-negative number)`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new HttpError(400, `Invalid ${fieldName} (must be a finite number >= 0)`);
+  }
+  return parsed;
+}
+
+function parseOptionalNonNegativeInt(raw, fieldName) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "boolean" || (typeof raw !== "number" && typeof raw !== "string")) {
+    throw new HttpError(400, `Invalid ${fieldName} (expected non-negative integer)`);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new HttpError(400, `Invalid ${fieldName} (expected non-negative integer)`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new HttpError(400, `Invalid ${fieldName} (expected non-negative integer)`);
+    }
+    return parsed;
+  }
+  if (!Number.isSafeInteger(raw) || raw < 0) {
+    throw new HttpError(400, `Invalid ${fieldName} (expected non-negative integer)`);
+  }
+  return raw;
 }
 
 function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
@@ -503,7 +574,12 @@ keepaliveTimer.unref();
 // HTTP Server
 // ---------------------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
-  const host = req.headers.host || `${BIND_HOST}`;
+  const rawHostHeader = req.headers.host;
+  if (rawHostHeader !== undefined && !isAllowedLoopbackHost(rawHostHeader)) {
+    sendJson(res, 403, { ok: false, error: "Forbidden host" });
+    return;
+  }
+  const host = rawHostHeader || `${BIND_HOST}`;
   let url;
   try {
     url = new URL(req.url || "/", `http://${host}`);
@@ -515,9 +591,16 @@ const server = http.createServer(async (req, res) => {
   const pathname = url.pathname;
   const method = (req.method || "GET").toUpperCase();
 
-  if (method !== "GET" && method !== "HEAD" && !validateToken(req, url)) {
-    sendJson(res, 401, { ok: false, error: "unauthorized" });
-    return;
+  if (method !== "GET" && method !== "HEAD") {
+    const rawOriginHeader = req.headers.origin;
+    if (rawOriginHeader !== undefined && !isAllowedOrigin(rawOriginHeader)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+      return;
+    }
+    if (!validateToken(req, url)) {
+      sendJson(res, 401, { ok: false, error: "unauthorized" });
+      return;
+    }
   }
 
   // Host preload.js endpoint
@@ -886,23 +969,40 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req, { required: false });
       const conversationId = parseOptionalConversationId(body.conversationId);
+      const parsedOlderThanMs = parseOptionalNonNegativeNumber(body.olderThanMs, "olderThanMs");
+      const parsedOlderThanHours = parseOptionalNonNegativeNumber(
+        body.olderThanHours,
+        "olderThanHours",
+      );
       const olderThanMs =
-        body.olderThanMs !== undefined && body.olderThanMs !== null
-          ? Number(body.olderThanMs)
-          : body.olderThanHours !== undefined && body.olderThanHours !== null
-            ? Number(body.olderThanHours) * 3600 * 1000
+        parsedOlderThanMs !== null
+          ? parsedOlderThanMs
+          : parsedOlderThanHours !== null
+            ? parsedOlderThanHours * 3600 * 1000
             : null;
-      const keepLatest =
-        body.keepLatest !== undefined && body.keepLatest !== null
-          ? Number.parseInt(String(body.keepLatest), 10)
-          : null;
-      const runIds = Array.isArray(body.runIds) ? body.runIds : null;
+      if (olderThanMs !== null && !Number.isFinite(olderThanMs)) {
+        throw new HttpError(400, "Invalid olderThanHours (overflow)");
+      }
+      const keepLatest = parseOptionalNonNegativeInt(body.keepLatest, "keepLatest");
+      let runIds = null;
+      if (body.runIds !== undefined && body.runIds !== null) {
+        if (!Array.isArray(body.runIds)) {
+          throw new HttpError(400, "Invalid runIds (expected array of runId strings)");
+        }
+        runIds = [];
+        for (const item of body.runIds) {
+          if (typeof item !== "string" || !isValidRunId(item.trim())) {
+            throw new HttpError(400, `Invalid runId in runIds: ${String(item)}`);
+          }
+          runIds.push(item.trim());
+        }
+      }
 
       const clearRes = clearFinishedRunsDetailed({
         runsDir: getRunsDir(),
         conversationId,
-        olderThanMs: Number.isFinite(olderThanMs) && olderThanMs >= 0 ? olderThanMs : null,
-        keepLatest: Number.isInteger(keepLatest) && keepLatest >= 0 ? keepLatest : null,
+        olderThanMs,
+        keepLatest,
         runIds,
       });
       const payload = buildRunsPayload(200, { conversationId });
@@ -913,6 +1013,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         removed: clearRes.removed,
         removedIds: clearRes.removedIds,
+        failedIds: clearRes.failedIds || [],
         skippedActive: clearRes.skippedActive,
         ...payload,
         sig,
@@ -955,8 +1056,33 @@ const server = http.createServer(async (req, res) => {
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
+      if (body.dangerFullAccess !== undefined && typeof body.dangerFullAccess !== "boolean") {
+        throw new HttpError(400, "Invalid dangerFullAccess (expected boolean)");
+      }
+      if (body.enableChrome !== undefined && typeof body.enableChrome !== "boolean") {
+        throw new HttpError(400, "Invalid enableChrome (expected boolean)");
+      }
+      if (body.enableOfficialPlugins !== undefined && typeof body.enableOfficialPlugins !== "boolean") {
+        throw new HttpError(400, "Invalid enableOfficialPlugins (expected boolean)");
+      }
       if (body.autoArchiveSessions !== undefined && typeof body.autoArchiveSessions !== "boolean") {
         throw new HttpError(400, "Invalid autoArchiveSessions (expected boolean)");
+      }
+      if (
+        body.contextWindow !== undefined &&
+        body.contextWindow !== null &&
+        typeof body.contextWindow !== "string" &&
+        typeof body.contextWindow !== "number"
+      ) {
+        throw new HttpError(400, "Invalid contextWindow");
+      }
+      if (
+        body.autoCompactTokens !== undefined &&
+        body.autoCompactTokens !== null &&
+        typeof body.autoCompactTokens !== "string" &&
+        typeof body.autoCompactTokens !== "number"
+      ) {
+        throw new HttpError(400, "Invalid autoCompactTokens");
       }
       const resolvedCaller =
         typeof body.caller === "string" && body.caller.trim()
@@ -974,6 +1100,7 @@ const server = http.createServer(async (req, res) => {
         noTimeout: body.noTimeout,
         dangerFullAccess: body.dangerFullAccess,
         contextWindow: body.contextWindow ?? undefined,
+        autoCompactTokens: body.autoCompactTokens ?? undefined,
         enableChrome: body.enableChrome,
         enableOfficialPlugins: body.enableOfficialPlugins,
         autoArchiveSessions: body.autoArchiveSessions,
@@ -1204,6 +1331,21 @@ const server = http.createServer(async (req, res) => {
           run,
           ...payload,
           sig,
+        });
+        return;
+      }
+      const activeHolders = findActiveRunsUsingWorktree(
+        run.worktree.path,
+        run.worktree.branch || "",
+        { runsDir },
+      );
+      if (Array.isArray(activeHolders) && activeHolders.length > 0) {
+        const activeRunIds = activeHolders.map((r) => r.runId).filter(Boolean);
+        sendJson(res, 409, {
+          ok: false,
+          error: `Cannot clean worktree while active run(s) are using it: ${activeRunIds.join(", ")}`,
+          activeRunIds,
+          run,
         });
         return;
       }

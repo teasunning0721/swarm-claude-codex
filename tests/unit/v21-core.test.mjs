@@ -1757,14 +1757,18 @@ rl.on("close", () => process.exit(0));
   assert.equal(codexFinal.usage?.outputTokens, 45);
 
   // 4) Codex startup race: steer arriving after thread/start but before turn/start resolves
-  //    must wait in queuedBeforeReady and deliver via turn/steer (not turn/start)
+  //    must wait in queuedBeforeReady and deliver via turn/steer (not turn/start).
+  //    Uses a deterministic file-barrier handshake so slow CI runners never race a fixed timer.
+  const turnReleaseFile = path.join(root, "codex-turn-start-release.flag");
   const slowStartCodexBin = createMockCli(
     binDir,
     "codex-slow-turn-start",
     `
+import fs from "node:fs";
 import readline from "node:readline";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const threadId = "01900000-0000-7000-8000-000000008888";
+const releaseFile = ${JSON.stringify(turnReleaseFile)};
 let activeTurnId = "";
 let turnStartCount = 0;
 function send(obj) { console.log(JSON.stringify(obj)); }
@@ -1783,11 +1787,22 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     turnStartCount += 1;
     const myTurnId = "slow-turn-" + turnStartCount;
-    setTimeout(() => {
+    const respondTurnStart = () => {
       activeTurnId = myTurnId;
       send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: activeTurnId, status: "inProgress" } } });
       send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: activeTurnId } } });
-    }, 180);
+    };
+    if (fs.existsSync(releaseFile)) {
+      respondTurnStart();
+      return;
+    }
+    const startedAt = Date.now();
+    const poll = setInterval(() => {
+      if (fs.existsSync(releaseFile) || Date.now() - startedAt >= 1500) {
+        clearInterval(poll);
+        respondTurnStart();
+      }
+    }, 10);
     return;
   }
   if (msg.method === "turn/steer") {
@@ -1820,19 +1835,34 @@ rl.on("close", () => process.exit(0));
     runsDir,
   });
 
-  // Wait until thread/start has persisted sessionId, while turn/start is still delayed (180ms)
-  const waitThreadDeadline = Date.now() + 3000;
+  // Wait until thread/start has persisted sessionId while turn/start is held behind the file barrier
+  const waitThreadDeadline = Date.now() + 5000;
   while (Date.now() < waitThreadDeadline) {
     const meta = store.readRun(slowHandle.runId, { reconcileStale: false, runsDir });
     if (meta?.sessionId === "01900000-0000-7000-8000-000000008888") break;
     await new Promise((r) => setTimeout(r, 15));
   }
 
-  const raceSteer = await steerRun(
+  // Queue steer BEFORE releasing turn/start so it exercises the pre-turn queuedBeforeReady path deterministically
+  const raceSteerPromise = steerRun(
     slowHandle.runId,
-    { message: "PRE_TURN_STEER", sender: "claude", mode: "steer", waitForDeliveryMs: 3000 },
+    { message: "PRE_TURN_STEER", sender: "claude", mode: "steer", waitForDeliveryMs: 5000 },
     { runsDir },
   );
+
+  const waitSteerQueuedDeadline = Date.now() + 3000;
+  while (Date.now() < waitSteerQueuedDeadline) {
+    const meta = store.readRun(slowHandle.runId, { reconcileStale: false, runsDir });
+    if (Array.isArray(meta?.steerQueue) && meta.steerQueue.some((s) => s.message === "PRE_TURN_STEER")) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  // Give the runner watcher a brief tick to ingest the queued steer while turn/start is still held
+  await new Promise((r) => setTimeout(r, 40));
+  fs.writeFileSync(turnReleaseFile, "release\n", "utf8");
+
+  const raceSteer = await raceSteerPromise;
   assert.equal(raceSteer.ok, true, raceSteer.reason);
   assert.equal(raceSteer.delivered, true);
   assert.equal(raceSteer.deliveryMethod, "codex-app-server");
@@ -2293,6 +2323,457 @@ test("v2.1 cross-platform paths: POSIX base paths stay POSIX when platform='win3
     assert.equal(foundClaudeFallback.bin.includes("\\"), false, "POSIX path must not contain backslashes");
     assert.equal(foundCodex.bin.includes("\\"), false, "POSIX path must not contain backslashes");
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9b. P0/P1/P2 Hardening Regressions (killRun signaledPids, clearFinishedRunsDetailed,
+//     worktree active-holder guard, Codex post-turn steer rejection, closeRunQuestion,
+//     strict boolean followUpRun, buildTreeMarkdown finalOutput, porcelain -z spaces)
+// ---------------------------------------------------------------------------
+test("P0-1 regression: killRun on already-terminal run reports empty signaledPids/signaledIds and spares recycled PID", (t) => {
+  const root = makeTempDir(t, "p0-1-kill-signaled-");
+  const runsDir = path.join(root, "runs");
+
+  const spawnSleeper = () => {
+    const proc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    });
+    t.after(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    });
+    return proc;
+  };
+
+  const recycledProc = spawnSleeper();
+  const doneRun = store.createRun({ agent: "codex", title: "Already Done", prompt: "x", runsDir });
+  store.updateRun(
+    doneRun.runId,
+    { status: "done", finishedAt: Date.now(), pid: recycledProc.pid },
+    { runsDir },
+  );
+
+  const directRes = store.killRun(doneRun.runId, { runsDir });
+  assert.equal(directRes.ok, true);
+  assert.deepEqual(directRes.signaledIds, []);
+  assert.deepEqual(directRes.signaledPids, []);
+  assert.equal(store.isPidAlive(recycledProc.pid), true, "Terminal run historical/recycled PID must never be signaled");
+  assert.equal(store.readRun(doneRun.runId, { reconcileStale: false, runsDir }).status, "done");
+
+  // Cascade kill with an active parent and already-terminal child only signals the active PID
+  const activeProc = spawnSleeper();
+  const parentRun = store.createRun({ agent: "claude", title: "Active Parent", prompt: "p", runsDir });
+  store.updateRun(parentRun.runId, { status: "running", pid: activeProc.pid }, { runsDir });
+  const doneChild = store.createRun({
+    agent: "codex",
+    title: "Done Child",
+    prompt: "c",
+    parentRunId: parentRun.runId,
+    runsDir,
+  });
+  store.updateRun(
+    doneChild.runId,
+    { status: "done", finishedAt: Date.now(), pid: recycledProc.pid },
+    { runsDir },
+  );
+
+  const cascadeRes = store.killRun(parentRun.runId, { cascade: true, runsDir });
+  assert.equal(cascadeRes.ok, true);
+  assert.deepEqual(cascadeRes.signaledIds, [parentRun.runId]);
+  assert.deepEqual(cascadeRes.signaledPids, [activeProc.pid]);
+  assert.equal(store.isPidAlive(recycledProc.pid), true);
+});
+
+test("P0-2 regression: clearFinishedRunsDetailed strictly validates filters, handles empty runIds, and intersects conversationId + runIds", (t) => {
+  const root = makeTempDir(t, "p0-2-clear-strict-");
+  const runsDir = path.join(root, "runs");
+
+  const rA1 = store.createRun({ agent: "claude", title: "A1", prompt: "a1", conversationId: "conv-alpha", runsDir });
+  const rA2 = store.createRun({ agent: "claude", title: "A2", prompt: "a2", conversationId: "conv-alpha", runsDir });
+  const rB1 = store.createRun({ agent: "codex", title: "B1", prompt: "b1", conversationId: "conv-beta", runsDir });
+  for (const r of [rA1, rA2, rB1]) {
+    store.updateRun(r.runId, { status: "done", finishedAt: Date.now() - 1000 }, { runsDir });
+  }
+
+  // Invalid filter arguments must throw instead of silently degrading to delete-all
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ conversationId: "../bad", runsDir }),
+    /Invalid conversationId/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ olderThanMs: -1, runsDir }),
+    /Invalid olderThanMs/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ olderThanMs: true, runsDir }),
+    /Invalid olderThanMs/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ olderThanMs: Number.NaN, runsDir }),
+    /Invalid olderThanMs/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ keepLatest: -1, runsDir }),
+    /Invalid keepLatest/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ keepLatest: 1.5, runsDir }),
+    /Invalid keepLatest/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ keepLatest: false, runsDir }),
+    /Invalid keepLatest/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ runIds: "not-an-array", runsDir }),
+    /Invalid runIds/i,
+  );
+  assert.throws(
+    () => store.clearFinishedRunsDetailed({ runIds: ["../escape"], runsDir }),
+    /Invalid runId/i,
+  );
+  assert.equal(store.listRuns({ runsDir, reconcileStale: false }).length, 3);
+
+  // Empty runIds array deletes 0 runs (never falls back to delete-all)
+  const emptyRes = store.clearFinishedRunsDetailed({ runIds: [], runsDir });
+  assert.equal(emptyRes.removed, 0);
+  assert.deepEqual(emptyRes.removedIds, []);
+  assert.deepEqual(emptyRes.failedIds, []);
+  assert.equal(store.listRuns({ runsDir, reconcileStale: false }).length, 3);
+
+  // Intersection of conversationId + runIds deletes only runs matching BOTH
+  const interRes = store.clearFinishedRunsDetailed({
+    conversationId: "conv-alpha",
+    runIds: [rA1.runId, rB1.runId],
+    runsDir,
+  });
+  assert.equal(interRes.removed, 1);
+  assert.deepEqual(interRes.removedIds, [rA1.runId]);
+  assert.deepEqual(interRes.failedIds, []);
+  assert.equal(store.readRun(rA1.runId, { reconcileStale: false, runsDir }), null);
+  assert.ok(store.readRun(rA2.runId, { reconcileStale: false, runsDir }), "Unselected conv-alpha run must remain");
+  assert.ok(store.readRun(rB1.runId, { reconcileStale: false, runsDir }), "Different-conversation run in runIds must remain");
+});
+
+test("P0-4 regression: findActiveRunsUsingWorktree detects active shared follow-up and markWorktreeCleaned syncs all sharing runs", (t) => {
+  const root = makeTempDir(t, "p0-4-wt-shared-");
+  const runsDir = path.join(root, "runs");
+  const repoRoot = path.join(root, "repo");
+  const wtPath = path.join(root, "worktrees", "shared-wt-01");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(wtPath, { recursive: true });
+
+  const sharedWorktree = {
+    path: wtPath,
+    branch: "ext-swarm/shared-wt-01",
+    baseBranch: "main",
+    repoRoot,
+    managed: true,
+    cleaned: false,
+  };
+
+  const oldRun = store.createRun({
+    agent: "claude",
+    title: "Initial Worktree Run",
+    prompt: "first",
+    cwd: wtPath,
+    worktree: sharedWorktree,
+    runsDir,
+  });
+  store.updateRun(oldRun.runId, { status: "done", finishedAt: Date.now() - 2000 }, { runsDir });
+
+  const followRun = store.createRun({
+    agent: "claude",
+    title: "Follow-up Sharing Worktree",
+    prompt: "second",
+    cwd: wtPath,
+    parentRunId: oldRun.runId,
+    worktree: sharedWorktree,
+    runsDir,
+  });
+  store.updateRun(followRun.runId, { status: "running", pid: process.pid }, { runsDir });
+
+  // Active follow-up sharing the managed worktree must be detected
+  const holders = store.findActiveRunsUsingWorktree(wtPath, sharedWorktree.branch, { runsDir });
+  assert.equal(holders.length, 1);
+  assert.equal(holders[0].runId, followRun.runId);
+
+  // Once follow-up finishes, no active holders remain
+  store.updateRun(followRun.runId, { status: "done", finishedAt: Date.now() }, { runsDir });
+  assert.deepEqual(store.findActiveRunsUsingWorktree(wtPath, sharedWorktree.branch, { runsDir }), []);
+
+  // Marking oldRun's worktree cleaned syncs cleaned: true across ALL runs sharing that worktree
+  const cleaned = store.markWorktreeCleaned(oldRun.runId, { runsDir });
+  assert.equal(cleaned.ok, true);
+  assert.equal(cleaned.run.worktree.cleaned, true);
+  assert.equal(
+    store.readRun(oldRun.runId, { reconcileStale: false, runsDir }).worktree.cleaned,
+    true,
+  );
+  assert.equal(
+    store.readRun(followRun.runId, { reconcileStale: false, runsDir }).worktree.cleaned,
+    true,
+  );
+  assert.ok(Array.isArray(cleaned.updatedIds), "markWorktreeCleaned should return updatedIds");
+  assert.ok(cleaned.updatedIds.includes(oldRun.runId));
+  assert.ok(cleaned.updatedIds.includes(followRun.runId));
+});
+
+test("P1-4 regression: Codex Live Steer post-turn turn/start rejection cleanly closes stdin without hanging", async (t) => {
+  const root = makeTempDir(t, "p1-4-codex-post-turn-reject-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const rejectCodexBin = createMockCli(
+    binDir,
+    "codex-post-turn-reject",
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const threadId = "01900000-0000-7000-8000-000000009999";
+let turnStartCount = 0;
+function send(obj) { console.log(JSON.stringify(obj)); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex-reject" } });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnStartCount += 1;
+    if (turnStartCount === 1) {
+      send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1", status: "inProgress" } } });
+      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: "turn-1" } } });
+      send({ jsonrpc: "2.0", method: "item/started", params: { threadId, turnId: "turn-1", item: { type: "commandExecution", id: "cmd-1", command: "TURN1_ACTIVE" } } });
+      return;
+    }
+    // Wait longer than the 80ms closeTimer to verify startingTurnCount guards against early close,
+    // then reject post-turn turn/start to verify idle close is rescheduled instead of hanging stdin.
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Post-turn start rejected" } });
+    }, 130);
+    return;
+  }
+  if (msg.method === "turn/steer") {
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: "turn-1", status: "completed", items: [] } } });
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Turn already completed" } });
+    return;
+  }
+  if (msg.method === "thread/archive") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+
+  const handle = await spawnRun({
+    agent: "codex",
+    bin: rejectCodexBin,
+    cwd: workDir,
+    prompt: "Initial turn",
+    liveSteer: true,
+    injectMcp: false,
+    wait: false,
+    timeoutSec: 5,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+
+  // Wait deterministically until turn-1 is active on the runner
+  const readyDeadline = Date.now() + 5000;
+  while (Date.now() < readyDeadline) {
+    const events = store.readRunEvents(handle.runId, { runsDir });
+    if (events.some((ev) => String(ev.text || "").includes("TURN1_ACTIVE"))) break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  const steerRes = await steerRun(
+    handle.runId,
+    { message: "POST_TURN_FAIL", sender: "claude", mode: "steer", waitForDeliveryMs: 4000 },
+    { runsDir },
+  );
+  assert.equal(steerRes.ok, false);
+  assert.equal(steerRes.delivered, false);
+  assert.match(steerRes.reason || "", /Post-turn start rejected/i);
+
+  const finalRes = await handle.promise;
+  assert.equal(
+    finalRes.timedOut,
+    false,
+    "Codex Live Steer must close stdin cleanly after post-turn turn/start rejection instead of hanging",
+  );
+  assert.equal(finalRes.ok, true, finalRes.stderrTail);
+});
+
+test("P1-8, P1-9, P1-12, and P2-2 regressions: closeRunQuestion, strict dangerFullAccess, buildTreeMarkdown finalOutput, and porcelain -z spaces", async (t) => {
+  const root = makeTempDir(t, "p1-p2-regressions-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const repoDir = path.join(root, "repo");
+  initTempGitRepo(repoDir);
+
+  // P1-8: closeRunQuestion clears needsInput cleanly (and respects questionId)
+  const qRun = store.createRun({ agent: "claude", title: "Question Close Run", prompt: "q", runsDir });
+  store.updateRun(qRun.runId, { status: "running", pid: process.pid }, { runsDir });
+  const asked1 = store.askRunQuestion(qRun.runId, { prompt: "Continue?" }, { runsDir });
+  assert.equal(asked1.ok, true);
+  assert.equal(store.readRun(qRun.runId, { reconcileStale: false, runsDir }).needsInput, true);
+
+  const wrongIdClose = store.closeRunQuestion(qRun.runId, "q_mismatch", { reason: "wrong id", runsDir });
+  assert.equal(wrongIdClose.ok, true);
+  assert.equal(wrongIdClose.closed, false);
+  assert.equal(store.readRun(qRun.runId, { reconcileStale: false, runsDir }).needsInput, true);
+
+  const closed1 = store.closeRunQuestion(qRun.runId, asked1.question.id, {
+    reason: "Timed out waiting for answer",
+    runsDir,
+  });
+  assert.equal(closed1.ok, true);
+  assert.equal(closed1.closed, true);
+  assert.equal(closed1.run.needsInput, false);
+  assert.ok(closed1.run.pendingQuestion?.closedAt > 0);
+  assert.equal(closed1.run.pendingQuestion?.closeReason, "Timed out waiting for answer");
+  assert.equal(store.readRun(qRun.runId, { reconcileStale: false, runsDir }).needsInput, false);
+
+  // Empty questionId closes any active unanswered question
+  const asked2 = store.askRunQuestion(qRun.runId, { prompt: "Second?" }, { runsDir });
+  assert.equal(asked2.ok, true);
+  const closed2 = store.closeRunQuestion(qRun.runId, "", { reason: "Run finished", runsDir });
+  assert.equal(closed2.ok, true);
+  assert.equal(closed2.closed, true);
+  assert.equal(closed2.run.needsInput, false);
+
+  // P1-9: followUpRun & spawnRun reject string "false" for dangerFullAccess instead of coercing to true
+  const doneRun = store.createRun({
+    agent: "claude",
+    cwd: repoDir,
+    title: "FollowUp Strict Bool",
+    prompt: "init",
+    runsDir,
+  });
+  store.updateRun(
+    doneRun.runId,
+    { status: "done", finishedAt: Date.now(), sessionId: "sess-p1-9-strict" },
+    { runsDir },
+  );
+  await assert.rejects(
+    () =>
+      followUpRun(doneRun.runId, {
+        prompt: "follow up",
+        dangerFullAccess: "false",
+        runsDir,
+        swarmRoot,
+      }),
+    /dangerFullAccess/i,
+  );
+  await assert.rejects(
+    () =>
+      spawnRun({
+        agent: "claude",
+        cwd: repoDir,
+        prompt: "spawn strict",
+        dangerFullAccess: "false",
+        runsDir,
+        swarmRoot,
+      }),
+    /dangerFullAccess/i,
+  );
+
+  // P1-12: buildTreeMarkdown prefers actual finalOutput / assistant text over "Turn completed" lifecycle markers
+  const mdRun1 = store.createRun({
+    agent: "codex",
+    title: "Markdown FinalOutput Meta",
+    prompt: "summarize",
+    runsDir,
+  });
+  store.updateRun(
+    mdRun1.runId,
+    {
+      status: "done",
+      finishedAt: Date.now(),
+      finalTextPreview: "Actual assistant conclusion...",
+      finalOutput: "Actual assistant conclusion:\n- Root cause resolved cleanly.",
+    },
+    { runsDir },
+  );
+  store.appendEvent(mdRun1.runId, { kind: "text", label: "MSG", text: "Earlier text" }, { runsDir });
+  store.appendEvent(mdRun1.runId, { kind: "final", label: "DONE", text: "Turn completed" }, { runsDir });
+  const md1 = store.buildTreeMarkdown(mdRun1.runId, { runsDir });
+  assert.ok(
+    md1.includes("**Final Output**\n\nActual assistant conclusion:\n- Root cause resolved cleanly."),
+    `Expected finalOutput in markdown Final Output section, got:\n${md1}`,
+  );
+  assert.equal(md1.includes("**Final Output**\n\nTurn completed"), false);
+
+  const mdRun2 = store.createRun({
+    agent: "codex",
+    title: "Markdown FinalOutput Fallback Text",
+    prompt: "summarize 2",
+    runsDir,
+  });
+  store.updateRun(
+    mdRun2.runId,
+    { status: "done", finishedAt: Date.now(), finalTextPreview: "Short preview" },
+    { runsDir },
+  );
+  store.appendEvent(
+    mdRun2.runId,
+    { kind: "text", label: "MSG", text: "Assistant response from timeline event." },
+    { runsDir },
+  );
+  store.appendEvent(mdRun2.runId, { kind: "final", label: "DONE", text: "Turn completed" }, { runsDir });
+  const md2 = store.buildTreeMarkdown(mdRun2.runId, { runsDir });
+  assert.ok(
+    md2.includes("**Final Output**\n\nAssistant response from timeline event."),
+    `Expected assistant text event over Turn completed marker, got:\n${md2}`,
+  );
+  assert.equal(md2.includes("**Final Output**\n\nTurn completed"), false);
+
+  // P2-2: inspectChangedFiles properly parses filenames with spaces via porcelain=v1 -z
+  fs.writeFileSync(path.join(repoDir, "file with spaces.txt"), "v1\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "old file name.txt"), "rename me\n", "utf8");
+  runGit(repoDir, ["add", "file with spaces.txt", "old file name.txt"]);
+  runGit(repoDir, ["commit", "-m", "add spaced files"]);
+
+  fs.writeFileSync(path.join(repoDir, "file with spaces.txt"), "v2\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "untracked report with spaces.txt"), "draft\n", "utf8");
+  runGit(repoDir, ["mv", "old file name.txt", "renamed file with spaces.txt"]);
+
+  const changed = inspectChangedFiles(repoDir);
+  assert.equal(changed.isGit, true);
+  assert.ok(
+    changed.files.some((f) => f.status === "M" && f.path === "file with spaces.txt"),
+    `Expected modified spaced filename without leading-char truncation: ${JSON.stringify(changed.files)}`,
+  );
+  assert.ok(
+    changed.files.some((f) => f.status === "??" && f.path === "untracked report with spaces.txt"),
+    `Expected untracked spaced filename without quotes: ${JSON.stringify(changed.files)}`,
+  );
+  assert.ok(
+    changed.files.some(
+      (f) =>
+        f.status === "R" &&
+        f.path.includes("renamed file with spaces.txt") &&
+        !f.path.includes('"'),
+    ),
+    `Expected renamed spaced filename parsed cleanly: ${JSON.stringify(changed.files)}`,
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -43,6 +43,7 @@
     conversationId: hostConversationId,
     scope: hostConversationId ? "chat" : "all", // "chat" | "all"
     otherRunsCount: 0,
+    runsReqSeq: 0,
     runs: [],
     runsById: new Map(),
     tree: [],
@@ -97,6 +98,7 @@
       selectedRootId: "all",
       zoom: 1,
       replayIdx: null, // null = live
+      replayAnchor: null, // { runId, kind } | null
       playing: false,
       timer: null,
       steps: [],
@@ -148,6 +150,9 @@
   // Network & Path helpers
   // -------------------------------------------------------------------------
   const activeControllers = new Set();
+  const pendingFollowUpRuns = new Set();
+  const pendingSteerRuns = new Set();
+  const pendingAnswerRuns = new Set();
 
   async function apiFetch(url, options = {}) {
     const fetcher = window.sidecar?.fetch
@@ -165,7 +170,9 @@
         } catch {
           // ignore
         }
-        throw new Error(msg);
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
       }
       return res.json();
     } finally {
@@ -176,11 +183,16 @@
   function uriToFsPath(uri) {
     const raw = String(uri || "").trim();
     if (!raw) return "";
-    if (!raw.startsWith("file://")) return raw;
+    if (!/^file:\/\//i.test(raw)) return raw;
     try {
       const u = new URL(raw);
       let p = decodeURIComponent(u.pathname || "");
-      if (/^\/[A-Za-z]:\//.test(p)) {
+      const host = decodeURIComponent(u.hostname || "");
+      if (host && host.toLowerCase() !== "localhost") {
+        const uncPath = p.replace(/\//g, "\\");
+        return `\\\\${host}${uncPath.startsWith("\\") ? uncPath : `\\${uncPath}`}`;
+      }
+      if (/^\/[A-Za-z]:(?:\/|$)/.test(p)) {
         p = p.slice(1).replace(/\//g, "\\");
       }
       return p;
@@ -662,6 +674,7 @@
     if (!runId) return;
     stopReplayPlayback();
     closeExportModal();
+    state.runsReqSeq += 1;
     state.view = "detail";
     state.selectedRunId = runId;
     state.detailEventFilter = "all";
@@ -1328,6 +1341,24 @@
     }
   }
 
+  function setReplayStep(idx) {
+    if (idx === null || idx === undefined) {
+      state.graph.replayIdx = null;
+      state.graph.replayAnchor = null;
+      return;
+    }
+    const steps = state.graph.steps || [];
+    if (steps.length === 0) {
+      state.graph.replayIdx = null;
+      state.graph.replayAnchor = null;
+      return;
+    }
+    const clamped = Math.max(0, Math.min(Math.trunc(Number(idx) || 0), steps.length - 1));
+    state.graph.replayIdx = clamped;
+    const step = steps[clamped];
+    state.graph.replayAnchor = step ? { runId: step.runId, kind: step.kind } : null;
+  }
+
   function renderGraph() {
     syncGraphRootOptions();
     const svgEl = $("graph-svg");
@@ -1343,6 +1374,9 @@
       emptyEl.classList.remove("hidden");
       captionEl.classList.add("hidden");
       state.graph.steps = [];
+      state.graph.replayIdx = null;
+      state.graph.replayAnchor = null;
+      stopReplayPlayback();
       $("replay-label").textContent = "No runs";
       updateReplayButtons();
       return;
@@ -1350,6 +1384,40 @@
 
     viewportEl.classList.remove("hidden");
     emptyEl.classList.add("hidden");
+
+    const targetRoots = window.ExternalSwarmGraph.selectRoots
+      ? window.ExternalSwarmGraph.selectRoots(state.tree, state.graph.selectedRootId)
+      : state.tree;
+    const nextSteps = window.ExternalSwarmGraph.buildTimelineSteps
+      ? window.ExternalSwarmGraph.buildTimelineSteps(targetRoots)
+      : [];
+    if (state.graph.replayIdx !== null) {
+      if (nextSteps.length === 0) {
+        state.graph.replayIdx = null;
+        state.graph.replayAnchor = null;
+        stopReplayPlayback();
+      } else {
+        let resolvedIdx = state.graph.replayIdx;
+        if (state.graph.replayAnchor) {
+          const anchoredIdx = nextSteps.findIndex(
+            (st) =>
+              st.runId === state.graph.replayAnchor.runId &&
+              st.kind === state.graph.replayAnchor.kind,
+          );
+          if (anchoredIdx >= 0) {
+            resolvedIdx = anchoredIdx;
+          }
+        }
+        resolvedIdx = Math.max(0, Math.min(Math.trunc(Number(resolvedIdx) || 0), nextSteps.length - 1));
+        state.graph.replayIdx = resolvedIdx;
+        const anchoredStep = nextSteps[resolvedIdx];
+        state.graph.replayAnchor = anchoredStep
+          ? { runId: anchoredStep.runId, kind: anchoredStep.kind }
+          : null;
+      }
+    } else {
+      state.graph.replayAnchor = null;
+    }
 
     const fitWidth = viewportEl.clientWidth ? viewportEl.clientWidth - 18 : 360;
     const res = window.ExternalSwarmGraph.renderSvgGraph({
@@ -1365,9 +1433,15 @@
     });
 
     state.graph.steps = res.steps || [];
+    state.graph.replayIdx = res.clampedIdx ?? null;
+    if (res.activeStep) {
+      state.graph.replayAnchor = { runId: res.activeStep.runId, kind: res.activeStep.kind };
+    } else {
+      state.graph.replayAnchor = null;
+    }
     updateReplayButtons();
 
-    if (res.activeStep) {
+    if (res.activeStep && state.graph.replayIdx !== null) {
       const stepNum = state.graph.replayIdx + 1;
       const total = state.graph.steps.length;
       const verb = res.activeStep.kind === "start" ? "Spawned" : `Finished (${statusLabel(res.activeStep.run.status)})`;
@@ -1564,8 +1638,9 @@
           }
           const ansInput = $("question-answer-input");
           const ansBtn = $("btn-answer-question");
-          if (ansInput) ansInput.disabled = false;
-          if (ansBtn) ansBtn.disabled = false;
+          const ansBusy = pendingAnswerRuns.has(run.runId);
+          if (ansInput) ansInput.disabled = ansBusy;
+          if (ansBtn) ansBtn.disabled = ansBusy;
         }
       } else {
         qCard.classList.add("hidden");
@@ -1813,7 +1888,7 @@
       fuForm?.setAttribute("data-composer-mode", "steer");
       if (fuLabel) fuLabel.textContent = "Live Steer";
       fuInput.disabled = false;
-      fuBtn.disabled = false;
+      fuBtn.disabled = pendingSteerRuns.has(run.runId);
       fuInput.placeholder = "Steer or interject while running (Ctrl/Cmd+Enter)...";
       fuBtn.textContent = "Send Steer";
       fuOpts?.classList.add("hidden");
@@ -1836,7 +1911,7 @@
       fuForm?.setAttribute("data-composer-mode", "followup");
       if (fuLabel) fuLabel.textContent = "Send Follow-up";
       fuInput.disabled = !canFollowUp;
-      fuBtn.disabled = !canFollowUp;
+      fuBtn.disabled = !canFollowUp || pendingFollowUpRuns.has(run.runId);
       fuInput.placeholder = "Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)...";
       fuBtn.textContent = "Send Follow-up";
       fuOpts?.classList.remove("hidden");
@@ -2590,15 +2665,16 @@
     }
   }
 
-  let runsPollInFlight = false;
+  let runsInFlightCount = 0;
   async function fetchRuns({ force = false } = {}) {
-    if (runsPollInFlight && !force) return;
-    runsPollInFlight = true;
+    if (runsInFlightCount > 0 && !force) return;
+    const reqSeq = ++state.runsReqSeq;
+    const reqScope = activeConversationScope();
+    runsInFlightCount += 1;
     try {
       const params = new URLSearchParams();
-      const convScope = activeConversationScope();
-      if (convScope) {
-        params.set("conversationId", convScope);
+      if (reqScope) {
+        params.set("conversationId", reqScope);
       }
       if (!force && state.lastSig) {
         params.set("sig", state.lastSig);
@@ -2606,6 +2682,9 @@
       const qs = params.toString();
       const query = qs ? `/api/runs?${qs}` : "/api/runs";
       const data = await apiFetch(query, { method: "GET" });
+      if (reqSeq !== state.runsReqSeq || reqScope !== activeConversationScope()) {
+        return;
+      }
       if (data?.uiVersion) {
         checkUiHotReload(data.uiVersion);
       }
@@ -2619,7 +2698,7 @@
     } catch {
       updateLiveIndicator();
     } finally {
-      runsPollInFlight = false;
+      runsInFlightCount = Math.max(0, runsInFlightCount - 1);
     }
   }
 
@@ -2643,8 +2722,17 @@
     } else if (state.selectedRunId) {
       const found = state.runsById.get(state.selectedRunId);
       if (!found) {
-        toast("Run was removed");
-        showBoard();
+        const isExhaustiveUnfiltered =
+          !data.conversationId &&
+          Number(data.otherRunsCount || 0) === 0 &&
+          data.runs.length < 200 &&
+          (data.summary?.total ?? data.runs.length) <= data.runs.length;
+        if (isExhaustiveUnfiltered && state.detailRun?.runId === state.selectedRunId) {
+          toast("Run was removed");
+          showBoard();
+          return;
+        }
+        void fetchRunDetail(state.selectedRunId);
         return;
       }
       const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${data.epoch ?? ""}`;
@@ -2654,15 +2742,17 @@
     }
   }
 
-  let detailInFlight = false;
+  let detailReqSeq = 0;
+  let detailInFlightCount = 0;
   async function fetchRunDetail(runId, { forceRender = false } = {}) {
-    if (detailInFlight && !forceRender) return;
-    detailInFlight = true;
+    if (detailInFlightCount > 0 && !forceRender) return;
+    const reqSeq = ++detailReqSeq;
+    detailInFlightCount += 1;
     try {
       const data = await apiFetch(`/api/runs/${encodeURIComponent(runId)}?maxEvents=${MAX_DETAIL_EVENTS}`, {
         method: "GET",
       });
-      if (state.view !== "detail" || state.selectedRunId !== runId) return;
+      if (reqSeq !== detailReqSeq || state.view !== "detail" || state.selectedRunId !== runId) return;
       state.lastOk = Date.now();
       state.detailRun = data.run;
       state.detailParent = data.parent || null;
@@ -2674,10 +2764,18 @@
       state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
-    } catch {
-      // Ignore transient poll errors
+    } catch (err) {
+      if (
+        err?.status === 404 &&
+        reqSeq === detailReqSeq &&
+        state.view === "detail" &&
+        state.selectedRunId === runId
+      ) {
+        toast("Run was removed");
+        showBoard();
+      }
     } finally {
-      detailInFlight = false;
+      detailInFlightCount = Math.max(0, detailInFlightCount - 1);
     }
   }
 
@@ -2713,7 +2811,8 @@
           conversationId: convScope || undefined,
         }),
       });
-      if (Array.isArray(res.runs)) {
+      if (Array.isArray(res.runs) && convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       }
       toast("Auto-stop disabled for this run (∞ Unlimited)");
@@ -2735,7 +2834,8 @@
           conversationId: convScope || undefined,
         }),
       });
-      if (Array.isArray(res.runs)) {
+      if (Array.isArray(res.runs) && convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       } else {
         await fetchRuns({ force: true });
@@ -2757,7 +2857,12 @@
         body: JSON.stringify(convScope ? { conversationId: convScope } : {}),
       });
       state.raw.cache.clear();
-      applyRunsSnapshot(res);
+      if (convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
+        applyRunsSnapshot(res);
+      } else {
+        await fetchRuns({ force: true });
+      }
       const scopeSuffix = convScope ? " in this chat" : "";
       toast(`Cleared ${res.removed ?? 0} finished run${res.removed === 1 ? "" : "s"}${scopeSuffix}`);
     } catch (err) {
@@ -2766,79 +2871,95 @@
   }
 
   async function handleFollowUpSubmit() {
-    const runId = state.selectedRunId;
-    if (!runId) return;
+    const targetRunId = state.selectedRunId;
+    if (!targetRunId) return;
     const isActive = Boolean(state.detailRun && ACTIVE_STATUSES.has(state.detailRun.status));
     if (isActive) {
       return handleSteerSubmit();
     }
-    const promptEl = $("followup-prompt");
+    if (pendingFollowUpRuns.has(targetRunId)) return;
+    const inputEl = $("followup-prompt");
     const btn = $("btn-followup-send");
-    const prompt = promptEl.value.trim();
-    if (!prompt) {
+    const submittedText = inputEl.value.trim();
+    if (!submittedText) {
       toast("Enter a follow-up prompt");
       return;
     }
 
     const mode = $("followup-mode").value;
     const effort = $("followup-effort").value;
+    pendingFollowUpRuns.add(targetRunId);
     btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/followup`, {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(targetRunId)}/followup`, {
         method: "POST",
         body: JSON.stringify({
-          prompt,
+          prompt: submittedText,
           mode: mode || undefined,
           effort: effort || undefined,
           caller: "panel",
         }),
       });
-      promptEl.value = "";
+      if (state.selectedRunId === targetRunId && inputEl.value.trim() === submittedText) {
+        inputEl.value = "";
+      }
       toast(`Follow-up started: ${res.run?.runId || "ok"}`);
       await fetchRuns({ force: true });
       scheduleNextPoll();
-      if (state.view === "detail" && state.selectedRunId === runId) {
+      if (state.view === "detail" && state.selectedRunId === targetRunId) {
         if (res.run?.runId) {
           await openRunDetail(res.run.runId);
         } else {
-          await fetchRunDetail(runId, { forceRender: true });
+          await fetchRunDetail(targetRunId, { forceRender: true });
         }
       }
     } catch (err) {
       toast(`Follow-up failed: ${err.message}`);
-      btn.disabled = false;
+    } finally {
+      pendingFollowUpRuns.delete(targetRunId);
+      if (state.view === "detail" && state.selectedRunId === targetRunId && state.detailRun) {
+        const stillActive = ACTIVE_STATUSES.has(state.detailRun.status);
+        btn.disabled = stillActive
+          ? pendingSteerRuns.has(targetRunId)
+          : !state.detailRun.sessionId;
+      }
     }
   }
 
   async function handleSteerSubmit() {
-    const runId = state.selectedRunId;
-    if (!runId) return;
-    const promptEl = $("followup-prompt");
+    const targetRunId = state.selectedRunId;
+    if (!targetRunId) return;
+    if (pendingSteerRuns.has(targetRunId)) return;
+    const inputEl = $("followup-prompt");
     const btn = $("btn-followup-send");
     const intEl = $("steer-interrupt");
-    const message = promptEl.value.trim();
-    if (!message) {
+    const submittedText = inputEl.value.trim();
+    if (!submittedText) {
       toast("Enter a steering message");
-      promptEl.focus();
+      inputEl.focus();
       return;
     }
 
     const mode = intEl?.checked ? "interrupt" : "steer";
     const convScope = activeConversationScope();
+    pendingSteerRuns.add(targetRunId);
     btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/steer`, {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(targetRunId)}/steer`, {
         method: "POST",
         body: JSON.stringify({
-          message,
+          message: submittedText,
           mode,
           sender: "panel",
           conversationId: convScope || undefined,
         }),
       });
-      promptEl.value = "";
-      if (intEl) intEl.checked = false;
-      if (Array.isArray(res.runs)) {
+      if (state.selectedRunId === targetRunId && inputEl.value.trim() === submittedText) {
+        inputEl.value = "";
+        if (intEl) intEl.checked = false;
+      }
+      if (Array.isArray(res.runs) && convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       }
       toast(
@@ -2846,53 +2967,70 @@
           ? `Steer delivered live (${res.deliveryMethod || "live"})`
           : "Steer queued in run inbox",
       );
-      if (state.view === "detail" && state.selectedRunId === runId) {
-        await fetchRunDetail(runId, { forceRender: true });
+      if (state.view === "detail" && state.selectedRunId === targetRunId) {
+        await fetchRunDetail(targetRunId, { forceRender: true });
       }
     } catch (err) {
       toast(`Steer failed: ${err.message}`);
     } finally {
-      btn.disabled = false;
+      pendingSteerRuns.delete(targetRunId);
+      if (state.view === "detail" && state.selectedRunId === targetRunId && state.detailRun) {
+        const stillActive = ACTIVE_STATUSES.has(state.detailRun.status);
+        btn.disabled = stillActive
+          ? false
+          : !state.detailRun.sessionId || pendingFollowUpRuns.has(targetRunId);
+      }
     }
   }
 
   async function handleAnswerQuestion() {
-    const runId = state.selectedRunId;
-    if (!runId) return;
+    const targetRunId = state.selectedRunId;
+    if (!targetRunId) return;
+    if (pendingAnswerRuns.has(targetRunId)) return;
     const inputEl = $("question-answer-input");
     const btnEl = $("btn-answer-question");
-    const answer = String(inputEl?.value || "").trim();
-    if (!answer) {
+    const submittedText = String(inputEl?.value || "").trim();
+    if (!submittedText) {
       toast("Enter an answer first");
       inputEl?.focus();
       return;
     }
     const questionId = state.detailRun?.pendingQuestion?.id || undefined;
     const convScope = activeConversationScope();
+    pendingAnswerRuns.add(targetRunId);
     if (btnEl) btnEl.disabled = true;
     if (inputEl) inputEl.disabled = true;
     try {
-      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/answer`, {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(targetRunId)}/answer`, {
         method: "POST",
         body: JSON.stringify({
-          answer,
+          answer: submittedText,
           questionId,
           conversationId: convScope || undefined,
         }),
       });
-      if (inputEl) inputEl.value = "";
-      state.renderedQuestionKey = "";
-      if (Array.isArray(res.runs)) {
+      if (inputEl && state.selectedRunId === targetRunId && inputEl.value.trim() === submittedText) {
+        inputEl.value = "";
+      }
+      if (state.selectedRunId === targetRunId) {
+        state.renderedQuestionKey = "";
+      }
+      if (Array.isArray(res.runs) && convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       }
       toast("Answer sent to subagent");
-      if (state.view === "detail" && state.selectedRunId === runId) {
-        await fetchRunDetail(runId, { forceRender: true });
+      if (state.view === "detail" && state.selectedRunId === targetRunId) {
+        await fetchRunDetail(targetRunId, { forceRender: true });
       }
     } catch (err) {
       toast(`Answer failed: ${err.message}`);
-      if (btnEl) btnEl.disabled = false;
-      if (inputEl) inputEl.disabled = false;
+    } finally {
+      pendingAnswerRuns.delete(targetRunId);
+      if (state.view === "detail" && state.selectedRunId === targetRunId) {
+        if (btnEl) btnEl.disabled = false;
+        if (inputEl) inputEl.disabled = false;
+      }
     }
   }
 
@@ -2908,7 +3046,8 @@
           conversationId: convScope || undefined,
         }),
       });
-      if (Array.isArray(res.runs)) {
+      if (Array.isArray(res.runs) && convScope === activeConversationScope()) {
+        state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       }
       toast(res.alreadyCleaned ? "Worktree already cleaned" : "Managed worktree cleaned");
@@ -3012,7 +3151,11 @@
   async function runPollTick({ force = false } = {}) {
     if (document.hidden) return;
     await fetchRuns({ force });
-    if (state.view === "detail" && state.selectedRunId && ACTIVE_STATUSES.has(state.detailRun?.status)) {
+    if (
+      state.view === "detail" &&
+      state.selectedRunId &&
+      (ACTIVE_STATUSES.has(state.detailRun?.status) || !state.runsById.has(state.selectedRunId))
+    ) {
       await fetchRunDetail(state.selectedRunId);
     }
     scheduleNextPoll();
@@ -3028,7 +3171,7 @@
   });
 
   window.addEventListener("focus", () => {
-    if (!document.hidden && !runsPollInFlight) {
+    if (!document.hidden && runsInFlightCount === 0) {
       clearPollTimer();
       void runPollTick();
     }
@@ -3267,7 +3410,7 @@
   $("graph-root-select").addEventListener("change", (e) => {
     stopReplayPlayback();
     state.graph.selectedRootId = e.target.value || "all";
-    state.graph.replayIdx = null;
+    setReplayStep(null);
     renderGraph();
   });
 
@@ -3295,14 +3438,14 @@
     if (total === 0) return;
     stopReplayPlayback();
     const cur = state.graph.replayIdx === null ? total - 1 : state.graph.replayIdx;
-    state.graph.replayIdx = Math.max(0, Math.min(total - 1, cur + delta));
+    setReplayStep(cur + delta);
     renderGraph();
   }
 
   $("replay-start").addEventListener("click", () => {
     if (state.graph.steps.length === 0) return;
     stopReplayPlayback();
-    state.graph.replayIdx = 0;
+    setReplayStep(0);
     renderGraph();
   });
 
@@ -3311,7 +3454,7 @@
 
   $("replay-live").addEventListener("click", () => {
     stopReplayPlayback();
-    state.graph.replayIdx = null;
+    setReplayStep(null);
     renderGraph();
   });
 
@@ -3320,7 +3463,7 @@
     if (total === 0) return;
     const rawVal = Number.parseInt(e.target.value, 10);
     const nextIdx = Number.isFinite(rawVal) ? Math.max(0, Math.min(total - 1, rawVal)) : 0;
-    state.graph.replayIdx = nextIdx;
+    setReplayStep(nextIdx);
     stopReplayPlayback();
     renderGraph();
   });
@@ -3333,18 +3476,18 @@
       return;
     }
     if (state.graph.replayIdx === null || state.graph.replayIdx >= total - 1) {
-      state.graph.replayIdx = 0;
+      setReplayStep(0);
       renderGraph();
     }
     state.graph.playing = true;
     updateReplayButtons();
     state.graph.timer = setInterval(() => {
       const len = state.graph.steps.length;
-      if (len === 0 || state.graph.replayIdx >= len - 1) {
+      if (len === 0 || state.graph.replayIdx === null || state.graph.replayIdx >= len - 1) {
         stopReplayPlayback();
         return;
       }
-      state.graph.replayIdx += 1;
+      setReplayStep(state.graph.replayIdx + 1);
       renderGraph();
     }, 850);
   }

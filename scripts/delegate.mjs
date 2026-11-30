@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { getSwarmRoot } from "../lib/paths.mjs";
+import { getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
 import {
   VALID_AGENTS,
   VALID_EFFORTS,
@@ -18,6 +18,7 @@ import {
   buildTreeMarkdown,
   clearFinishedRunsDetailed,
   disableRunTimeout,
+  findActiveRunsUsingWorktree,
   isPidAlive,
   isValidConversationId,
   isValidRunId,
@@ -353,24 +354,34 @@ function parseCliArgs(argv) {
           opts.conversationId = value.trim();
           break;
         case "--older-than-hours": {
-          const parsed = Number.parseFloat(value);
-          if (!Number.isFinite(parsed) || parsed < 0) {
+          const trimmed = String(value).trim();
+          const parsed = Number(trimmed);
+          if (!trimmed || !Number.isFinite(parsed) || parsed < 0) {
             throw new Error(`Invalid --older-than-hours value: ${value}`);
           }
           opts.olderThanHours = parsed;
           break;
         }
         case "--keep-latest": {
-          const parsed = Number.parseInt(value, 10);
-          if (!Number.isInteger(parsed) || parsed < 0) {
+          const trimmed = String(value).trim();
+          if (!/^\d+$/.test(trimmed)) {
+            throw new Error(`Invalid --keep-latest value: ${value}`);
+          }
+          const parsed = Number.parseInt(trimmed, 10);
+          if (!Number.isSafeInteger(parsed) || parsed < 0) {
             throw new Error(`Invalid --keep-latest value: ${value}`);
           }
           opts.keepLatest = parsed;
           break;
         }
-        case "--run-id":
-          opts.targetRunIds.push(value);
+        case "--run-id": {
+          const trimmed = String(value || "").trim();
+          if (!isValidRunId(trimmed)) {
+            throw new Error(`Invalid --run-id value: ${value}`);
+          }
+          opts.targetRunIds.push(trimmed);
           break;
+        }
         case "--caller":
           opts.caller = value;
           break;
@@ -731,6 +742,14 @@ async function main() {
         "--this-chat requires ANTIGRAVITY_CONVERSATION_ID or EXTERNAL_SWARM_CONVERSATION_ID to be set.",
       );
     }
+    if (scopeConvId && !isValidConversationId(scopeConvId)) {
+      throw new Error(`Invalid conversationId: ${scopeConvId}`);
+    }
+    for (const id of opts.targetRunIds) {
+      if (!isValidRunId(id)) {
+        throw new Error(`Invalid --run-id value: ${id}`);
+      }
+    }
     const olderThanMs =
       opts.olderThanHours !== null ? opts.olderThanHours * 3600 * 1000 : null;
     const res = clearFinishedRunsDetailed({
@@ -789,32 +808,34 @@ async function main() {
   if (opts.action === "kill") {
     const res = killRun(opts.killRunId, { cascade: opts.cascade });
     if (process.platform !== "win32" && res.ok) {
-      const targetIds =
-        Array.isArray(res.killedIds) && res.killedIds.length > 0
-          ? res.killedIds
-          : [opts.killRunId];
-      const pids = targetIds
-        .map((id) => readRun(id, { reconcileStale: false })?.pid)
-        .filter((pid) => Number.isInteger(pid) && pid > 0);
-      const start = Date.now();
-      let escalated = false;
-      while (pids.some((pid) => isPidAlive(pid)) && Date.now() - start < 2000) {
-        if (!escalated && Date.now() - start >= 1500) {
-          escalated = true;
-          for (const pid of pids) {
-            if (!isPidAlive(pid)) continue;
-            try {
-              process.kill(-pid, "SIGKILL");
-            } catch {
+      const pids = [
+        ...new Set(
+          (Array.isArray(res.signaledPids) ? res.signaledPids : []).filter(
+            (pid) => Number.isInteger(pid) && pid > 0,
+          ),
+        ),
+      ];
+      if (pids.length > 0) {
+        const start = Date.now();
+        let escalated = false;
+        while (pids.some((pid) => isPidAlive(pid)) && Date.now() - start < 2000) {
+          if (!escalated && Date.now() - start >= 1500) {
+            escalated = true;
+            for (const pid of pids) {
+              if (!isPidAlive(pid)) continue;
               try {
-                process.kill(pid, "SIGKILL");
+                process.kill(-pid, "SIGKILL");
               } catch {
-                // ignore already-exited race
+                try {
+                  process.kill(pid, "SIGKILL");
+                } catch {
+                  // ignore already-exited race
+                }
               }
             }
           }
+          await new Promise((r) => setTimeout(r, 50));
         }
-        await new Promise((r) => setTimeout(r, 50));
       }
     }
     if (opts.json) {
@@ -988,6 +1009,28 @@ async function main() {
         console.log(`Worktree for ${run.runId} is already cleaned.`);
       }
       process.exit(0);
+    }
+    const runsDir = getRunsDir();
+    const activeHolders = findActiveRunsUsingWorktree(
+      run.worktree.path,
+      run.worktree.branch || "",
+      { runsDir },
+    );
+    if (Array.isArray(activeHolders) && activeHolders.length > 0) {
+      const activeRunIds = activeHolders.map((r) => r.runId).filter(Boolean);
+      const errMsg = `Cannot clean worktree while active run(s) are using it: ${activeRunIds.join(", ")}`;
+      const payload = {
+        ok: false,
+        error: errMsg,
+        runId: run.runId,
+        activeRunIds,
+      };
+      if (opts.json) {
+        console.log(JSON.stringify(payload, null, 2));
+      } else {
+        console.error(errMsg);
+      }
+      process.exit(1);
     }
     const cleanupRes = cleanupManagedWorktree({
       repoRoot: run.worktree.repoRoot,

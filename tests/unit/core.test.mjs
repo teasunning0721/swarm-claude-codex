@@ -1224,6 +1224,30 @@ test("Regression (F3/F4): delegate.mjs --kill and --kill --cascade terminate tar
   const runsDir = path.join(root, "runs");
   const env = { ...process.env, AGY_SWARM_CONSOLE_DIR: root };
 
+  // On POSIX, a direct child killed externally stays a zombie (isPidAlive === true) until
+  // the parent Node event loop reaps SIGCHLD. Race child exit up to 150ms (vs 60s sleep)
+  // so we allow parent reaping without masking a genuinely surviving sleeper.
+  async function waitChildReaped(proc, maxMs = 150) {
+    if (proc.exitCode !== null || proc.signalCode !== null) return true;
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (reaped) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.removeListener("exit", onExit);
+        resolve(reaped);
+      };
+      const onExit = () => finish(true);
+      const timer = setTimeout(
+        () => finish(proc.exitCode !== null || proc.signalCode !== null),
+        maxMs,
+      );
+      timer.unref();
+      proc.once("exit", onExit);
+    });
+  }
+
   // 1) Single --kill
   const singleProc = spawnSleepSubprocess();
   t.after(() => {
@@ -1244,12 +1268,22 @@ test("Regression (F3/F4): delegate.mjs --kill and --kill --cascade terminate tar
     cli.stdout.on("data", (d) => (stdout += d));
     cli.stderr.on("data", (d) => (stderr += d));
     cli.on("close", (code) => {
-      const aliveImmediately = store.isPidAlive(singleProc.pid);
-      resolve({ code, stdout, stderr, aliveImmediately });
+      resolve({ code, stdout, stderr });
     });
   });
   assert.equal(singleExit.code, 0, singleExit.stderr);
-  assert.equal(singleExit.aliveImmediately, false, "Target PID must be dead immediately upon CLI exit");
+  const singleReaped = await waitChildReaped(singleProc, 150);
+  assert.equal(
+    singleReaped && (singleProc.exitCode !== null || singleProc.signalCode !== null),
+    true,
+    "Target child must exit immediately upon CLI exit (not keep sleeping)",
+  );
+  assert.notEqual(singleProc.exitCode, 0, "Target child must be terminated rather than exiting cleanly");
+  assert.equal(
+    store.isPidAlive(singleProc.pid),
+    false,
+    "Target PID must be dead immediately upon CLI exit",
+  );
 
   // 2) Cascade --kill --cascade
   const pProc = spawnSleepSubprocess();
@@ -1284,18 +1318,36 @@ test("Regression (F3/F4): delegate.mjs --kill and --kill --cascade terminate tar
     cli.stdout.on("data", (d) => (stdout += d));
     cli.stderr.on("data", (d) => (stderr += d));
     cli.on("close", (code) => {
-      resolve({
-        code,
-        stdout,
-        stderr,
-        pAliveImmediately: store.isPidAlive(pProc.pid),
-        cAliveImmediately: store.isPidAlive(cProc.pid),
-      });
+      resolve({ code, stdout, stderr });
     });
   });
   assert.equal(cascadeExit.code, 0, cascadeExit.stderr);
-  assert.equal(cascadeExit.cAliveImmediately, false, "Child PID must be dead immediately upon CLI exit");
-  assert.equal(cascadeExit.pAliveImmediately, false, "Parent PID must be dead immediately upon CLI exit");
+  const [pReaped, cReaped] = await Promise.all([
+    waitChildReaped(pProc, 150),
+    waitChildReaped(cProc, 150),
+  ]);
+  assert.equal(
+    cReaped && (cProc.exitCode !== null || cProc.signalCode !== null),
+    true,
+    "Child process must exit immediately upon cascade CLI exit",
+  );
+  assert.notEqual(cProc.exitCode, 0, "Child process must be terminated rather than exiting cleanly");
+  assert.equal(
+    pReaped && (pProc.exitCode !== null || pProc.signalCode !== null),
+    true,
+    "Parent process must exit immediately upon cascade CLI exit",
+  );
+  assert.notEqual(pProc.exitCode, 0, "Parent process must be terminated rather than exiting cleanly");
+  assert.equal(
+    store.isPidAlive(cProc.pid),
+    false,
+    "Child PID must be dead immediately upon CLI exit",
+  );
+  assert.equal(
+    store.isPidAlive(pProc.pid),
+    false,
+    "Parent PID must be dead immediately upon CLI exit",
+  );
 });
 
 test("Regression (F4a): createStreamParser decodes split multi-byte UTF-8 Buffer chunks intact", () => {
@@ -1984,19 +2036,29 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(unlimitedRes.timeoutSec, null);
   assert.equal(unlimitedRes.meta.noTimeout, true);
 
-  // 3b) Mid-run disableRunTimeout prevents killing a run with explicit 0.35s timeout
+  async function waitForRunPid(runId, timeoutMs = 1000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const meta = store.readRun(runId, { reconcileStale: false, runsDir });
+      if (meta?.pid) return meta;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return store.readRun(runId, { reconcileStale: false, runsDir });
+  }
+
+  // 3b) Mid-run disableRunTimeout prevents killing a run with explicit 1.5s timeout
   const handleExplicit = await spawnRun({
     agent: "claude",
     cwd: workDir,
     prompt: "disable mid-run",
-    timeoutSec: 0.35,
+    timeoutSec: 1.5,
     wait: false,
     injectMcp: false,
-    env: { ...runEnv, MOCK_SLEEP_MS: "750" },
+    env: { ...runEnv, MOCK_SLEEP_MS: "2200" },
     runsDir,
     swarmRoot,
   });
-  await new Promise((r) => setTimeout(r, 80));
+  await waitForRunPid(handleExplicit.runId, 1000);
   const disRes = store.disableRunTimeout(handleExplicit.runId, { runsDir });
   assert.equal(disRes.ok, true);
   assert.equal(disRes.run.noTimeout, true);
@@ -2006,18 +2068,18 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(resExplicit.meta.status, "done");
 
   // 3c) Mid-run global autoTimeoutEnabled=false prevents killing a run using default timeout
-  store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 0.35 }, { swarmRoot, env: runEnv });
+  store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 1.5 }, { swarmRoot, env: runEnv });
   const handleGlobal = await spawnRun({
     agent: "claude",
     cwd: workDir,
     prompt: "disable globally mid-run",
     wait: false,
     injectMcp: false,
-    env: { ...runEnv, MOCK_SLEEP_MS: "750" },
+    env: { ...runEnv, MOCK_SLEEP_MS: "2200" },
     runsDir,
     swarmRoot,
   });
-  await new Promise((r) => setTimeout(r, 80));
+  await waitForRunPid(handleGlobal.runId, 1000);
   store.updateSettings({ autoTimeoutEnabled: false }, { swarmRoot, env: runEnv });
   const resGlobal = await handleGlobal.promise;
   assert.equal(resGlobal.ok, true, resGlobal.stderrTail);

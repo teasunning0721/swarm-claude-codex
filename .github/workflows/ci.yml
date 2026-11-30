@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - name: Checkout repository
@@ -81,5 +81,4 @@ jobs:
         run: node tests/e2e/run.mjs --tier 2 --filter "T2-A[1-68]-"
 
       - name: Run Sidecar API and v2.1 UI integration tests
-        if: steps.browser.outputs.available == 'true'
         run: node --test tests/integration/sidecar-api.test.mjs tests/integration/v21-ui.test.mjs

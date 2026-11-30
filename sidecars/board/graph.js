@@ -217,7 +217,7 @@
     fitWidth = 0,
     onSelectRun,
   }) {
-    if (!svgEl) return { steps: [], width: 320, height: 180, activeStep: null };
+    if (!svgEl) return { steps: [], width: 320, height: 180, activeStep: null, clampedIdx: null };
 
     const targetRoots = selectRoots(treeRoots, selectedRootId);
     const steps = buildTimelineSteps(targetRoots);
@@ -226,13 +226,19 @@
       svgEl.innerHTML = "";
       svgEl.setAttribute("viewBox", "0 0 320 120");
       svgEl.style.width = "100%";
-      return { steps, width: 320, height: 120, activeStep: null };
+      return { steps, width: 320, height: 120, activeStep: null, clampedIdx: null };
     }
 
     const layout = layoutTreeGraph(targetRoots);
-    const isLive = replayIdx === null || replayIdx === undefined || steps.length === 0;
-    const clampedIdx = isLive ? steps.length - 1 : Math.max(0, Math.min(replayIdx, steps.length - 1));
-    const activeStep = !isLive && steps.length > 0 ? steps[clampedIdx] : null;
+    const hasExplicitIdx =
+      replayIdx !== null &&
+      replayIdx !== undefined &&
+      Number.isFinite(Number(replayIdx));
+    const isLive = !hasExplicitIdx || steps.length === 0;
+    const clampedIdx = isLive
+      ? null
+      : Math.max(0, Math.min(Math.trunc(Number(replayIdx)), steps.length - 1));
+    const activeStep = clampedIdx !== null ? steps[clampedIdx] : null;
 
     const visibleIds = new Set();
     const finishedIds = new Set();
@@ -364,10 +370,12 @@
       width: layout.width,
       height: layout.height,
       activeStep,
+      clampedIdx,
     };
   }
 
   window.ExternalSwarmGraph = {
+    selectRoots,
     buildTimelineSteps,
     layoutTreeGraph,
     renderSvgGraph,
