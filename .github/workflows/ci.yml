@@ -57,7 +57,7 @@ jobs:
           let ok = false;
           if (bin) {
             try {
-              const cdp = await launchCdp({ timeoutMs: 10000 });
+              const cdp = await launchCdp({ timeoutMs: 20000 });
               await cdp.close();
               ok = true;
             } catch (err) {

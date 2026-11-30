@@ -131,7 +131,44 @@ function printUsage() {
     "  --json                    Emit structured JSON result to stdout",
     "  -h, --help                Show this help message",
   ];
-  console.error(usage.join("\n"));
+  return writeErr(usage.join("\n"));
+}
+
+function writeStreamFull(stream, text) {
+  const payload = String(text ?? "");
+  if (!payload || !stream || stream.destroyed || stream.writableEnded) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.removeListener("error", done);
+      stream.removeListener("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 15000);
+    if (typeof timer.unref === "function") timer.unref();
+    stream.once("error", done);
+    stream.once("close", done);
+    try {
+      stream.write(payload, done);
+    } catch {
+      done();
+    }
+  });
+}
+
+function writeOut(text) {
+  const str = String(text ?? "");
+  return writeStreamFull(process.stdout, str.endsWith("\n") ? str : `${str}\n`);
+}
+
+function writeErr(text) {
+  const str = String(text ?? "");
+  return writeStreamFull(process.stderr, str.endsWith("\n") ? str : `${str}\n`);
 }
 
 async function readStdinText() {
@@ -597,24 +634,25 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-function printTreeNodes(nodes, indent = 0) {
+function formatTreeNodes(nodes, indent = 0, out = []) {
   const prefix = indent > 0 ? `${"  ".repeat(indent)}└─ ` : "";
   for (const node of nodes) {
     const r = node.run;
-    console.log(
+    out.push(
       `${prefix}${r.runId} [${r.agent}:${r.status}] depth=${r.depth ?? 0} ${r.title}`,
     );
     if (Array.isArray(node.children) && node.children.length > 0) {
-      printTreeNodes(node.children, indent + 1);
+      formatTreeNodes(node.children, indent + 1, out);
     }
   }
+  return out;
 }
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
 
   if (opts.action === "help") {
-    printUsage();
+    await printUsage();
     process.exit(0);
   }
 
@@ -645,31 +683,28 @@ async function main() {
         })
       : readSettings();
     if (opts.json) {
-      console.log(JSON.stringify({ ok: true, settings }, null, 2));
+      await writeOut(JSON.stringify({ ok: true, settings }, null, 2));
     } else {
       const modeText = settings.autoTimeoutEnabled
         ? `ON (${settings.defaultTimeoutSec}s)`
         : "OFF (unlimited)";
-      console.log(`External Swarm auto-timeout: ${modeText}`);
-      console.log(`Default timeout: ${settings.defaultTimeoutSec}s`);
-      console.log(`Claude default context: ${settings.claudeContextWindow}`);
-      console.log(
+      const lines = [
+        `External Swarm auto-timeout: ${modeText}`,
+        `Default timeout: ${settings.defaultTimeoutSec}s`,
+        `Claude default context: ${settings.claudeContextWindow}`,
         `Codex/GPT default context: ${settings.codexContextWindow || "default"} (auto-compact: ${settings.codexAutoCompactTokens || "default"})`,
-      );
-      console.log(`Default full access: ${settings.defaultFullAccess ? "ON" : "OFF"}`);
-      console.log(
+        `Default full access: ${settings.defaultFullAccess ? "ON" : "OFF"}`,
         `Browser & official plugins: ${settings.enableOfficialPlugins ? "ON" : "OFF"} (Claude --chrome: ${settings.claudeChromeEnabled ? "ON" : "OFF"})`,
-      );
-      console.log(
         `Auto-archive Codex sessions: ${settings.autoArchiveSessions ? "ON" : "OFF"}`,
-      );
-      console.log(`Settings file: ${settings.settingsPath}`);
+        `Settings file: ${settings.settingsPath}`,
+      ];
       const activeEnv = Object.fromEntries(
         Object.entries(settings.envOverrides || {}).filter(([, v]) => v !== null),
       );
       if (Object.keys(activeEnv).length > 0) {
-        console.log(`Active env overrides: ${JSON.stringify(activeEnv)}`);
+        lines.push(`Active env overrides: ${JSON.stringify(activeEnv)}`);
       }
+      await writeOut(lines.join("\n"));
     }
     process.exit(0);
   }
@@ -677,13 +712,13 @@ async function main() {
   if (opts.action === "archive-finished") {
     const res = await archiveExternalSwarmCodexThreads({ cwd: opts.cwd });
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      await writeOut(JSON.stringify(res, null, 2));
     } else if (res.ok) {
-      console.log(
+      await writeOut(
         `Archived ${res.archivedCount} completed External Swarm Codex thread${res.archivedCount === 1 ? "" : "s"}.`,
       );
     } else {
-      console.error(`Failed to archive External Swarm Codex threads: ${res.reason || "unknown error"}`);
+      await writeErr(`Failed to archive External Swarm Codex threads: ${res.reason || "unknown error"}`);
     }
     process.exit(res.ok ? 0 : 1);
   }
@@ -691,11 +726,11 @@ async function main() {
   if (opts.action === "disable-timeout") {
     const res = disableRunTimeout(opts.disableTimeoutRunId);
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      await writeOut(JSON.stringify(res, null, 2));
     } else if (res.ok) {
-      console.log(`${opts.disableTimeoutRunId}: ${res.reason}`);
+      await writeOut(`${opts.disableTimeoutRunId}: ${res.reason}`);
     } else {
-      console.error(`Failed to disable timeout for ${opts.disableTimeoutRunId}: ${res.reason}`);
+      await writeErr(`Failed to disable timeout for ${opts.disableTimeoutRunId}: ${res.reason}`);
     }
     process.exit(res.ok ? 0 : 1);
   }
@@ -712,17 +747,18 @@ async function main() {
         : "");
     const treeData = listRunsTree({ conversationId: scopeConvId });
     if (opts.json) {
-      console.log(JSON.stringify({ ...treeData, conversationId: scopeConvId || null }, null, 2));
+      await writeOut(JSON.stringify({ ...treeData, conversationId: scopeConvId || null }, null, 2));
     } else {
       const s = treeData.summary;
-      console.log(
+      const lines = [
         `Runs${scopeConvId ? ` (chat=${scopeConvId})` : ""}: total=${s.total} running=${s.running} done=${s.done} stopped=${s.stopped ?? 0} failed=${s.failed}`,
-      );
+      ];
       if (treeData.tree.length === 0) {
-        console.log("(no runs)");
+        lines.push("(no runs)");
       } else {
-        printTreeNodes(treeData.tree);
+        formatTreeNodes(treeData.tree, 0, lines);
       }
+      await writeOut(lines.join("\n"));
     }
     process.exit(0);
   }
@@ -763,9 +799,9 @@ async function main() {
       conversationId: scopeConvId || null,
     };
     if (opts.json) {
-      console.log(JSON.stringify(out, null, 2));
+      await writeOut(JSON.stringify(out, null, 2));
     } else {
-      console.log(
+      await writeOut(
         `Cleared ${out.removed} finished run${out.removed === 1 ? "" : "s"}${scopeConvId ? ` in chat ${scopeConvId}` : ""} (skippedActive=${out.skippedActive}, remaining=${out.remaining}).`,
       );
     }
@@ -776,31 +812,32 @@ async function main() {
     const run = readRun(opts.statusRunId, { reconcileStale: true });
     if (!run) {
       if (opts.json) {
-        console.log(
+        await writeOut(
           JSON.stringify({ ok: false, error: "Run not found", runId: opts.statusRunId }, null, 2),
         );
       } else {
-        console.error(`Run not found: ${opts.statusRunId}`);
+        await writeErr(`Run not found: ${opts.statusRunId}`);
       }
       process.exit(1);
     }
     const events = readRunEvents(opts.statusRunId, { maxEvents: 50 });
     if (opts.json) {
-      console.log(JSON.stringify({ ok: true, run, events }, null, 2));
+      await writeOut(JSON.stringify({ ok: true, run, events }, null, 2));
     } else {
-      console.log(
+      const lines = [
         `${run.runId} [${run.agent}:${run.status}] mode=${run.mode} depth=${run.depth ?? 0}`,
-      );
-      console.log(`Title: ${run.title}`);
-      if (run.parentRunId) console.log(`Parent: ${run.parentRunId} (root: ${run.rootRunId})`);
-      if (run.sessionId) console.log(`Session: ${run.sessionId}`);
-      if (run.lastEvent) console.log(`Last: ${run.lastEvent}`);
+        `Title: ${run.title}`,
+      ];
+      if (run.parentRunId) lines.push(`Parent: ${run.parentRunId} (root: ${run.rootRunId})`);
+      if (run.sessionId) lines.push(`Session: ${run.sessionId}`);
+      if (run.lastEvent) lines.push(`Last: ${run.lastEvent}`);
       if (events.length > 0) {
-        console.log(`--- Recent Events (${events.length}) ---`);
+        lines.push(`--- Recent Events (${events.length}) ---`);
         for (const ev of events.slice(-10)) {
-          console.log(`[${ev.label || ev.kind}] ${ev.text}`);
+          lines.push(`[${ev.label || ev.kind}] ${ev.text}`);
         }
       }
+      await writeOut(lines.join("\n"));
     }
     process.exit(0);
   }
@@ -839,13 +876,13 @@ async function main() {
       }
     }
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      await writeOut(JSON.stringify(res, null, 2));
     } else if (res.ok) {
-      console.log(
+      await writeOut(
         `Killed ${opts.killRunId}: ${res.reason} (affected: ${(res.killedIds || [opts.killRunId]).join(", ")})`,
       );
     } else {
-      console.error(`Failed to kill ${opts.killRunId}: ${res.reason}`);
+      await writeErr(`Failed to kill ${opts.killRunId}: ${res.reason}`);
     }
     process.exit(res.ok ? 0 : 1);
   }
@@ -876,17 +913,18 @@ async function main() {
       ...(res?.reason ? { reason: res.reason } : {}),
     };
     if (opts.json) {
-      console.log(JSON.stringify(out, null, 2));
+      await writeOut(JSON.stringify(out, null, 2));
     } else {
       const completedIds = out.completed.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
       const pendingIds = out.pending.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
       const needsInputIds = out.needsInput.map((r) => (typeof r === "string" ? r : r?.runId)).filter(Boolean);
-      console.log(
+      const lines = [
         `Wait (${out.mode}): timedOut=${out.timedOut} completed=${completedIds.length} needsInput=${needsInputIds.length} pending=${pendingIds.length}`,
-      );
-      if (completedIds.length > 0) console.log(`Completed: ${completedIds.join(", ")}`);
-      if (needsInputIds.length > 0) console.log(`Needs input: ${needsInputIds.join(", ")}`);
-      if (pendingIds.length > 0) console.log(`Pending: ${pendingIds.join(", ")}`);
+      ];
+      if (completedIds.length > 0) lines.push(`Completed: ${completedIds.join(", ")}`);
+      if (needsInputIds.length > 0) lines.push(`Needs input: ${needsInputIds.join(", ")}`);
+      if (pendingIds.length > 0) lines.push(`Pending: ${pendingIds.join(", ")}`);
+      await writeOut(lines.join("\n"));
     }
     process.exit(out.ok && !out.timedOut ? 0 : 1);
   }
@@ -908,11 +946,11 @@ async function main() {
       answeredBy: "cli",
     });
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      await writeOut(JSON.stringify(res, null, 2));
     } else if (res?.ok) {
-      console.log(`Answered ${opts.answerRunId}${res.question?.id ? ` (${res.question.id})` : ""}.`);
+      await writeOut(`Answered ${opts.answerRunId}${res.question?.id ? ` (${res.question.id})` : ""}.`);
     } else {
-      console.error(`Failed to answer ${opts.answerRunId}: ${res?.reason || "unknown error"}`);
+      await writeErr(`Failed to answer ${opts.answerRunId}: ${res?.reason || "unknown error"}`);
     }
     process.exit(res?.ok ? 0 : 1);
   }
@@ -938,14 +976,14 @@ async function main() {
       mode: opts.steerInterrupt ? "interrupt" : "steer",
     });
     if (opts.json) {
-      console.log(JSON.stringify(res, null, 2));
+      await writeOut(JSON.stringify(res, null, 2));
     } else if (res?.ok) {
       const stateText = res.delivered
         ? `delivered live via ${res.deliveryMethod || "live-channel"}`
         : `queued (${res.deliveryMethod || "inbox-only"})`;
-      console.log(`Steered ${opts.steerRunId}: ${stateText}.`);
+      await writeOut(`Steered ${opts.steerRunId}: ${stateText}.`);
     } else {
-      console.error(`Failed to steer ${opts.steerRunId}: ${res?.reason || "unknown error"}`);
+      await writeErr(`Failed to steer ${opts.steerRunId}: ${res?.reason || "unknown error"}`);
     }
     process.exit(res?.ok ? 0 : 1);
   }
@@ -958,9 +996,9 @@ async function main() {
     if (!run) {
       const payload = { ok: false, error: "Run not found", runId: opts.cleanupWorktreeRunId };
       if (opts.json) {
-        console.log(JSON.stringify(payload, null, 2));
+        await writeOut(JSON.stringify(payload, null, 2));
       } else {
-        console.error(`Run not found: ${opts.cleanupWorktreeRunId}`);
+        await writeErr(`Run not found: ${opts.cleanupWorktreeRunId}`);
       }
       process.exit(1);
     }
@@ -971,9 +1009,9 @@ async function main() {
         runId: run.runId,
       };
       if (opts.json) {
-        console.log(JSON.stringify(payload, null, 2));
+        await writeOut(JSON.stringify(payload, null, 2));
       } else {
-        console.error(`Run ${run.runId} does not have a managed worktree.`);
+        await writeErr(`Run ${run.runId} does not have a managed worktree.`);
       }
       process.exit(1);
     }
@@ -985,9 +1023,9 @@ async function main() {
         status: run.status,
       };
       if (opts.json) {
-        console.log(JSON.stringify(payload, null, 2));
+        await writeOut(JSON.stringify(payload, null, 2));
       } else {
-        console.error(
+        await writeErr(
           `Cannot clean worktree for ${run.runId}: run is currently ${run.status}.`,
         );
       }
@@ -1004,9 +1042,9 @@ async function main() {
         run,
       };
       if (opts.json) {
-        console.log(JSON.stringify(out, null, 2));
+        await writeOut(JSON.stringify(out, null, 2));
       } else {
-        console.log(`Worktree for ${run.runId} is already cleaned.`);
+        await writeOut(`Worktree for ${run.runId} is already cleaned.`);
       }
       process.exit(0);
     }
@@ -1026,9 +1064,9 @@ async function main() {
         activeRunIds,
       };
       if (opts.json) {
-        console.log(JSON.stringify(payload, null, 2));
+        await writeOut(JSON.stringify(payload, null, 2));
       } else {
-        console.error(errMsg);
+        await writeErr(errMsg);
       }
       process.exit(1);
     }
@@ -1052,13 +1090,13 @@ async function main() {
       run: updatedRun,
     };
     if (opts.json) {
-      console.log(JSON.stringify(out, null, 2));
+      await writeOut(JSON.stringify(out, null, 2));
     } else if (out.ok) {
-      console.log(
+      await writeOut(
         `Cleaned worktree for ${run.runId} (removedWorktree=${Boolean(out.removedWorktree)}, deletedBranch=${Boolean(out.deletedBranch)}).`,
       );
     } else {
-      console.error(
+      await writeErr(
         `Failed to clean worktree for ${run.runId}: ${out.reason || out.error || "unknown error"}`,
       );
     }
@@ -1073,17 +1111,17 @@ async function main() {
     if (!run) {
       const payload = { ok: false, error: "Run not found", runId: opts.exportMdRunId };
       if (opts.json) {
-        console.log(JSON.stringify(payload, null, 2));
+        await writeOut(JSON.stringify(payload, null, 2));
       } else {
-        console.error(`Run not found: ${opts.exportMdRunId}`);
+        await writeErr(`Run not found: ${opts.exportMdRunId}`);
       }
       process.exit(1);
     }
     const markdown = buildTreeMarkdown(opts.exportMdRunId);
     if (opts.json) {
-      console.log(JSON.stringify({ ok: true, runId: opts.exportMdRunId, markdown }, null, 2));
+      await writeOut(JSON.stringify({ ok: true, runId: opts.exportMdRunId, markdown }, null, 2));
     } else {
-      process.stdout.write(markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+      await writeOut(markdown);
     }
     process.exit(0);
   }
@@ -1157,7 +1195,7 @@ async function main() {
   };
 
   if (opts.json) {
-    console.log(JSON.stringify(payload, null, 2));
+    await writeOut(JSON.stringify(payload, null, 2));
   } else {
     const header = [
       `[${payload.agent}:${payload.mode}]`,
@@ -1174,21 +1212,21 @@ async function main() {
     ]
       .filter(Boolean)
       .join(" ");
-    console.log(header);
+    const outLines = [header];
     if (payload.text) {
-      console.log("");
-      console.log(payload.text);
+      outLines.push("", payload.text);
     }
+    await writeOut(outLines.join("\n"));
     if (!payload.ok && payload.stderrTail) {
-      console.error(`\n--- stderr ---\n${payload.stderrTail}`);
+      await writeErr(`\n--- stderr ---\n${payload.stderrTail}`);
     }
   }
 
   process.exit(result.ok ? 0 : (result.exitCode || 1));
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`delegate.mjs error: ${message}`);
+  await writeErr(`delegate.mjs error: ${message}`);
   process.exit(1);
 });

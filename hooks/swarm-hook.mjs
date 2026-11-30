@@ -638,11 +638,24 @@ async function main() {
     output = {};
   }
 
-  try {
-    process.stdout.write(`${JSON.stringify(output)}\n`);
-  } catch {
-    // ignore stdout write failure
-  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdout.removeListener("error", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 2000);
+    if (typeof timer.unref === "function") timer.unref();
+    process.stdout.once("error", done);
+    try {
+      process.stdout.write(`${JSON.stringify(output)}\n`, done);
+    } catch {
+      done();
+    }
+  });
   process.exit(0);
 }
 

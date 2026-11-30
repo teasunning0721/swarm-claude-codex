@@ -2123,3 +2123,55 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(cliReset.status, 0, cliReset.stderr);
   assert.equal(JSON.parse(cliReset.stdout).settings.defaultTimeoutSec, 3600);
 });
+
+test("Regression (POSIX pipe flush): delegate.mjs --list --json and --export-md --json flush >256KB piped stdout without truncation", (t) => {
+  const root = makeTempDir(t, "cli-large-stdout-");
+  const runsDir = path.join(root, "runs");
+  const env = { ...process.env, AGY_SWARM_CONSOLE_DIR: root };
+
+  // Seed runs whose combined serialized JSON exceeds 256KB (well above POSIX 64KB pipe buffer)
+  const bigChunk = "L".repeat(90 * 1024);
+  let lastRunId = "";
+  for (let i = 0; i < 4; i += 1) {
+    const r = store.createRun({
+      agent: "claude",
+      title: `Large Output Run ${i}`,
+      prompt: `${bigChunk}-PROMPT-${i}`,
+      runsDir,
+    });
+    store.updateRun(
+      r.runId,
+      {
+        status: "done",
+        finishedAt: Date.now(),
+        finalOutput: `${"R".repeat(16000)}-FINAL-${i}`,
+      },
+      { runsDir },
+    );
+    lastRunId = r.runId;
+  }
+
+  const listRes = spawnSync(process.execPath, [DELEGATE_SCRIPT, "--list", "--json"], {
+    env,
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.ok(listRes.stdout.length > 256 * 1024, `Expected >256KB stdout, got ${listRes.stdout.length}`);
+  const parsedList = JSON.parse(listRes.stdout);
+  assert.equal(parsedList.runs.length, 4);
+
+  const exportRes = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "--export-md", lastRunId, "--json"],
+    {
+      env,
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+    },
+  );
+  assert.equal(exportRes.status, 0, exportRes.stderr);
+  const parsedExport = JSON.parse(exportRes.stdout);
+  assert.equal(parsedExport.ok, true);
+  assert.match(parsedExport.markdown, /FINAL-3/);
+});

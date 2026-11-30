@@ -1534,12 +1534,14 @@ function main() {
   } catch (err) {
     console.error(`setup.mjs error: ${err instanceof Error ? err.message : String(err)}`);
     printSetupUsage(process.stderr);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (opts.help) {
     printSetupUsage(process.stdout);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   let report;
@@ -1552,7 +1554,8 @@ function main() {
     } else {
       console.error(`setup.mjs error: ${message}`);
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   if (opts.json) {
@@ -1560,7 +1563,7 @@ function main() {
   } else {
     console.log(formatHumanSummary(report));
   }
-  process.exit(report.ok ? 0 : 1);
+  process.exitCode = report.ok ? 0 : 1;
 }
 
 const isMainModule =

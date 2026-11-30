@@ -248,7 +248,7 @@ async function startIsolatedSidecarSafe(sb, extraEnv = {}) {
 }
 
 async function openCdpPage(sb, _browserBin, url) {
-  const cdp = await launchCdp({ url, width: 900, height: 720, timeoutMs: 12000 });
+  const cdp = await launchCdp({ url, width: 900, height: 720, timeoutMs: 25000 });
   sb.onCleanup(() => cdp.close());
   return {
     evaluate: cdp.evaluate,

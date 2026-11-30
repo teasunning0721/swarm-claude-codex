@@ -78,7 +78,7 @@ async function resolveDevToolsEndpoint(userDataDir, stderrRef, timeoutMs) {
   throw new Error(`Browser DevTools endpoint not ready within ${timeoutMs}ms. stderr=${stderrRef.text}`);
 }
 
-export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 15000 } = {}) {
+export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 25000 } = {}) {
   if (typeof WebSocket !== "function") {
     throw new Error("Global WebSocket API is not available in this Node.js runtime (requires Node >= 22)");
   }
@@ -202,7 +202,7 @@ export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 1
       }
     });
 
-    function send(method, params = {}, cmdTimeoutMs = 10000) {
+    function send(method, params = {}, cmdTimeoutMs = 20000) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -260,10 +260,10 @@ export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 1
     }
 
     async function navigate(targetUrl) {
-      const loaded = once("Page.loadEventFired", 8000);
-      await send("Page.navigate", { url: targetUrl });
+      const loaded = once("Page.loadEventFired", 15000);
+      await send("Page.navigate", { url: targetUrl }, 20000);
       await loaded;
-      await waitForFunction(() => document.readyState === "complete", 6000);
+      await waitForFunction(() => document.readyState === "complete", 15000);
     }
 
     async function waitForFunction(fnOrExpr, waitMs = 8000) {
