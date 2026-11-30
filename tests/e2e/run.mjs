@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -112,7 +113,17 @@ function parseArgs(argv) {
 function runTierFile(tierInfo, { verbose, filter }) {
   return new Promise((resolve) => {
     const args = ["--test"];
-    if (verbose) args.push("--test-reporter=spec");
+    const ghaReporterPath = path.join(__dirname, "..", "gha-reporter.mjs");
+    if (process.env.GITHUB_ACTIONS === "true" && fs.existsSync(ghaReporterPath)) {
+      args.push(
+        "--test-reporter=spec",
+        "--test-reporter-destination=stdout",
+        `--test-reporter=${pathToFileURL(ghaReporterPath).href}`,
+        "--test-reporter-destination=stdout",
+      );
+    } else if (verbose) {
+      args.push("--test-reporter=spec");
+    }
     if (filter) args.push(`--test-name-pattern=${filter}`);
     args.push(tierInfo.file);
 

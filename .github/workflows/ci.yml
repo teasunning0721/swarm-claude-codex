@@ -38,13 +38,13 @@ jobs:
           git config --global user.email "ci@external-swarm.local"
 
       - name: Run unit and core integration tests
-        run: npm test
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/gha-reporter.mjs --test-reporter-destination=stdout tests/unit/core.test.mjs tests/unit/v21-core.test.mjs tests/integration/bridge-setup.test.mjs
 
       - name: Run v2.1 hooks and MCP integration tests
-        run: node --test tests/integration/v21-hooks-mcp.test.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/gha-reporter.mjs --test-reporter-destination=stdout tests/integration/v21-hooks-mcp.test.mjs
 
       - name: Run Tier 5 adversarial security tests
-        run: node --test tests/integration/tier5-adversarial.test.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/gha-reporter.mjs --test-reporter-destination=stdout tests/integration/tier5-adversarial.test.mjs
 
       - name: Check headless browser availability for CDP tests
         id: browser
@@ -81,4 +81,4 @@ jobs:
         run: node tests/e2e/run.mjs --tier 2 --filter "T2-A[1-68]-"
 
       - name: Run Sidecar API and v2.1 UI integration tests
-        run: node --test tests/integration/sidecar-api.test.mjs tests/integration/v21-ui.test.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./tests/gha-reporter.mjs --test-reporter-destination=stdout tests/integration/sidecar-api.test.mjs tests/integration/v21-ui.test.mjs
