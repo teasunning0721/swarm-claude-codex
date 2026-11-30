@@ -19,9 +19,9 @@
     "external-swarm-setup": "./scripts/setup.mjs"
   },
   "scripts": {
-    "test": "node --test tests/unit/*.test.mjs tests/integration/bridge-setup.test.mjs",
-    "test:unit": "node --test tests/unit/*.test.mjs",
-    "test:integration": "node --test tests/integration/*.test.mjs",
+    "test": "node --test tests/unit/core.test.mjs tests/unit/v21-core.test.mjs tests/integration/bridge-setup.test.mjs",
+    "test:unit": "node --test tests/unit/core.test.mjs tests/unit/v21-core.test.mjs",
+    "test:integration": "node --test tests/integration/bridge-setup.test.mjs tests/integration/sidecar-api.test.mjs tests/integration/tier5-adversarial.test.mjs tests/integration/v21-hooks-mcp.test.mjs tests/integration/v21-ui.test.mjs",
     "setup": "node scripts/setup.mjs",
     "verify": "node scripts/setup.mjs --verify"
   }

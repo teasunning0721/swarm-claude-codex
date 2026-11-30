@@ -394,6 +394,10 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
 });
 
 test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Export MD, Model datalist, Worktree cleanup, and 320px/360px zero overflow", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
   const browserBin = findBrowserBin();
   if (!browserBin) {
     t.skip("No Chrome/Edge binary found for headless CDP test");

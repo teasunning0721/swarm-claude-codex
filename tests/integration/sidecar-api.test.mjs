@@ -7,6 +7,7 @@ import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..", "..");
@@ -369,153 +370,6 @@ async function startIsolatedSidecar({
   return { port, token, baseUrl, uiUrl: `${baseUrl}/?token=${encodeURIComponent(token)}`, fetchJson, stop };
 }
 
-function findBrowserBin() {
-  for (const key of ["CHROME_BIN", "EDGE_BIN", "BROWSER_BIN"]) {
-    const val = (process.env[key] || "").trim();
-    if (val && fs.existsSync(val)) return val;
-  }
-  const candidates = [];
-  if (process.platform === "win32") {
-    const pf = process.env.ProgramFiles || "C:\\Program Files";
-    const pfx86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    candidates.push(
-      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-    );
-  } else if (process.platform === "darwin") {
-    candidates.push(
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    );
-  } else {
-    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
-      if (!dir) continue;
-      for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"]) {
-        candidates.push(path.join(dir, name));
-      }
-    }
-    candidates.push("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser");
-  }
-  return candidates.find((p) => {
-    try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
-  }) || "";
-}
-
-async function openCdpPage(browserBin, url, { width = 1100, height = 820 } = {}) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ext-swarm-cdp-int-"));
-  let stderr = "";
-  const child = spawn(
-    browserBin,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--remote-debugging-port=0",
-      `--window-size=${width},${height}`,
-      `--user-data-dir=${userDataDir}`,
-      "about:blank",
-    ],
-    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
-  );
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (c) => { stderr += c; });
-
-  const port = await waitFor(() => {
-    const m = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-    if (m) return Number.parseInt(m[1], 10);
-    const portFile = path.join(userDataDir, "DevToolsActivePort");
-    if (fs.existsSync(portFile)) {
-      const p = Number.parseInt(fs.readFileSync(portFile, "utf8").split(/\r?\n/)[0] || "", 10);
-      if (Number.isInteger(p) && p > 0) return p;
-    }
-    return 0;
-  }, { timeoutMs: 12000, label: "browser DevTools port" });
-
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  let pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  if (!pageTarget) {
-    pageTarget = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
-  }
-
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", reject, { once: true });
-  });
-
-  let nextId = 1;
-  const pending = new Map();
-  const consoleErrors = [];
-  const pageExceptions = [];
-
-  ws.addEventListener("message", (ev) => {
-    const msg = JSON.parse(String(ev.data));
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message));
-      else resolve(msg.result || {});
-      return;
-    }
-    if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
-      consoleErrors.push((msg.params.args || []).map((a) => a.value ?? a.description).join(" "));
-    } else if (msg.method === "Runtime.exceptionThrown") {
-      pageExceptions.push(msg.params?.exceptionDetails?.text || "exception");
-    } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
-      if (!String(msg.params.entry.url || "").endsWith("/favicon.ico")) {
-        consoleErrors.push(msg.params.entry.text);
-      }
-    }
-  });
-
-  function send(method, params = {}) {
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async function evaluate(expr) {
-    const res = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
-    if (res.exceptionDetails) {
-      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
-    }
-    return res.result?.value;
-  }
-
-  await send("Page.enable");
-  await send("Runtime.enable");
-  await send("Log.enable");
-  await send("Page.navigate", { url });
-  await waitFor(() => evaluate("document.readyState === 'complete'"), { label: "page load" });
-
-  async function close() {
-    try { await send("Browser.close"); } catch {}
-    try { ws.close(); } catch {}
-    if (child.pid && child.exitCode === null) {
-      const closed = new Promise((resolve) => {
-        const timer = setTimeout(resolve, 1500);
-        timer.unref();
-        child.once("close", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      killPidTree(child.pid);
-      await closed;
-    }
-    try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
-  }
-
-  return { send, evaluate, consoleErrors, pageExceptions, close };
-}
-
 test("Static assets, preload, auth, capabilities, and error handling (400/401/404/409/413)", async (t) => {
   const sb = createTempSandbox();
   const onCleanup = withSandboxCleanup(t, sb);
@@ -772,6 +626,10 @@ test("Multi-level tree API enrichment, SSE live updates, spawn -> followup -> ca
 });
 
 test("Headless Chrome/Edge CDP UI full interactive coverage with zero console/page errors", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
   const browserBin = findBrowserBin();
   if (!browserBin) {
     t.skip("No Chrome/Edge binary found for headless CDP test");
@@ -794,7 +652,7 @@ test("Headless Chrome/Edge CDP UI full interactive coverage with zero console/pa
   });
   onCleanup(() => sidecar.stop());
 
-  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  const page = await launchCdp({ url: sidecar.uiUrl });
   onCleanup(() => page.close());
 
   // 1. Empty state + dark/light theme sync
@@ -927,6 +785,10 @@ test("Headless Chrome/Edge CDP UI full interactive coverage with zero console/pa
 });
 
 test("CDP regression: replay scrubber, tree & active-row keyboard nav, and 360x720/320x640 responsive overflow (dark/light)", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
   const browserBin = findBrowserBin();
   if (!browserBin) {
     t.skip("No Chrome/Edge binary found for headless CDP regression test");
@@ -1011,7 +873,7 @@ test("CDP regression: replay scrubber, tree & active-row keyboard nav, and 360x7
   });
   onCleanup(() => sidecar.stop());
 
-  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  const page = await launchCdp({ url: sidecar.uiUrl });
   onCleanup(() => page.close());
 
   await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 5"), {
@@ -1261,6 +1123,10 @@ test("Sidecar conditional /api/runs?sig polling and SSE client cap prevent HTTP/
 });
 
 test("Conversation isolation (This chat vs All chats) and active detail running spinner UI", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
   const browserBin = findBrowserBin();
   if (!browserBin) {
     t.skip("No Chrome/Edge binary found for headless CDP test");
@@ -1312,10 +1178,9 @@ test("Conversation isolation (This chat vs All chats) and active detail running 
   assert.ok(apiAlpha.json.runs.every((r) => r.conversationId === "conv-alpha"));
 
   // Open sidecar UI scoped to conv-alpha (exact query param Antigravity passes)
-  const page = await openCdpPage(
-    browserBin,
-    `${sidecar.baseUrl}/?token=${sidecar.token}&conversationId=conv-alpha`,
-  );
+  const page = await launchCdp({
+    url: `${sidecar.baseUrl}/?token=${sidecar.token}&conversationId=conv-alpha`,
+  });
   onCleanup(() => page.close());
 
   await waitFor(() => page.evaluate("document.querySelectorAll('#runs-list .run-card').length === 2"), {
@@ -1489,8 +1354,8 @@ test("Sidecar settings API (/api/settings, /api/runs/:id/timeout) and UI auto-st
   );
 
   const browserBin = findBrowserBin();
-  if (!browserBin) {
-    // Still verify API disable works without browser
+  if (!browserBin || typeof WebSocket !== "function") {
+    // Still verify API disable works without browser/WebSocket CDP support
     const disApi = await sidecar.fetchJson("/api/runs/to_active_1/timeout", {
       method: "POST",
       body: JSON.stringify({ noTimeout: true }),
@@ -1498,10 +1363,13 @@ test("Sidecar settings API (/api/settings, /api/runs/:id/timeout) and UI auto-st
     assert.equal(disApi.status, 200);
     assert.equal(disApi.json.run.noTimeout, true);
     assert.equal(disApi.json.run.timeoutSec, null);
+    if (typeof WebSocket !== "function") {
+      t.skip("Global WebSocket API unavailable on this Node.js version");
+    }
     return;
   }
 
-  const page = await openCdpPage(browserBin, sidecar.uiUrl);
+  const page = await launchCdp({ url: sidecar.uiUrl });
   onCleanup(() => page.close());
 
   await waitFor(() => page.evaluate("document.querySelector('#select-default-timeout').value === '7200'"), {

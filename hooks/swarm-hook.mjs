@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
+import { getRunsDir, getSwarmRoot, realpathNativeSafe } from "../lib/paths.mjs";
 import {
   isValidConversationId,
   isValidRunId,
@@ -478,12 +478,7 @@ async function main() {
 }
 
 function realpathSafe(p) {
-  if (!p) return "";
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return realpathNativeSafe(p);
 }
 
 const isMainModule =

@@ -12,6 +12,7 @@ import {
   findCodexBin,
   getHostConfigPaths,
   getPluginRoot,
+  realpathNativeSafe,
 } from "../lib/paths.mjs";
 import { writeJsonAtomic } from "../lib/store.mjs";
 
@@ -215,12 +216,7 @@ function isPlainObject(value) {
 }
 
 function realpathSafe(p) {
-  if (!p) return "";
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return realpathNativeSafe(p);
 }
 
 function lstatSafe(p) {

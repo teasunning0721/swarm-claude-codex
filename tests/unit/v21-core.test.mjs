@@ -13,6 +13,12 @@ import {
   discoverLocalModels,
 } from "../../lib/models.mjs";
 import {
+  findClaudeBin,
+  findCodexBin,
+  getRunsDir,
+  getSwarmRoot,
+} from "../../lib/paths.mjs";
+import {
   archiveExternalSwarmCodexThreads,
   buildClaudeInvocation,
   buildCodexAppServerInvocation,
@@ -44,6 +50,10 @@ function makeTempDir(t, prefix = "ext-swarm-v21-") {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
   });
   return dir;
+}
+
+function realpathNative(p) {
+  return (fs.realpathSync.native || fs.realpathSync)(p);
 }
 
 function runGit(cwd, args) {
@@ -907,7 +917,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(path.resolve(res1.cwd), path.resolve(res1.worktree.path));
 
   const reportedCwd1 = JSON.parse(res1.text).cwd;
-  assert.equal(fs.realpathSync(reportedCwd1), fs.realpathSync(res1.worktree.path));
+  assert.equal(realpathNative(reportedCwd1), realpathNative(res1.worktree.path));
 
   // Original repo untouched, worktree has wt-file-1.txt
   assert.equal(fs.existsSync(path.join(repoDir, "wt-file-1.txt")), false);
@@ -935,8 +945,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(resFollow.ok, true, resFollow.stderrTail);
   const reportedCwdFollow = JSON.parse(resFollow.text).cwd;
   assert.equal(
-    fs.realpathSync(reportedCwdFollow),
-    fs.realpathSync(res1.worktree.path),
+    realpathNative(reportedCwdFollow),
+    realpathNative(res1.worktree.path),
   );
   assert.equal(resFollow.worktree.branch, res1.worktree.branch);
   assert.ok(resFollow.changedFiles.some((f) => f.path === "wt-file-1.txt"));
@@ -955,8 +965,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   });
   assert.equal(resOverride.ok, true, resOverride.stderrTail);
   assert.equal(
-    fs.realpathSync(JSON.parse(resOverride.text).cwd),
-    fs.realpathSync(overrideCwd),
+    realpathNative(JSON.parse(resOverride.text).cwd),
+    realpathNative(overrideCwd),
   );
 
   // 6) After cleanupManagedWorktree + markWorktreeCleaned, followUpRun falls back to repoRoot
@@ -981,8 +991,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   });
   assert.equal(resAfterClean.ok, true, resAfterClean.stderrTail);
   assert.equal(
-    fs.realpathSync(JSON.parse(resAfterClean.text).cwd),
-    fs.realpathSync(repoDir),
+    realpathNative(JSON.parse(resAfterClean.text).cwd),
+    realpathNative(repoDir),
   );
 });
 
@@ -1286,6 +1296,7 @@ test("Claude 1M & Codex 666K invocation builders, official plugin flags, and chr
 
   // Claude invocation with 1M context, --chrome, full access
   const claudeFull = buildClaudeInvocation({
+    bin: "claude",
     mode: "write",
     dangerFullAccess: true,
     model: "claude-opus-5-5",
@@ -1308,6 +1319,7 @@ test("Claude 1M & Codex 666K invocation builders, official plugin flags, and chr
     { mode: "review", base: "main" },
   ]) {
     const inv = buildCodexInvocation({
+      bin: "codex",
       ...modeCase,
       dangerFullAccess: true,
       contextWindow: 666000,
@@ -2149,7 +2161,57 @@ rl.on("close", () => process.exit(0));
 });
 
 // ---------------------------------------------------------------------------
-// 9. Portability scan across v2.1 backend-core files
+// 9. Cross-platform POSIX base path preservation under platform="win32"
+// ---------------------------------------------------------------------------
+test("v2.1 cross-platform paths: POSIX base paths stay POSIX when platform='win32'", (t) => {
+  // Pure path helpers must never corrupt POSIX '/...' base paths with backslashes when simulating win32
+  assert.equal(
+    getSwarmRoot({ LOCALAPPDATA: "/tmp/local-app-data" }, "win32", "/tmp/posix-home"),
+    "/tmp/local-app-data/agy-external-swarm",
+  );
+  assert.equal(
+    getSwarmRoot({}, "win32", "/tmp/posix-home"),
+    "/tmp/posix-home/AppData/Local/agy-external-swarm",
+  );
+  assert.equal(
+    getRunsDir({}, "win32", "/tmp/posix-home"),
+    "/tmp/posix-home/AppData/Local/agy-external-swarm/runs",
+  );
+  // Windows drive-letter paths still keep win32 separators
+  assert.equal(
+    getSwarmRoot({}, "win32", "C:\\Users\\tester"),
+    "C:\\Users\\tester\\AppData\\Local\\agy-external-swarm",
+  );
+
+  // Real temp-dir discovery with platform="win32" (exercises POSIX /tmp/... paths on Linux/macOS)
+  const root = makeTempDir(t, "posix-win32-bins-");
+  const binDir = path.join(root, "bin");
+  const localAppData = path.join(root, "local-app-data");
+  const claudePathExe = path.join(binDir, "claude.exe");
+  const claudeFallbackExe = path.join(root, ".local", "bin", "claude.exe");
+  const codexDesktopExe = path.join(localAppData, "OpenAI", "Codex", "bin", "hash1234", "codex.exe");
+  makeExecutable(claudePathExe, "stub");
+  makeExecutable(claudeFallbackExe, "stub");
+  makeExecutable(codexDesktopExe, "stub");
+
+  const foundClaudePath = findClaudeBin({ PATH: binDir, LOCALAPPDATA: localAppData }, "win32", root);
+  assert.deepEqual(foundClaudePath, { bin: claudePathExe, source: "path" });
+
+  const foundClaudeFallback = findClaudeBin({ PATH: "" }, "win32", root);
+  assert.deepEqual(foundClaudeFallback, { bin: claudeFallbackExe, source: "fallback" });
+
+  const foundCodex = findCodexBin({ PATH: "", LOCALAPPDATA: localAppData }, "win32", root);
+  assert.deepEqual(foundCodex, { bin: codexDesktopExe, source: "codex-desktop" });
+
+  if (root.startsWith("/")) {
+    assert.equal(foundClaudePath.bin.includes("\\"), false, "POSIX path must not contain backslashes");
+    assert.equal(foundClaudeFallback.bin.includes("\\"), false, "POSIX path must not contain backslashes");
+    assert.equal(foundCodex.bin.includes("\\"), false, "POSIX path must not contain backslashes");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Portability scan across v2.1 backend-core files
 // ---------------------------------------------------------------------------
 test("v2.1 backend-core files contain zero hardcoded personal username or machine-specific paths", () => {
   const forbiddenUser = ["CIA", "LLO"].join("");

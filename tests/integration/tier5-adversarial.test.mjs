@@ -8,6 +8,7 @@ import process from "node:process";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CANDIDATE_ROOT = path.resolve(__dirname, "..", "..");
@@ -246,153 +247,14 @@ async function startIsolatedSidecarSafe(sb, extraEnv = {}) {
   };
 }
 
-function findBrowserBin() {
-  for (const key of ["CHROME_BIN", "EDGE_BIN", "BROWSER_BIN"]) {
-    const val = (process.env[key] || "").trim();
-    if (val && fs.existsSync(val)) return val;
-  }
-  const candidates = [];
-  if (process.platform === "win32") {
-    const pf = process.env.ProgramFiles || "C:\\Program Files";
-    const pfx86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    const local = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    candidates.push(
-      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
-      path.join(pfx86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-    );
-  } else if (process.platform === "darwin") {
-    candidates.push(
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    );
-  } else {
-    for (const dir of (process.env.PATH || "").split(path.delimiter)) {
-      if (!dir) continue;
-      for (const name of ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"]) {
-        candidates.push(path.join(dir, name));
-      }
-    }
-    candidates.push("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser");
-  }
-  return candidates.find((p) => fs.existsSync(p)) || "";
-}
-
-async function openCdpPage(sb, browserBin, url) {
-  const userDataDir = fs.mkdtempSync(path.join(sb.root, "cdp-"));
-  let stderr = "";
-  const child = spawn(
-    browserBin,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--remote-debugging-port=0",
-      "--window-size=900,720",
-      `--user-data-dir=${userDataDir}`,
-      "about:blank",
-    ],
-    { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
-  );
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (c) => {
-    stderr += c;
-  });
-
-  let dbgPort = 0;
-  const deadline = Date.now() + 12000;
-  while (Date.now() < deadline) {
-    const m = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
-    if (m) {
-      dbgPort = Number.parseInt(m[1], 10);
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  assert.ok(dbgPort > 0, `Chrome DevTools port not found: ${stderr}`);
-
-  const targets = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
-  const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  assert.ok(pageTarget, "Missing CDP page target");
-
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", reject, { once: true });
-  });
-
-  let nextId = 1;
-  const pending = new Map();
-  const consoleErrors = [];
-  const pageExceptions = [];
-  ws.addEventListener("message", (ev) => {
-    const msg = JSON.parse(String(ev.data));
-    if (msg.id && pending.has(msg.id)) {
-      const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) p.reject(new Error(msg.error.message));
-      else p.resolve(msg.result || {});
-      return;
-    }
-    if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
-      consoleErrors.push((msg.params.args || []).map((a) => a.value ?? a.description).join(" "));
-    } else if (msg.method === "Runtime.exceptionThrown") {
-      pageExceptions.push(msg.params?.exceptionDetails?.text || "exception");
-    }
-  });
-
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = nextId++;
-      pending.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-
-  const evaluate = async (expr) => {
-    const res = await send("Runtime.evaluate", {
-      expression: expr,
-      returnByValue: true,
-      awaitPromise: true,
-    });
-    if (res.exceptionDetails) {
-      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
-    }
-    return res.result?.value;
+async function openCdpPage(sb, _browserBin, url) {
+  const cdp = await launchCdp({ url, width: 900, height: 720, timeoutMs: 12000 });
+  sb.onCleanup(() => cdp.close());
+  return {
+    evaluate: cdp.evaluate,
+    consoleErrors: cdp.consoleErrors,
+    pageExceptions: cdp.pageExceptions,
   };
-
-  sb.onCleanup(async () => {
-    try {
-      await send("Browser.close");
-    } catch {}
-    try {
-      ws.close();
-    } catch {}
-    if (child.pid && child.exitCode === null) {
-      const closed = new Promise((resolve) => {
-        const timer = setTimeout(resolve, 1500);
-        timer.unref();
-        child.once("close", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      killPidTree(child.pid);
-      await closed;
-    }
-  });
-
-  await send("Page.enable");
-  await send("Runtime.enable");
-  await send("Page.navigate", { url });
-  for (let i = 0; i < 60; i += 1) {
-    if (await evaluate("document.readyState === 'complete'")) break;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-
-  return { evaluate, consoleErrors, pageExceptions };
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +722,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 });
 
 test("T5-10 (BUG-03 & BUG-04): Sidecar UI updates live timeline past 1500 events and blocks startedAt attribute injection", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
   const browserBin = findBrowserBin();
   if (!browserBin) {
     t.skip("No Chrome/Edge binary found for headless CDP test");

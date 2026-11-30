@@ -9,6 +9,7 @@ import {
   findCodexBin,
   getRunsDir,
   getSwarmRoot,
+  realpathNativeSafe,
 } from "../../lib/paths.mjs";
 import {
   answerRunQuestion,
@@ -433,7 +434,8 @@ function startRunsWatcher() {
   const runsDir = getRunsDir();
   const swarmRoot = getSwarmRoot();
   try {
-    fsWatcher = fs.watch(runsDir, { recursive: true }, () => {
+    const watchRunsDir = realpathNativeSafe(runsDir) || runsDir;
+    fsWatcher = fs.watch(watchRunsDir, { recursive: true }, () => {
       scheduleBroadcast(true);
     });
     fsWatcher.on("error", () => {
@@ -443,7 +445,8 @@ function startRunsWatcher() {
     fsWatcher = null;
   }
   try {
-    settingsWatcher = fs.watch(swarmRoot, { recursive: false }, (_ev, filename) => {
+    const watchSwarmRoot = realpathNativeSafe(swarmRoot) || swarmRoot;
+    settingsWatcher = fs.watch(watchSwarmRoot, { recursive: false }, (_ev, filename) => {
       if (!filename || String(filename).startsWith("settings.json")) {
         scheduleBroadcast(true);
       }
@@ -456,7 +459,8 @@ function startRunsWatcher() {
   }
   try {
     const uiSet = new Set(UI_WATCH_FILES);
-    uiWatcher = fs.watch(__dirname, { recursive: false }, (_ev, filename) => {
+    const watchUiDir = realpathNativeSafe(__dirname) || __dirname;
+    uiWatcher = fs.watch(watchUiDir, { recursive: false }, (_ev, filename) => {
       const name = filename ? String(filename) : "";
       if (name && !uiSet.has(name)) return;
       if (uiWatchTimer) clearTimeout(uiWatchTimer);

@@ -79,6 +79,9 @@ async function resolveDevToolsEndpoint(userDataDir, stderrRef, timeoutMs) {
 }
 
 export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 15000 } = {}) {
+  if (typeof WebSocket !== "function") {
+    throw new Error("Global WebSocket API is not available in this Node.js runtime (requires Node >= 22)");
+  }
   const browserBin = findBrowserBin();
   assert.ok(browserBin, "No Chrome/Edge/Chromium binary found for CDP E2E tests");
 
@@ -86,6 +89,7 @@ export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 1
   const stderrRef = { text: "" };
   const args = [
     "--headless=new",
+    ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
     "--disable-gpu",
     "--no-first-run",
     "--no-default-browser-check",
