@@ -500,14 +500,45 @@ function scheduleBroadcast(bumpEpoch = false) {
   broadcastTimer.unref();
 }
 
+function isTransientWatchArtifact(filename) {
+  if (!filename) return false;
+  const norm = String(filename).replace(/\\/g, "/").trim();
+  if (!norm || norm === "." || norm === "./") return true;
+  const base = norm.split("/").pop() || "";
+  return (
+    !base ||
+    base === ".DS_Store" ||
+    base.endsWith(".lock") ||
+    base.includes(".tmp")
+  );
+}
+
+function shouldBumpRunsEpoch(watchRunsDir, filename) {
+  if (filename) {
+    const norm = String(filename).replace(/\\/g, "/").trim();
+    if (isTransientWatchArtifact(norm) || norm === path.basename(watchRunsDir)) {
+      return false;
+    }
+  }
+  // If runsDir is empty (e.g. delayed macOS FSEvents mkdir notification),
+  // no run events.jsonl could have changed; deletions already alter runsSignature.
+  try {
+    const entries = fs.readdirSync(watchRunsDir);
+    if (entries.length === 0) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function startRunsWatcher() {
   ensureDirs();
   const runsDir = getRunsDir();
   const swarmRoot = getSwarmRoot();
   try {
     const watchRunsDir = realpathNativeSafe(runsDir) || runsDir;
-    fsWatcher = fs.watch(watchRunsDir, { recursive: true }, () => {
-      scheduleBroadcast(true);
+    fsWatcher = fs.watch(watchRunsDir, { recursive: true }, (_ev, filename) => {
+      scheduleBroadcast(shouldBumpRunsEpoch(watchRunsDir, filename));
     });
     fsWatcher.on("error", () => {
       // Periodic timer below keeps clients synchronized if fs.watch errors.
@@ -518,8 +549,11 @@ function startRunsWatcher() {
   try {
     const watchSwarmRoot = realpathNativeSafe(swarmRoot) || swarmRoot;
     settingsWatcher = fs.watch(watchSwarmRoot, { recursive: false }, (_ev, filename) => {
-      if (!filename || String(filename).startsWith("settings.json")) {
+      const name = filename ? String(filename) : "";
+      if (name === "settings.json") {
         scheduleBroadcast(true);
+      } else if (!name && fs.existsSync(path.join(watchSwarmRoot, "settings.json"))) {
+        scheduleBroadcast(false);
       }
     });
     settingsWatcher.on("error", () => {
