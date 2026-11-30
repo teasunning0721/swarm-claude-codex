@@ -908,6 +908,12 @@ pre {
   color: var(--sw-primary);
   background: color-mix(in srgb, var(--sw-primary) 12%, transparent);
 }
+.badge-fast {
+  font-family: var(--sw-mono);
+  font-weight: 600;
+  color: #f59e0b;
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+}
 .badge-mode {
   font-family: var(--sw-mono);
   font-weight: 500;

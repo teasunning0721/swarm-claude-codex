@@ -376,6 +376,15 @@
     return run.effort ? `${model} (${run.effort})` : model;
   }
 
+  function serviceTierBadgeHtml(run) {
+    const tier = String(run?.resolvedServiceTier || run?.serviceTier || "").trim().toLowerCase();
+    if (!tier || tier === "default" || tier === "standard" || tier === "unset") return "";
+    if (tier === "fast" || tier === "priority") {
+      return `<span class="badge badge-fast" title="Fast speed tier (${esc(tier)})">⚡ Fast</span>`;
+    }
+    return `<span class="badge badge-context" title="Service tier: ${esc(tier)}">${esc(tier)}</span>`;
+  }
+
   function eventFilterBucket(ev) {
     const kind = ev?.kind || "text";
     if (kind === "think") return "think";
@@ -875,6 +884,7 @@
             ${indicatorHtml}
             <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
             <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
+            ${serviceTierBadgeHtml(run)}
             ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
             <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
             ${needsInputPillHtml}
@@ -1058,7 +1068,7 @@
       visible
         .map(
           (r) =>
-            `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
+            `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.effort || ""}:${r.resolvedServiceTier || r.serviceTier || ""}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
         )
         .join(";");
 
@@ -1209,6 +1219,7 @@
               ${indicatorHtml}
               <span class="badge badge-depth">D${esc(finiteNumOrZero(r.depth ?? depth))}</span>
               <span class="badge badge-agent ${agentClass}">${esc(String(r.agent || "CLI").toUpperCase())}</span>
+              ${serviceTierBadgeHtml(r)}
               ${r.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(r.caller))}</span>` : ""}
               <span class="badge badge-mode">${esc(r.mode || "readonly")}</span>
               ${needsInputPillHtml}
@@ -1237,7 +1248,7 @@
       state.runs
         .map(
           (r) =>
-            `${r.runId}:${r.status}:${r.updatedAt}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
+            `${r.runId}:${r.status}:${r.updatedAt}:${r.effort || ""}:${r.resolvedServiceTier || r.serviceTier || ""}:${r.needsInput ? 1 : 0}:${r.pendingQuestion?.id || ""}:${r.worktree?.cleaned ? 1 : 0}:${(r.changedFiles || []).length}:${r.lastEvent}:${(r.childRunIds || []).length}`,
         )
         .join(";");
 
@@ -1611,6 +1622,7 @@
     $("detail-badges").innerHTML = `
       <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
       <span class="badge badge-model">${esc(modelBadgeText(run))}</span>
+      ${serviceTierBadgeHtml(run)}
       ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
       <span class="badge badge-mode ${modeClass}">${esc(run.mode || "readonly")}</span>
       <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
@@ -2343,6 +2355,12 @@
         ctxInput.placeholder = `Default (${label})`;
       }
     }
+    const tierSel = $("spawn-service-tier");
+    if (tierSel) {
+      const isCodex = agent === "codex";
+      tierSel.disabled = !isCodex;
+      if (!isCodex) tierSel.value = "";
+    }
   }
 
   function updateSpawnCapabilityHint() {
@@ -2367,6 +2385,9 @@
     $("spawn-prompt").value = "";
     $("spawn-model").value = "";
     $("spawn-effort").value = "";
+    if ($("spawn-service-tier")) {
+      $("spawn-service-tier").value = "";
+    }
     $("spawn-mode").value = state.settings.defaultFullAccess !== false ? "write" : "readonly";
     $("spawn-cwd").value = cwd || resolveDefaultCwd();
     if ($("spawn-context")) {
@@ -2416,6 +2437,7 @@
     const mode = $("spawn-mode").value;
     const model = $("spawn-model").value.trim();
     const effort = $("spawn-effort").value.trim();
+    const serviceTier = $("spawn-service-tier") ? $("spawn-service-tier").value.trim() : "";
     const title = $("spawn-title").value.trim();
     const cwd = $("spawn-cwd").value.trim();
     const parentRunId = $("spawn-parent").value.trim();
@@ -2441,6 +2463,7 @@
       mode,
       model: model || undefined,
       effort: effort || undefined,
+      serviceTier: agent === "codex" && serviceTier ? serviceTier : undefined,
       title: title || undefined,
       cwd: cwd || undefined,
       parentRunId: parentRunId || undefined,

@@ -1264,7 +1264,7 @@ test("T1-A7-05: In-panel Send Follow-up and Kill workflows", async (t) => {
 // Area 8: Bidirectional Mutual Invocation & Stdio MCP Bridge (5 tests)
 // ===========================================================================
 
-test("T1-A8-01: MCP initialize and tools/list expose all 9 external_swarm_* tools", async (t) => {
+test("T1-A8-01: MCP initialize and tools/list expose all 10 external_swarm_* tools", async (t) => {
   const sandbox = createIsolatedConfigEnv("t1-a8-01-");
   const onCleanup = withSandboxCleanup(t, sandbox);
 

@@ -134,6 +134,8 @@ Runs launched through `external-swarm` automatically inject the **10-tool** `ext
 
 - `--model <id>`: Override model (non-Haiku Claude models automatically receive `[1m]` when 1M context is active).
 - `--effort <low|medium|high|xhigh>`: Override reasoning effort.
+- `--service-tier <fast|priority|flex|default>` / `--fast` / `--no-fast`: Override Codex speed tier (`--fast` enables Fast/priority speed tier; inherited automatically on follow-ups).
+- `--archive` / `--no-archive` / `--auto-archive <on|off>` / `--archive-finished`: Control automatic Codex session archiving (enabled by default; follow-ups auto-unarchive and re-archive seamlessly).
 - `--context <size>` / `--autocompact <tokens>`: Override per-run context window (defaults: Claude `1m` with `--autocompact 1M`, Codex `666000` with `580000` auto-compact; pass `default` / `0` for native CLI defaults).
 - `--full-access` / `--danger-full-access` / `--sandboxed` (`--no-full-access`): Full Access (`bypassPermissions` for Claude; `danger-full-access` + `approval_policy="never"` for Codex) is enabled by default; pass `--sandboxed` for a restricted sandboxed run.
 - `--chrome` / `--no-chrome` / `--no-official-plugins`: Browser control (`--chrome` on Claude, official browser/computer-use/plugin feature flags + `chrome-devtools` MCP bridging/auto-approval on Codex) is enabled by default; opt out per run if needed.

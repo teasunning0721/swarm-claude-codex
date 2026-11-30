@@ -64,7 +64,7 @@ Then auto-repair whatever is missing:
   ```bash
   # Read-only analysis or second opinion
   node "$DELEGATE" claude --cwd "<repo>" --mode readonly --title "Claude architecture review" --json -- "Inspect module boundaries and list concrete risks."
-  node "$DELEGATE" codex  --cwd "<repo>" --mode readonly --effort high --title "Codex architecture review" --json -- "Inspect module boundaries and list concrete risks."
+  node "$DELEGATE" codex  --cwd "<repo>" --mode readonly --model gpt-6.2-sol --effort xhigh --fast --title "Codex architecture review" --json -- "Inspect module boundaries and list concrete risks."
 
   # Uncommitted or branch diff review
   node "$DELEGATE" codex  --cwd "<repo>" --mode review --uncommitted --title "Codex diff review" --json

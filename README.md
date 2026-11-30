@@ -100,8 +100,8 @@ node scripts/setup.mjs --uninstall --yes
 ### 1. CLI Delegation (`scripts/delegate.mjs`)
 
 ```bash
-# Read-only review with Codex
-node scripts/delegate.mjs codex --cwd "<repo>" --mode readonly --effort high --title "Architecture review" --json -- "Review lib/store.mjs for edge cases."
+# Read-only review with Codex (add --fast / --service-tier fast for Fast speed tier)
+node scripts/delegate.mjs codex --cwd "<repo>" --mode readonly --effort high --fast --title "Architecture review" --json -- "Review lib/store.mjs for edge cases."
 
 # Scoped write task with Claude Code
 node scripts/delegate.mjs claude --cwd "<repo>" --mode write --title "Fix edge case" --json -- "Fix the parser bug and run tests."
@@ -123,11 +123,13 @@ node scripts/delegate.mjs --answer "<runId>" --text "Proceed with option B" --js
 node scripts/delegate.mjs --export-md "<runId>"
 node scripts/delegate.mjs --cleanup-worktree "<runId>" --json
 
-# Inspect tree, run status, toggle auto-timeout (default 1h / off = unlimited), terminate a run tree, or clean up finished runs
+# Inspect tree, run status, toggle auto-timeout/auto-archive, terminate a run tree, or clean up finished runs
 node scripts/delegate.mjs --list --this-chat --json
 node scripts/delegate.mjs --status "<runId>" --json
 node scripts/delegate.mjs --config --json
 node scripts/delegate.mjs --auto-timeout off --json
+node scripts/delegate.mjs --auto-archive on --json
+node scripts/delegate.mjs --archive-finished --json
 node scripts/delegate.mjs --disable-timeout "<runId>" --json
 node scripts/delegate.mjs --kill "<runId>" --cascade --json
 node scripts/delegate.mjs --clear-finished --this-chat --json
@@ -192,7 +194,7 @@ Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/b
   - **Worktree Badge & Changed Files Summary**: View the isolated branch name, trigger **Clean Worktree** when done, and expand the collapsible changed-files list (`M` / `A` / `D` / `??`).
   - **Export MD**: Copy or export a formatted Markdown report of the run and all descendants.
   - **Controls**: Parent/child jump links, **Send Follow-up**, **∞ No Limit** (disable timeout on an active run), and **Kill / Kill Tree**.
-- **Spawn Modal**: Includes **local model autocomplete** (`lib/models.mjs` inspecting `~/.codex/config.toml` and `~/.claude/settings.json`), per-run **Context Window** override (default `1M` for Claude, `666K` for Codex), **Full Access** and **Browser / Official Plugins** toggles (both enabled by default), and a **Git Worktree Isolation** checkbox.
+- **Spawn Modal**: Includes **local model autocomplete** (`lib/models.mjs` inspecting `~/.codex/config.toml` and `~/.claude/settings.json`), **Speed Tier (Codex)** (`⚡ Fast`, `Standard`, `Flex`), per-run **Context Window** override (default `1M` for Claude, `666K` for Codex), **Full Access** and **Browser / Official Plugins** toggles (both enabled by default), and a **Git Worktree Isolation** checkbox.
 
 ---
 
@@ -221,6 +223,8 @@ Environment overrides:
 - `EXTERNAL_SWARM_FULL_ACCESS` — Override default Full Access mode (`on`/`true`/`1` default, or `off`/`false`/`0` for sandboxed default)
 - `EXTERNAL_SWARM_CLAUDE_CHROME` — Override default Claude `--chrome` browser integration (`on`/`true`/`1` default)
 - `EXTERNAL_SWARM_OFFICIAL_PLUGINS` — Override default official browser/plugin features & `chrome-devtools` MCP bridging (`on`/`true`/`1` default)
+- `EXTERNAL_SWARM_AUTO_ARCHIVE` — Override default automatic Codex session archiving on completion (`on`/`true`/`1` default)
+- `EXTERNAL_SWARM_LIVE_STEER` — Force live mid-run steering channels on/off (`on`/`true`/`1` default)
 - `AGY_MAX_DELEGATION_DEPTH` — Override max recursion depth (default `4`)
 
 ---
@@ -246,10 +250,10 @@ external-swarm/
 │   ├── worktree.mjs             # Managed Git worktree create/inspect/cleanup
 │   ├── models.mjs               # Local Claude & Codex model auto-discovery
 │   ├── parsers.mjs              # Streaming Claude & Codex JSONL parsers
-│   ├── runner.mjs               # Unified CLI spawn/resume runner + MCP injection + worktree + depth guard
-│   └── mcp-server.mjs           # Dependency-free stdio MCP server (9 external_swarm_* tools)
+│   ├── runner.mjs               # Unified CLI spawn/resume/steer runner + MCP injection + auto-archive + worktree + depth guard
+│   └── mcp-server.mjs           # Dependency-free stdio MCP server (10 external_swarm_* tools)
 ├── scripts/
-│   ├── delegate.mjs             # CLI entrypoint (spawn, resume, wait, answer, worktree, export-md, kill)
+│   ├── delegate.mjs             # CLI entrypoint (spawn, resume, steer, wait, answer, archive-finished, worktree, export-md, kill)
 │   └── setup.mjs                # Cross-platform installer, registration & verifier
 ├── sidecars/board/
 │   ├── sidecar.json             # Sidecar manifest (restart_policy: always)

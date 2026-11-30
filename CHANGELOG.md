@@ -5,9 +5,12 @@ All notable changes to **External Swarm (`swarm-claude-codex`)** are documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v2.1.0
+## [2.2.0] - 2026-11-30
 
 ### Added
+- **Codex Speed Tier (`--fast` / `--no-fast` / `--service-tier`)**:
+  - Added per-run Codex speed tier selection (`fast`, `priority`, `flex`, `default`) across CLI (`--service-tier`, `--fast`, `--no-fast`), MCP (`external_swarm_spawn`, `external_swarm_followup`), Sidecar API (`POST /api/runs/spawn`, `POST /api/runs/:runId/followup`, `GET /api/capabilities`), and the Spawn Modal (`Speed Tier (Codex)` dropdown).
+  - Parsed resolved `reasoningEffort` and `serviceTier` from Codex `app-server` responses/events, persisted `serviceTier` / `resolvedServiceTier` (inherited automatically on follow-ups), and surfaced `⚡ Fast` badges across Overview, Tree, and Detail views.
 - **Antigravity Lifecycle Hooks (`hooks.json` & `hooks/swarm-hook.mjs`)**: Native `PreInvocation` and `Stop` plugin hooks with zero-HTTP local state checks, per-conversation watermarks, strict fail-open JSON output, and prompt-injection-safe templates to surface `Needs Input` alerts, newly completed runs, and active-run reminders automatically.
 - **Live Mid-Run Steering / Interjection Channel (`--steer`, `external_swarm_steer`, Side-Pane `Live Steer`)**:
   - **Claude Live Stream Channel (`--input-format stream-json`)**: Keeps stdin open on supported Claude Code binaries and injects steering messages directly mid-turn with zero restart or context loss.

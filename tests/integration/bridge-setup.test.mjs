@@ -730,10 +730,10 @@ test("F6 regression: parseCodexSectionVerify rejects unquoted non-string scalars
 });
 
 // ---------------------------------------------------------------------------
-// F5: Stdio MCP server handshake, 9 tools, progress, lineage, shutdown
+// F5: Stdio MCP server handshake, 10 tools, progress, lineage, shutdown
 // ---------------------------------------------------------------------------
 
-test("F5: mcp-server.mjs JSON-RPC stdio lifecycle, 9 tools, progress notifications, lineage & clean shutdown", async (t) => {
+test("F5: mcp-server.mjs JSON-RPC stdio lifecycle, 10 tools, progress notifications, lineage & clean shutdown", async (t) => {
   const sb = makeSandboxEnv(t, "mcp-bridge-");
 
   const mockClaudeBin = createMockCli(
@@ -1176,7 +1176,8 @@ test("F6 extension: bundled rules/AGENTS.md packaging & --install-clis cross-pla
   const ruleText = fs.readFileSync(installedRule, "utf8");
   assert.match(ruleText, /--install-clis/);
   assert.match(ruleText, /external_swarm_spawn/);
-  assert.equal(/CIALLO/i.test(ruleText), false, "rules/AGENTS.md must not contain personal paths");
+  const personalUserRe = new RegExp(["CIA", "LLO"].join(""), "i");
+  assert.equal(personalUserRe.test(ruleText), false, "rules/AGENTS.md must not contain personal paths");
 
   const verifyReport = runSetup(
     { verify: true },

@@ -903,9 +903,20 @@ test("v2.1 delegate.mjs --help, --wait, --answer, --export-md, --worktree, and -
     "--auto-archive",
     "--no-archive",
     "--archive-finished",
+    "--service-tier",
+    "--fast",
+    "--no-fast",
   ]) {
     assert.ok(helpRes.stderr.includes(flag), `--help missing ${flag}`);
   }
+
+  const badTierRes = spawnSync(
+    process.execPath,
+    [DELEGATE_SCRIPT, "codex", "--cwd", sb.workDir, "--service-tier", "turbo", "--", "hi"],
+    { env: sb.env, encoding: "utf8", windowsHide: true },
+  );
+  assert.notEqual(badTierRes.status, 0);
+  assert.match(badTierRes.stderr, /Invalid --service-tier/i);
 
   // 1b) --config --auto-archive toggle & reset
   const cfgOff = spawnSync(

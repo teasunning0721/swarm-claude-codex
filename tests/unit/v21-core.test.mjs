@@ -2003,6 +2003,152 @@ rl.on("close", () => process.exit(0));
 });
 
 // ---------------------------------------------------------------------------
+// 8c. Codex speed tier (--fast / --service-tier) invocation, parsing, persistence & follow-up inheritance
+// ---------------------------------------------------------------------------
+test("codex serviceTier: invocation builders, validation, app-server propagation, and follow-up inheritance", async (t) => {
+  const root = makeTempDir(t, "codex-tier-");
+  const swarmRoot = path.join(root, "swarm");
+  const runsDir = path.join(swarmRoot, "runs");
+  const workDir = path.join(root, "work");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1) Pure invocation builders emit service_tier config and appServerConfig.serviceTier
+  const execInv = buildCodexInvocation({
+    bin: "codex",
+    mode: "readonly",
+    serviceTier: "fast",
+    cwd: workDir,
+    prompt: "fast check",
+  });
+  assert.ok(execInv.args.includes('service_tier="fast"'));
+
+  const appInv = buildCodexAppServerInvocation({
+    bin: "codex",
+    mode: "readonly",
+    serviceTier: "fast",
+    effort: "xhigh",
+    cwd: workDir,
+    prompt: "fast app check",
+    mcpArgs: [],
+  });
+  assert.ok(appInv.args.includes('service_tier="fast"'));
+  assert.equal(appInv.appServerConfig.serviceTier, "fast");
+  assert.equal(appInv.appServerConfig.effort, "xhigh");
+
+  // 2) Invalid serviceTier rejected cleanly
+  await assert.rejects(
+    () =>
+      spawnRun({
+        agent: "codex",
+        cwd: workDir,
+        serviceTier: "turbo",
+        prompt: "bad tier",
+        swarmRoot,
+        runsDir,
+      }),
+    /Invalid --service-tier/i,
+  );
+
+  // 3) Mock Codex app-server echoes received serviceTier + effort and resolves priority
+  const tierCodexBin = createMockCli(
+    binDir,
+    "codex-tier",
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seenTiers = [];
+let tid = "tier-thread-1";
+function send(o) { console.log(JSON.stringify(o)); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex" } });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    const st = msg.params?.serviceTier || "default";
+    seenTiers.push(msg.method + ":" + st);
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { thread: { id: tid, model: "gpt-6.2-sol", reasoningEffort: "xhigh", serviceTier: st } },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "thread/started",
+      params: { thread: { id: tid, model: "gpt-6.2-sol", serviceTier: st } },
+    });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const st = msg.params?.serviceTier || "default";
+    seenTiers.push("turn/start:" + st);
+    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "t1", status: "inProgress" } } });
+    send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: tid, turnId: "t1", item: { type: "agentMessage", id: "m1", text: JSON.stringify(seenTiers) } } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: tid, turn: { id: "t1", status: "completed", items: [] } } });
+    return;
+  }
+  if (msg.method === "thread/archive") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+
+  const r1 = await spawnRun({
+    agent: "codex",
+    bin: tierCodexBin,
+    cwd: workDir,
+    effort: "xhigh",
+    serviceTier: "fast",
+    prompt: "Turn 1 fast",
+    liveSteer: true,
+    injectMcp: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(r1.ok, true, r1.stderrTail);
+  assert.equal(r1.effort, "xhigh");
+  assert.equal(r1.serviceTier, "fast");
+  assert.equal(store.readRun(r1.runId, { runsDir }).resolvedServiceTier, "fast");
+  assert.deepEqual(JSON.parse(r1.text), ["thread/start:fast", "turn/start:fast"]);
+
+  // Follow-up inherits serviceTier="fast" automatically
+  const r2 = await followUpRun(r1.runId, {
+    bin: tierCodexBin,
+    prompt: "Turn 2 inherited fast",
+    liveSteer: true,
+    injectMcp: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(r2.ok, true, r2.stderrTail);
+  assert.equal(r2.serviceTier, "fast");
+  assert.deepEqual(JSON.parse(r2.text), ["thread/resume:fast", "turn/start:fast"]);
+
+  // Follow-up can explicitly override back to "default"
+  const r3 = await followUpRun(r1.runId, {
+    bin: tierCodexBin,
+    serviceTier: "default",
+    prompt: "Turn 3 standard",
+    liveSteer: true,
+    injectMcp: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+  assert.equal(r3.ok, true, r3.stderrTail);
+  assert.equal(r3.serviceTier, "default");
+  assert.deepEqual(JSON.parse(r3.text), ["thread/resume:default", "turn/start:default"]);
+});
+
+// ---------------------------------------------------------------------------
 // 9. Portability scan across v2.1 backend-core files
 // ---------------------------------------------------------------------------
 test("v2.1 backend-core files contain zero hardcoded personal username or machine-specific paths", () => {

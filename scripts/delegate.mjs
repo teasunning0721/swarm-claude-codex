@@ -8,6 +8,7 @@ import {
   VALID_AGENTS,
   VALID_EFFORTS,
   VALID_MODES,
+  VALID_SERVICE_TIERS,
   archiveExternalSwarmCodexThreads,
   spawnRun,
   steerRun,
@@ -75,6 +76,8 @@ function printUsage() {
     "  --mode <mode>             readonly (default) | write | review",
     "  --model <model>           Optional model override",
     "  --effort <level>          Optional effort: low | medium | high | xhigh",
+    "  --service-tier <tier>     Optional Codex speed tier: fast | priority | flex | default",
+    "  --fast / --no-fast        Shortcut for --service-tier fast / default (Codex)",
     "  --title <text>            Short task title displayed in External Swarm panel",
     "  --worktree                Isolate run in a managed git worktree branch (parallel-safe writes)",
     "  --resume <id>             Resume an existing session/thread ID",
@@ -148,6 +151,7 @@ function parseCliArgs(argv) {
     modeExplicit: false,
     model: "",
     effort: "",
+    serviceTier: "",
     title: "",
     resume: "",
     parentRunId: "",
@@ -247,6 +251,14 @@ function parseCliArgs(argv) {
       opts.autoArchiveSessions = false;
       continue;
     }
+    if (arg === "--fast") {
+      opts.serviceTier = "fast";
+      continue;
+    }
+    if (arg === "--no-fast") {
+      opts.serviceTier = "default";
+      continue;
+    }
     if (arg === "--archive-finished") {
       opts.action = "archive-finished";
       continue;
@@ -316,6 +328,14 @@ function parseCliArgs(argv) {
           break;
         case "--effort":
           opts.effort = value;
+          break;
+        case "--service-tier":
+          if (!VALID_SERVICE_TIERS.has(String(value || "").trim().toLowerCase())) {
+            throw new Error(
+              `Invalid --service-tier value: ${value} (expected fast, priority, flex, or default)`,
+            );
+          }
+          opts.serviceTier = String(value).trim().toLowerCase();
           break;
         case "--title":
           opts.title = value;
@@ -1038,6 +1058,7 @@ async function main() {
     mode: opts.mode,
     model: opts.model,
     effort: opts.effort,
+    serviceTier: opts.serviceTier || undefined,
     title: opts.title,
     resume: opts.resume,
     conversationId: opts.conversationId || undefined,
@@ -1071,6 +1092,8 @@ async function main() {
     contextWindow: result.contextWindow || result.meta?.contextWindow || null,
     cwd: result.cwd,
     model: result.model,
+    effort: result.effort || result.meta?.effort || "",
+    serviceTier: result.serviceTier || result.meta?.resolvedServiceTier || result.meta?.serviceTier || "",
     sessionId: result.sessionId,
     sessionArchived: Boolean(result.sessionArchived ?? result.meta?.sessionArchived),
     exitCode: result.exitCode,
@@ -1099,6 +1122,8 @@ async function main() {
       `exit=${payload.exitCode}`,
       `duration=${(payload.durationMs / 1000).toFixed(1)}s`,
       payload.model ? `model=${payload.model}` : "",
+      payload.effort ? `effort=${payload.effort}` : "",
+      payload.serviceTier && payload.serviceTier !== "default" ? `tier=${payload.serviceTier}` : "",
       payload.sessionId ? `sessionId=${payload.sessionId}` : "",
       payload.worktree?.branch ? `branch=${payload.worktree.branch}` : "",
       payload.changedFiles.length > 0 ? `changed=${payload.changedFiles.length}` : "",

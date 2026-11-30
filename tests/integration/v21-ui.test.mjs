@@ -147,6 +147,8 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
+  assert.equal(cap.json?.version, "2.2.0", "capabilities.version must match unified v2.2.0 release");
+  assert.deepEqual(cap.json?.serviceTiers, ["fast", "priority", "flex", "default"]);
   assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
   assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
   const runsSnap = await sidecar.fetchJson("/api/runs");
@@ -206,13 +208,20 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   const resetSettings = await sidecar.fetchJson("/api/settings");
   assert.equal(resetSettings.json?.settings?.autoArchiveSessions, true);
 
-  // 3. POST /api/runs/spawn validates worktree must be boolean
+  // 3. POST /api/runs/spawn validates worktree must be boolean & serviceTier must be string
   const badWt = await sidecar.fetchJson("/api/runs/spawn", {
     method: "POST",
     body: JSON.stringify({ agent: "claude", prompt: "hi", cwd: repoDir, worktree: "yes" }),
   });
   assert.equal(badWt.status, 400);
   assert.match(badWt.json?.error || "", /worktree/i);
+
+  const badTier = await sidecar.fetchJson("/api/runs/spawn", {
+    method: "POST",
+    body: JSON.stringify({ agent: "codex", prompt: "hi", cwd: repoDir, serviceTier: 123 }),
+  });
+  assert.equal(badTier.status, 400);
+  assert.match(badTier.json?.error || "", /serviceTier/i);
 
   // 4. Spawn real run with worktree: true -> completes -> cleanup via POST /api/runs/:id/worktree/cleanup
   const spawned = await sidecar.fetchJson("/api/runs/spawn", {

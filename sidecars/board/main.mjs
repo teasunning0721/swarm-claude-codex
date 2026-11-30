@@ -55,7 +55,7 @@ function readPackageVersion() {
       // Try next metadata file
     }
   }
-  return "2.0.0";
+  return "2.2.0";
 }
 
 const PKG_VERSION = readPackageVersion();
@@ -347,7 +347,8 @@ function runsSignature(payload) {
         ? r.steerQueue.filter((s) => s.status === "delivered").length
         : 0;
       const steerSig = `${r.steerChannel?.protocol || ""}:${steerLen}:${steerDelivered}`;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
+      const tierSig = `${r.effort || ""}:${r.resolvedServiceTier || r.serviceTier || ""}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${tierSig}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
     })
     .join("|");
   return `${settingsSig}#${runsSig}`;
@@ -587,6 +588,7 @@ const server = http.createServer(async (req, res) => {
       }),
       modes: ["readonly", "write", "review"],
       efforts: ["low", "medium", "high", "xhigh"],
+      serviceTiers: ["fast", "priority", "flex", "default"],
     });
     return;
   }
@@ -773,6 +775,13 @@ const server = http.createServer(async (req, res) => {
       if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
         throw new HttpError(400, "Invalid effort");
       }
+      if (
+        body.serviceTier !== undefined &&
+        body.serviceTier !== null &&
+        typeof body.serviceTier !== "string"
+      ) {
+        throw new HttpError(400, "Invalid serviceTier");
+      }
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
@@ -827,6 +836,7 @@ const server = http.createServer(async (req, res) => {
         mode: typeof body.mode === "string" ? body.mode : undefined,
         model: typeof body.model === "string" ? body.model : undefined,
         effort: typeof body.effort === "string" ? body.effort : undefined,
+        serviceTier: typeof body.serviceTier === "string" ? body.serviceTier : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
@@ -931,6 +941,13 @@ const server = http.createServer(async (req, res) => {
       if (body.effort !== undefined && body.effort !== null && typeof body.effort !== "string") {
         throw new HttpError(400, "Invalid effort");
       }
+      if (
+        body.serviceTier !== undefined &&
+        body.serviceTier !== null &&
+        typeof body.serviceTier !== "string"
+      ) {
+        throw new HttpError(400, "Invalid serviceTier");
+      }
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
@@ -947,6 +964,7 @@ const server = http.createServer(async (req, res) => {
         mode: typeof body.mode === "string" ? body.mode : undefined,
         model: typeof body.model === "string" ? body.model : undefined,
         effort: typeof body.effort === "string" ? body.effort : undefined,
+        serviceTier: typeof body.serviceTier === "string" ? body.serviceTier : undefined,
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
