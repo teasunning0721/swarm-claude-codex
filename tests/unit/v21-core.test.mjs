@@ -1755,6 +1755,91 @@ rl.on("close", () => process.exit(0));
   assert.equal(codexFinal.text, "CODEX_FINAL:MID_NOTE_1::INTERRUPT_TARGET_NOW");
   assert.equal(codexFinal.usage?.inputTokens, 120);
   assert.equal(codexFinal.usage?.outputTokens, 45);
+
+  // 4) Codex startup race: steer arriving after thread/start but before turn/start resolves
+  //    must wait in queuedBeforeReady and deliver via turn/steer (not turn/start)
+  const slowStartCodexBin = createMockCli(
+    binDir,
+    "codex-slow-turn-start",
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const threadId = "01900000-0000-7000-8000-000000008888";
+let activeTurnId = "";
+let turnStartCount = 0;
+function send(obj) { console.log(JSON.stringify(obj)); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex-slow" } });
+    return;
+  }
+  if (msg.method === "thread/start") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: threadId, model: "gpt-6.2-astra" } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnStartCount += 1;
+    const myTurnId = "slow-turn-" + turnStartCount;
+    setTimeout(() => {
+      activeTurnId = myTurnId;
+      send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: activeTurnId, status: "inProgress" } } });
+      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: activeTurnId } } });
+    }, 180);
+    return;
+  }
+  if (msg.method === "turn/steer") {
+    const txt = msg.params?.input?.[0]?.text || "";
+    send({ jsonrpc: "2.0", id: msg.id, result: { turnId: activeTurnId } });
+    send({ jsonrpc: "2.0", method: "item/completed", params: { threadId, turnId: activeTurnId, item: { type: "agentMessage", id: "msg-race", text: "CODEX_RACE_OK:" + turnStartCount + ":" + txt } } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: activeTurnId, status: "completed", items: [] } } });
+    activeTurnId = "";
+    return;
+  }
+  if (msg.method === "thread/archive") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+  );
+
+  const slowHandle = await spawnRun({
+    agent: "codex",
+    bin: slowStartCodexBin,
+    cwd: workDir,
+    prompt: "Delayed initial turn",
+    liveSteer: true,
+    injectMcp: false,
+    wait: false,
+    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    swarmRoot,
+    runsDir,
+  });
+
+  // Wait until thread/start has persisted sessionId, while turn/start is still delayed (180ms)
+  const waitThreadDeadline = Date.now() + 3000;
+  while (Date.now() < waitThreadDeadline) {
+    const meta = store.readRun(slowHandle.runId, { reconcileStale: false, runsDir });
+    if (meta?.sessionId === "01900000-0000-7000-8000-000000008888") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  const raceSteer = await steerRun(
+    slowHandle.runId,
+    { message: "PRE_TURN_STEER", sender: "claude", mode: "steer", waitForDeliveryMs: 3000 },
+    { runsDir },
+  );
+  assert.equal(raceSteer.ok, true, raceSteer.reason);
+  assert.equal(raceSteer.delivered, true);
+  assert.equal(raceSteer.deliveryMethod, "codex-app-server");
+
+  const slowFinal = await slowHandle.promise;
+  assert.equal(slowFinal.ok, true, slowFinal.stderrTail);
+  assert.equal(slowFinal.text, "CODEX_RACE_OK:1:PRE_TURN_STEER");
 });
 
 // ---------------------------------------------------------------------------
