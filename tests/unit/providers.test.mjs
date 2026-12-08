@@ -11,7 +11,7 @@ import * as mcp from "../../lib/mcp-server.mjs";
 import * as providers from "../../lib/providers.mjs";
 import * as models from "../../lib/models.mjs";
 import { PROVIDER_ORDER, SwarmError } from "../../lib/providers.mjs";
-import { getProviderConfigPaths } from "../../lib/paths.mjs";
+import { getProviderConfigPaths, getRunsDir, getSwarmRoot } from "../../lib/paths.mjs";
 import { createRun, readRun, runDir, readSettings, updateRun, updateSettings } from "../../lib/store.mjs";
 import { getProviderMcpStatus, syncProviderMcp } from "../../lib/host-mcp.mjs";
 import { getCliInstallPlan, runSetup } from "../../scripts/setup.mjs";
@@ -512,6 +512,10 @@ test("DSH cleanup and follow-up preserve original cwd, mode and permission prese
   assert.equal(resumed.ok, true, resumed.stderrTail);
   assert.equal(resumed.meta.permissionPreset, "workspace-write");
   assert.equal(after(capture(sb).args, "--session-id"), result.sessionId);
+  const alias = aliasDirectory(sb.home, "alternate-cwd", sb.home);
+  const fromAlias = await runner.followUpRun(result.runId, { ...opts, cwd: alias });
+  assert.equal(fromAlias.ok, true, fromAlias.stderrTail);
+  assert.equal(fromAlias.meta.cwd, result.meta.cwd);
   const aborted = await runner.spawnRun({ ...opts, signal: AbortSignal.abort() });
   assert.equal(aborted.ok, false);
   assert.equal(aborted.status, "killed");
@@ -888,9 +892,20 @@ function stageProbeBin(sb, name, source, { wrapper = false } = {}) {
     "#!/bin/sh\nexec " + quote(process.execPath) + " " + quote(entry) + ' "$@"\n');
 }
 
+function aliasDirectory(dir, name, target) {
+  const alias = path.join(dir, name);
+  fs.symlinkSync(target, alias, process.platform === "win32" ? "junction" : "dir");
+  return alias;
+}
+
 function alternateBinPath(bin) {
   const dotted = `${path.dirname(bin)}${path.sep}.${path.sep}${path.basename(bin)}`;
-  return process.platform === "win32" ? dotted.replace(/\\/g, "/").toLowerCase() : dotted;
+  if (process.platform === "win32") return dotted.replace(/\\/g, "/").toLowerCase();
+  const mixedCase = path.join(path.dirname(bin), path.basename(bin).toUpperCase());
+  if (fs.existsSync(mixedCase) && fs.realpathSync.native(mixedCase) === fs.realpathSync.native(bin)) {
+    return mixedCase;
+  }
+  return dotted;
 }
 
 test("AGY model refresh is deduplicated and discovery labels sources in display order", async (t) => {
@@ -909,6 +924,8 @@ test("AGY model refresh is deduplicated and discovery labels sources in display 
   assert.equal(duplicate, pending);
   assert.deepEqual(result, { ok: true, models: expectedModels, cached: false });
   assert.deepEqual(models.getCachedAgyModels(alternate), expectedModels);
+  const alias = aliasDirectory(home, "alternate-bin-dir", home);
+  assert.deepEqual(models.getCachedAgyModels(path.join(alias, path.basename(bin))), expectedModels);
   assert.equal((await models.refreshAgyModelsAsync({ bin: alternate, env })).cached, true);
   assert.equal(models.getCachedAgyModels(bin + ".other"), null);
   const opts = { env, homeDir: home, agyBin: bin, overrides: { agy: { defaultModel: "override/model" } } };
@@ -956,6 +973,8 @@ test("version probe sanitizes env, supports executables and Node scripts, and ca
     assert.equal(result.version, "1.2.3-beta.1");
     assert.equal(runner.getCachedProviderVersion("gpt", bin), result.version);
     assert.equal(runner.getCachedProviderVersion("codex", alternateBinPath(bin)), result.version);
+    const alias = aliasDirectory(sb.home, "alternate-bin-" + wrapper, sb.home);
+    assert.equal(runner.getCachedProviderVersion("codex", path.join(alias, path.basename(bin))), result.version);
     fs.appendFileSync(bin, "\n");
     assert.equal(runner.getCachedProviderVersion("codex", bin), null);
   }
@@ -971,6 +990,9 @@ test("version probe sanitizes env, supports executables and Node scripts, and ca
 
 test("live probe can test a disabled provider and cleans its isolated run and cwd", async (t) => {
   const sb = sandbox(t);
+  const scratch = fs.mkdirSync(path.join(sb.home, "probe scratch"), { recursive: true });
+  const alias = aliasDirectory(sb.home, "temp-alias", scratch);
+  t.mock.method(os, "tmpdir", () => alias);
   const entry = stageProbeBin(sb, "live", `
     import fs from "node:fs";
     fs.writeFileSync(process.env.PROBE_CAPTURE, JSON.stringify({
@@ -990,12 +1012,58 @@ test("live probe can test a disabled provider and cleans its isolated run and cw
   assert.equal(result.output, "OK");
   const probe = JSON.parse(fs.readFileSync(sb.env.PROBE_CAPTURE, "utf8"));
   assert.match(path.basename(probe.root), /^ext-swarm-probe-/);
+  assert.equal(path.dirname(probe.root), fs.realpathSync.native(scratch));
   assert.equal(probe.cwd, path.join(probe.root, "cwd"));
   assert.equal(probe.depth, "1");
   assert.equal(probe.maxDepth, "1");
   assert.ok(probe.argv.includes("Reply with exactly OK"));
   assert.equal(fs.existsSync(probe.root), false);
   assert.deepEqual(fs.readdirSync(sb.runsDir), []);
+});
+
+test("POSIX state and host paths honor the supplied HOME, including spaces", () => {
+  const home = "/custom home/User";
+  const env = { HOME: home, USERPROFILE: "/not-the-posix-home" };
+  const swarmRoot = path.posix.join(home, "Library", "Application Support", "agy-external-swarm");
+  assert.equal(getSwarmRoot(env, "darwin"), swarmRoot);
+  assert.equal(getRunsDir(env, "darwin"), path.posix.join(swarmRoot, "runs"));
+  const config = getProviderConfigPaths({ env, platform: "darwin" });
+  assert.equal(config.claude.mcpConfig, path.posix.join(home, ".claude.json"));
+  assert.equal(config.dsh.homeDir, path.posix.join(home, ".dsh"));
+  const override = String.raw`/custom home/with\backslash`;
+  assert.equal(getSwarmRoot({ ...env, AGY_SWARM_CONSOLE_DIR: override }, "darwin"), override);
+});
+
+test("MCP registration through an alias of the installed plugin is not stale", (t) => {
+  const sb = sandbox(t);
+  const pluginRoot = path.join(sb.home, "Application Support", "external-swarm");
+  put(path.join(pluginRoot, "lib", "mcp-server.mjs"), "");
+  const alias = aliasDirectory(sb.home, "plugin-alias", pluginRoot);
+  const opts = { env: sb.env, homeDir: sb.home };
+  assert.equal(syncProviderMcp("kimi", { ...opts, pluginRoot: alias }).ok, true);
+  const status = getProviderMcpStatus("kimi", { ...opts, pluginRoot });
+  assert.equal(status.registered, true);
+  assert.equal(status.stale, false);
+});
+
+test("MCP sync preserves an existing POSIX config mode and creates a private backup", (t) => {
+  const sb = sandbox(t);
+  const opts = { env: sb.env, homeDir: sb.home, pluginRoot: root };
+  const file = put(getProviderConfigPaths(opts).kimi.mcpConfig, "{}\n");
+  const posix = process.platform !== "win32";
+  if (posix) fs.chmodSync(file, 0o640);
+  const oldMask = posix ? process.umask(0o077) : undefined;
+  try {
+    const { ok, backupPath } = syncProviderMcp("kimi", opts);
+    assert.equal(ok, true);
+    assert.equal(fs.readFileSync(backupPath, "utf8"), "{}\n");
+    if (posix) {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+      assert.equal(fs.statSync(backupPath).mode & 0o777, 0o600);
+    }
+  } finally {
+    if (posix) process.umask(oldMask);
+  }
 });
 
 test("failed run diagnosis is persisted and MCP injection metadata reflects supported adapters", async (t) => {

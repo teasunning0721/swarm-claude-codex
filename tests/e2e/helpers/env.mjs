@@ -373,11 +373,16 @@ main().catch((err) => {
 });
 `;
 
-  if (process.platform === "win32") {
-    const base = name.replace(/\.(cmd|bat|exe)$/i, "");
-    const implPath = path.join(dir, `${base}.impl.mjs`);
+  return createNodeCliShim(dir, name, implCode);
+}
+
+export function createNodeCliShim(dir, name, source) {
+  const win = process.platform === "win32";
+  const base = win ? name.replace(/\.(cmd|bat|exe)$/i, "") : name;
+  const implPath = path.join(dir, `${base}.impl.mjs`);
+  fs.writeFileSync(implPath, source, "utf8");
+  if (win) {
     const cmdPath = path.join(dir, `${base}.cmd`);
-    fs.writeFileSync(implPath, implCode, "utf8");
     fs.writeFileSync(
       cmdPath,
       `@echo off\r\n"${process.execPath}" "${implPath}" %*\r\n`,
@@ -387,7 +392,9 @@ main().catch((err) => {
   }
 
   const binPath = path.join(dir, name);
-  fs.writeFileSync(binPath, `#!${process.execPath}\n${implCode}`, { mode: 0o755 });
+  // A shebang interpreter cannot be a Node path containing spaces.
+  const quote = (s) => "'" + s.replace(/'/g, "'\\''") + "'";
+  fs.writeFileSync(binPath, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(implPath)} "$@"\n`, { mode: 0o755 });
   fs.chmodSync(binPath, 0o755);
   return binPath;
 }

@@ -3,7 +3,6 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -14,6 +13,7 @@ import {
   getPluginRoot,
   getSwarmRoot,
   realpathNativeSafe,
+  resolveHomeDir,
 } from "../lib/paths.mjs";
 import {
   syncProviderMcp, removeProviderMcp, getProviderMcpStatus,
@@ -264,25 +264,22 @@ function realpathSafe(p) {
   return realpathNativeSafe(p);
 }
 
-function lstatSafe(p) {
+function lstatSafe(p, options) {
   try {
-    return fs.lstatSync(p);
+    return fs.lstatSync(p, options);
   } catch {
     return null;
   }
 }
 
-function sameResolvedPath(a, b, platform = process.platform) {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
-  return platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-}
-
-function isInPlaceDir(srcDir, dstDir, platform = process.platform) {
-  const dstStat = lstatSafe(dstDir);
+function isInPlaceDir(srcDir, dstDir) {
+  const dstStat = lstatSafe(dstDir, { bigint: true });
   if (!dstStat) return false;
   if (dstStat.isSymbolicLink()) {
-    return sameResolvedPath(srcDir, dstDir, platform);
+    // Compare the link itself, not its target. An independently installed link
+    // must still be removable even when it points at the source directory.
+    const srcStat = lstatSafe(srcDir, { bigint: true });
+    return srcStat?.isSymbolicLink() && srcStat.dev === dstStat.dev && srcStat.ino === dstStat.ino;
   }
   return realpathSafe(srcDir) === realpathSafe(dstDir);
 }
@@ -408,7 +405,7 @@ export function parseCodexSectionVerify(sectionOrBody) {
 export function runSetup(options = {}, context = {}) {
   const env = context.env || process.env;
   const platform = context.platform || process.platform;
-  const homeDir = context.homeDir || os.homedir();
+  const homeDir = context.homeDir || resolveHomeDir(env, platform);
   const sourcePluginDir = context.sourcePluginDir || getPluginRoot();
   const hostPaths = getHostConfigPaths(env, platform, homeDir);
 
@@ -613,7 +610,7 @@ export function runSetup(options = {}, context = {}) {
 
   if (options.uninstall) {
     if (!options.skipAntigravity) {
-      const sameDir = isInPlaceDir(sourcePluginDir, installedPluginDir, platform);
+      const sameDir = isInPlaceDir(sourcePluginDir, installedPluginDir);
       const exists = Boolean(lstatSafe(installedPluginDir));
       if (exists && !sameDir) {
         if (!options.dryRun) {
@@ -663,7 +660,7 @@ export function runSetup(options = {}, context = {}) {
       for (const skillName of SKILL_NAMES) {
         const srcSkill = path.join(sourcePluginDir, "skills", skillName);
         const dstSkill = path.join(hostPaths.antigravitySkillsDir, skillName);
-        const sameDir = isInPlaceDir(srcSkill, dstSkill, platform);
+        const sameDir = isInPlaceDir(srcSkill, dstSkill);
         const exists = Boolean(lstatSafe(dstSkill));
         if (exists && !sameDir) {
           if (!options.dryRun) {
@@ -756,7 +753,7 @@ export function runSetup(options = {}, context = {}) {
 
   // Install / update mode
   if (!options.skipAntigravity) {
-    const sameDir = isInPlaceDir(sourcePluginDir, installedPluginDir, platform);
+    const sameDir = isInPlaceDir(sourcePluginDir, installedPluginDir);
     if (!sameDir) {
       if (!options.dryRun) {
         const existingStat = lstatSafe(installedPluginDir);
@@ -833,7 +830,7 @@ export function runSetup(options = {}, context = {}) {
       const srcSkill = path.join(sourcePluginDir, "skills", skillName);
       const dstSkill = path.join(hostPaths.antigravitySkillsDir, skillName);
       if (!fs.existsSync(srcSkill)) continue;
-      if (isInPlaceDir(srcSkill, dstSkill, platform)) {
+      if (isInPlaceDir(srcSkill, dstSkill)) {
         steps.push({
           target: `skill:${skillName}`,
           action: "in-place",

@@ -593,6 +593,15 @@ test("F6 regression: --link install -> --uninstall removes links without deletin
   assert.equal(fs.lstatSync(skillDst1).isSymbolicLink(), true);
   assert.equal(fs.lstatSync(skillDst2).isSymbolicLink(), true);
 
+  const pluginsAlias = path.join(sb.root, "plugins alias");
+  fs.symlinkSync(path.dirname(pluginDst), pluginsAlias, process.platform === "win32" ? "junction" : "dir");
+  const aliasUninst = runSetup(
+    { uninstall: true, yes: true, skipClaude: true, skipCodex: true, skipSkills: true },
+    { env: sb.env, homeDir: sb.home, sourcePluginDir: path.join(pluginsAlias, "external-swarm") },
+  );
+  assert.equal(aliasUninst.steps.find((s) => s.target === "antigravity-plugin")?.action, "skip-self");
+  assert.equal(fs.lstatSync(pluginDst).isSymbolicLink(), true);
+
   const uninstRes = runSetup(
     { uninstall: true, yes: true },
     { env: sb.env, homeDir: sb.home, sourcePluginDir: srcRepo },

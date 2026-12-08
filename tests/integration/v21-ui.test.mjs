@@ -13,7 +13,7 @@ import {
 import { createManagedWorktree } from "../../lib/worktree.mjs";
 import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
 import { waitForCondition } from "../e2e/helpers/cli.mjs";
-import { createCliStub, createIsolatedConfigEnv } from "../e2e/helpers/env.mjs";
+import { createCliStub, createIsolatedConfigEnv, createNodeCliShim } from "../e2e/helpers/env.mjs";
 import { startSidecar } from "../e2e/helpers/sidecar.mjs";
 
 function withCleanup(t, sandbox) {
@@ -962,30 +962,19 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
 
 function createVersionedCliStub(dir, name, { version = "2.5.3", ...stubOpts } = {}) {
   const innerBin = createCliStub(dir, `${name}-inner`, stubOpts);
-  const implPath = path.join(dir, `${name}.ver.mjs`);
-  const wrapperCode = `import { spawnSync } from "node:child_process";
+  return createNodeCliShim(dir, name, `import { spawnSync } from "node:child_process";
 import process from "node:process";
 const argv = process.argv.slice(2);
 if (argv.includes("--version") || argv.includes("-v")) {
   console.log(${JSON.stringify(`${name} ${version}`)});
-  process.exit(0);
+} else {
+  const r = spawnSync(${JSON.stringify(innerBin)}, argv, {
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+  process.exitCode = r.status ?? 1;
 }
-const r = spawnSync(${JSON.stringify(innerBin)}, argv, {
-  stdio: "inherit",
-  shell: process.platform === "win32",
-});
-process.exit(r.status ?? 1);
-`;
-  fs.writeFileSync(implPath, wrapperCode, "utf8");
-  if (process.platform === "win32") {
-    const cmdPath = path.join(dir, `${name}.cmd`);
-    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${implPath}" %*\r\n`, "utf8");
-    return cmdPath;
-  }
-  const shPath = path.join(dir, name);
-  fs.writeFileSync(shPath, `#!${process.execPath}\n${wrapperCode}`, { mode: 0o755 });
-  fs.chmodSync(shPath, 0o755);
-  return shPath;
+`);
 }
 
 test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Unsync/Sync All, Check CLI/Live Test, DSH profiles, Diagnosis & Steer guard, Re-run & Spawn memory, and 320px/360px zero overflow", async (t) => {
