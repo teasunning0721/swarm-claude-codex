@@ -52,6 +52,19 @@ export function assertIsolatedStore(swarmDir) {
   return resolved;
 }
 
+export function isolateHostContextEnv(baseEnv) {
+  const env = { ...baseEnv };
+  const hostKeys = new Set([
+    "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_CONVERSATION_ID",
+    "CODEX_HOME", "CODEX_THREAD_ID", "CLAUDE_CONFIG_DIR", "CLAUDE_SESSION_ID", "EXTERNAL_SWARM_HOST_CONTEXT",
+  ]);
+  for (const key of Object.keys(env)) {
+    if (hostKeys.has(key.toUpperCase())) delete env[key];
+  }
+  env.EXTERNAL_SWARM_HOST_CONTEXT = "0";
+  return env;
+}
+
 function stripInjectedEnv(baseEnv) {
   const env = { ...baseEnv };
   let pathVal;
@@ -81,7 +94,7 @@ function stripInjectedEnv(baseEnv) {
   delete env.PORT;
   delete env.CLAUDE_BIN;
   delete env.CODEX_BIN;
-  return env;
+  return isolateHostContextEnv(env);
 }
 
 export function removeDirBestEffort(dirPath) {

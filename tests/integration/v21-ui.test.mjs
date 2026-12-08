@@ -147,7 +147,7 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json?.version, "2.3.0", "capabilities.version must match unified v2.3.0 release");
+  assert.equal(cap.json?.version, "2.4.0", "capabilities.version must match unified v2.4.0 release");
   assert.deepEqual(cap.json?.serviceTiers, ["fast", "priority", "flex", "default"]);
   assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
   assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
@@ -801,11 +801,11 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   await cdp.waitForSelector("#detail-changed-files");
   await cdp.waitForFunction(() => document.querySelector("#timeline").textContent.includes("Read src/index.mjs"));
 
-  // Default density is Detailed -> shows tool and think events
+  // Default density is Detailed -> shows collapsed think and tool rows
   const detailedCheck = await cdp.evaluate(`({
     detailedOn: document.querySelector('#detail-density-toggle [data-density="detailed"]').classList.contains('on'),
     timelineText: document.querySelector('#timeline').textContent,
-    collapsibleRows: [...document.querySelectorAll('#timeline .ev-row.ev-collapsible')].map((row) => ({
+    collapsibleRows: [...document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key]')].map((row) => ({
       badge: row.querySelector('.ev-badge')?.textContent?.trim(),
       preview: row.querySelector('.ev-cmd-preview')?.textContent?.trim(),
       expanded: row.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
@@ -813,15 +813,25 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
       exitPill: row.querySelector('.ev-cmd-pill.ok, .ev-cmd-pill.err')?.textContent?.trim() || '',
       linesPill: row.querySelector('.ev-cmd-pill.lines')?.textContent?.trim() || '',
     })),
-    toggleAllLabel: document.querySelector('#btn-toggle-all-tools')?.textContent?.trim(),
-    toggleAllVisible: !document.querySelector('#btn-toggle-all-tools')?.classList.contains('hidden'),
+    chatterRows: [...document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-chatter-key]')].map((row) => ({
+      badge: row.querySelector('.ev-badge')?.textContent?.trim(),
+      preview: row.querySelector('.ev-cmd-preview')?.textContent?.trim(),
+      expanded: row.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      detailHidden: Boolean(row.querySelector('.ev-cmd-detail')?.hidden),
+    })),
+    toggleAllLabel: document.querySelector('#btn-toggle-all-events')?.textContent?.trim(),
+    toggleAllVisible: !document.querySelector('#btn-toggle-all-events')?.classList.contains('hidden'),
   })`);
   assert.equal(detailedCheck.detailedOn, true);
   assert.match(detailedCheck.timelineText, /Internal hidden reasoning chatter/);
   assert.match(detailedCheck.timelineText, /Read src\/index\.mjs/);
   assert.equal(detailedCheck.collapsibleRows.length, 4, "Expected 4 collapsible command/tool rows");
-  assert.equal(detailedCheck.toggleAllVisible, true, "Expand tools button must be visible");
-  assert.equal(detailedCheck.toggleAllLabel, "Expand tools");
+  assert.equal(detailedCheck.chatterRows.length, 1, "Expected 1 default-collapsed THINK row");
+  assert.equal(detailedCheck.chatterRows[0].badge, "THINK");
+  assert.equal(detailedCheck.chatterRows[0].expanded, "false", "THINK row must default collapsed");
+  assert.equal(detailedCheck.chatterRows[0].detailHidden, true, "THINK detail body must be hidden by default");
+  assert.equal(detailedCheck.toggleAllVisible, true, "Expand all button must be visible");
+  assert.equal(detailedCheck.toggleAllLabel, "Expand all");
 
   // All command & tool rows MUST start collapsed by default with unwrapped clean previews
   for (const row of detailedCheck.collapsibleRows) {
@@ -841,9 +851,9 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   assert.equal(detailedCheck.collapsibleRows[3].preview, "Read src/index.mjs");
 
   // Click CMD✓ header -> expands cleanly and exposes full raw command & output
-  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible .ev-cmd-toggle')[1].click()`);
+  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key] .ev-cmd-toggle')[1].click()`);
   const expandedCmdState = await cdp.evaluate(`(() => {
-    const row = document.querySelectorAll('#timeline .ev-row.ev-collapsible')[1];
+    const row = document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key]')[1];
     return {
       isOpen: row.classList.contains('is-open'),
       expanded: row.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
@@ -860,30 +870,30 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
 
   // Expanded state persists across filter switch (All -> Tools -> All)
   await cdp.click('.ev-filter[data-ev-filter="tool"]');
-  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length === 1);
+  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key].is-open').length === 1);
   await cdp.click('.ev-filter[data-ev-filter="all"]');
-  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible').length === 4);
+  await cdp.waitForFunction(() => document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key]').length === 4);
   const persistedAfterFilter = await cdp.evaluate(
-    `document.querySelectorAll('#timeline .ev-row.ev-collapsible')[1].classList.contains('is-open')`,
+    `document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key]')[1].classList.contains('is-open')`,
   );
   assert.equal(persistedAfterFilter, true, "Expanded command state must persist across filter switch");
 
-  // Expand all tools -> Collapse all tools
-  await cdp.click("#btn-toggle-all-tools");
+  // Expand all -> Collapse all (toggles both THINK and tool rows)
+  await cdp.click("#btn-toggle-all-events");
   const afterExpandAll = await cdp.evaluate(`({
     openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
-    btnText: document.querySelector('#btn-toggle-all-tools').textContent.trim(),
+    btnText: document.querySelector('#btn-toggle-all-events').textContent.trim(),
   })`);
-  assert.equal(afterExpandAll.openCount, 4);
-  assert.equal(afterExpandAll.btnText, "Collapse tools");
+  assert.equal(afterExpandAll.openCount, 5);
+  assert.equal(afterExpandAll.btnText, "Collapse all");
 
-  await cdp.click("#btn-toggle-all-tools");
+  await cdp.click("#btn-toggle-all-events");
   const afterCollapseAll = await cdp.evaluate(`({
     openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
-    btnText: document.querySelector('#btn-toggle-all-tools').textContent.trim(),
+    btnText: document.querySelector('#btn-toggle-all-events').textContent.trim(),
   })`);
   assert.equal(afterCollapseAll.openCount, 0);
-  assert.equal(afterCollapseAll.btnText, "Expand tools");
+  assert.equal(afterCollapseAll.btnText, "Expand all");
 
   // Flip to Compact -> hides tool, think, routine START; keeps note, question, warn, child_spawn, text, final
   await cdp.click('#detail-density-toggle [data-density="compact"]');
@@ -905,7 +915,7 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   // Flip back to Detailed and expand one command before narrow viewport overflow check
   await cdp.click('#detail-density-toggle [data-density="detailed"]');
   await cdp.waitForFunction(() => document.querySelector("#timeline").textContent.includes("Read src/index.mjs"));
-  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible .ev-cmd-toggle')[1].click()`);
+  await cdp.evaluate(`document.querySelectorAll('#timeline .ev-row.ev-collapsible[data-tool-key] .ev-cmd-toggle')[1].click()`);
 
   // 5. Changed Files disclosure
   const changedCount = await cdp.text("#changed-files-count");
@@ -1187,12 +1197,16 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     isFilteredCls: document.querySelector('[data-testid="provider-strip-codex"]')?.classList.contains('is-filtered'),
     visibleIds: [...document.querySelectorAll('#runs-list .run-card')].map((el) => el.dataset.runId),
     hasFilterBar: Boolean(document.querySelector('[data-testid="provider-strip-filterbar"]')),
-    providersCount: document.querySelector('#providers-count-badge')?.textContent?.trim(),
+    hasCountBadge: Boolean(document.querySelector('#providers-count-badge')),
+    providersAriaLabel: document.querySelector('#btn-providers')?.getAttribute('aria-label') || '',
+    providersTitle: document.querySelector('#btn-providers')?.getAttribute('title') || '',
   })`);
   assert.equal(filterStateOverview.isFilteredCls, true);
   assert.deepEqual(filterStateOverview.visibleIds, ["v23_codex_child"]);
   assert.equal(filterStateOverview.hasFilterBar, true);
-  assert.equal(filterStateOverview.providersCount, "6", "Clicking #provider-strip MUST NOT globally disable codex");
+  assert.equal(filterStateOverview.hasCountBadge, false, "#providers-count-badge bubble must be completely removed");
+  assert.match(filterStateOverview.providersAriaLabel, /6\/6/, "Clicking #provider-strip MUST NOT globally disable codex");
+  assert.match(filterStateOverview.providersTitle, /6\/6/, "Header providers button title must show 6/6 active");
 
   const settingsAfterStripClick = await sidecar.fetchJson("/api/settings");
   assert.equal(settingsAfterStripClick.json?.settings?.enabledAgents?.codex, true, "codex must remain enabled in backend settings");
@@ -1389,8 +1403,14 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     },
     { timeoutMs: 5000, label: "kimi disabled persisted in /api/settings" },
   );
-  const badgeAfterDisable = await cdp.text("#providers-count-badge");
-  assert.equal(badgeAfterDisable?.trim(), "5");
+  const headerAfterDisable = await cdp.evaluate(`({
+    hasCountBadge: Boolean(document.querySelector('#providers-count-badge')),
+    ariaLabel: document.querySelector('#btn-providers')?.getAttribute('aria-label') || '',
+    title: document.querySelector('#btn-providers')?.getAttribute('title') || '',
+  })`);
+  assert.equal(headerAfterDisable.hasCountBadge, false, "#providers-count-badge must not exist");
+  assert.match(headerAfterDisable.ariaLabel, /5\/6/, "Header providers aria-label must reflect 5/6 after disabling kimi");
+  assert.match(headerAfterDisable.title, /5\/6/, "Header providers title must reflect 5/6 after disabling kimi");
 
   // Close Providers Modal -> verify disabled kimi pill shows Off and STILL filters historical kimi runs!
   await cdp.click("#btn-providers-close");
@@ -1616,5 +1636,505 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
 
   await cdp.click("#btn-providers-close");
   await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+  cdp.assertNoRuntimeErrors();
+});
+
+test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation & Fast switch, defaultsSig invalidation, Host Context UI & Detail preview, streaming THINK/MSG coalescing & default folding, and 320px/360px zero overflow", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createIsolatedConfigEnv("ext-swarm-v24-cdp-");
+  const onCleanup = withCleanup(t, sb);
+
+  const claudeBin = createVersionedCliStub(sb.binDir, "claude", { version: "2.2.0", agent: "claude", responseText: "OK" });
+  const codexBin = createVersionedCliStub(sb.binDir, "codex", { version: "0.180.0", agent: "codex", responseText: "OK" });
+  const agyBin = createVersionedCliStub(sb.binDir, "agy", { version: "1.6.0", agent: "claude", responseText: "OK" });
+  const dshBin = createVersionedCliStub(sb.binDir, "dsh", { version: "1.1.0", agent: "claude", responseText: "OK" });
+  const kimiBin = createVersionedCliStub(sb.binDir, "kimi", { version: "2.6.0", agent: "claude", responseText: "OK" });
+  const minimaxBin = createVersionedCliStub(sb.binDir, "mcode", { version: "1.2.0", agent: "claude", responseText: "OK" });
+
+  // Seed completed run with Host Context digest + fragmented THINK/MSG + intermediate chatter + final conclusion
+  const baseTs = Date.now() - 8000;
+  seedRunMetaAndEvents(
+    sb.runsDir,
+    {
+      runId: "v24_folded_run",
+      agent: "kimi",
+      model: "kimi-code/k2.5",
+      resolvedModel: "kimi-code/k2.5",
+      caller: "antigravity",
+      title: "Kimi Fragmented Thinking & Host Context Run",
+      status: "done",
+      cwd: sb.cwd,
+      hostContext: {
+        enabled: true,
+        injected: true,
+        sources: ["workspaceInstructions", "hostMemory", "sessionHistory"],
+        itemCount: 4,
+        inlineBytes: 1420,
+        digestAvailable: true,
+      },
+    },
+    [
+      { ts: baseTs + 10, kind: "system", label: "START", text: "Started kimi subprocess" },
+      { ts: baseTs + 20, kind: "think", label: "THINK", text: "Gu" },
+      { ts: baseTs + 30, kind: "think", label: "THINK", text: "ides installed." },
+      { ts: baseTs + 40, kind: "think", label: "THINK", text: " 152-68 = 84" },
+      { ts: baseTs + 50, kind: "text", label: "MSG", text: "Step 1: " },
+      { ts: baseTs + 60, kind: "text", label: "MSG", text: "checking layout and verifying widths." },
+      { ts: baseTs + 70, kind: "tool", label: "TOOL", text: "Read sidecars/board/styles.css\n.pane-logo { width: 20px; }" },
+      { ts: baseTs + 80, kind: "think", label: "THINK", text: "All checks look good now.\nPreparing concise final summary." },
+      { ts: baseTs + 90, kind: "text", label: "MSG", text: "Final summary: " },
+      { ts: baseTs + 100, kind: "text", label: "MSG", text: "Everything passed with 0 regressions." },
+      { ts: baseTs + 110, kind: "final", label: "DONE", text: "Completed cleanly" },
+    ],
+  );
+  fs.writeFileSync(
+    path.join(sb.runsDir, "v24_folded_run", "host-context.md"),
+    [
+      "# Host Context Digest",
+      "",
+      "## Workspace Instructions",
+      "- Follow strict architecture rules.",
+      "",
+      "## Redacted Note",
+      '- Token redacted: `[REDACTED]` <img src=x onerror="window.__xss_v24=1">',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  // Seed live streaming run to verify expanded THINK persists across live refresh when new chunks arrive
+  const liveTs = Date.now() - 3000;
+  seedRunMetaAndEvents(
+    sb.runsDir,
+    {
+      runId: "v24_live_stream",
+      agent: "dsh",
+      model: "deepseek-reasoner",
+      resolvedModel: "deepseek-reasoner",
+      caller: "antigravity",
+      title: "DSH Live Streaming Think",
+      status: "running",
+      pid: process.pid,
+      finishedAt: null,
+      cwd: sb.cwd,
+      lastEvent: "Thinking...",
+    },
+    [
+      { ts: liveTs + 10, kind: "system", label: "START", text: "Started dsh subprocess" },
+      { ts: liveTs + 20, kind: "think", label: "THINK", text: "Gu" },
+      { ts: liveTs + 30, kind: "think", label: "THINK", text: "ides installed." },
+    ],
+  );
+
+  const v24BaseEnv = { ...sb.env };
+  delete v24BaseEnv.EXTERNAL_SWARM_HOST_CONTEXT;
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: v24BaseEnv,
+    extraEnv: {
+      CLAUDE_BIN: claudeBin,
+      CODEX_BIN: codexBin,
+      AGY_BIN: agyBin,
+      MINIMAX_BIN: minimaxBin,
+      DSH_BIN: dshBin,
+      KIMI_BIN: kimiBin,
+    },
+  });
+  onCleanup(() => sidecar.stop());
+
+  const cdp = await launchCdp({ url: sidecar.uiUrl(), width: 1000, height: 820 });
+  onCleanup(() => cdp.close());
+
+  await cdp.waitForSelector("#runs-list .run-card");
+  await cdp.waitForFunction(() => {
+    const img = document.querySelector(".pane-logo");
+    return Boolean(img && img.complete && img.naturalWidth > 0);
+  });
+
+  // 1. Hakurei Reimu pixel logo & favicon + removal of #providers-count-badge
+  const headerBrandCheck = await cdp.evaluate(`(() => {
+    const iconLink = document.querySelector('head link[rel="icon"]');
+    const img = document.querySelector(".pane-logo");
+    const imgStyle = img ? getComputedStyle(img) : null;
+    const btn = document.querySelector("#btn-providers");
+    return {
+      faviconHref: iconLink?.getAttribute("href") || "",
+      faviconType: iconLink?.getAttribute("type") || "",
+      logoSrc: img?.getAttribute("src") || "",
+      naturalWidth: img?.naturalWidth || 0,
+      naturalHeight: img?.naturalHeight || 0,
+      imageRendering: imgStyle?.imageRendering || "",
+      hasCountBadge: Boolean(document.querySelector("#providers-count-badge")),
+      providersAria: btn?.getAttribute("aria-label") || "",
+      providersTitle: btn?.getAttribute("title") || "",
+    };
+  })()`);
+  assert.equal(headerBrandCheck.faviconHref, "/logo.png");
+  assert.equal(headerBrandCheck.faviconType, "image/png");
+  assert.equal(headerBrandCheck.logoSrc, "/logo.png");
+  assert.equal(headerBrandCheck.naturalWidth, 184, "Reimu logo.png must load at native 184px width");
+  assert.equal(headerBrandCheck.naturalHeight, 184, "Reimu logo.png must load at native 184px height");
+  assert.equal(headerBrandCheck.imageRendering, "pixelated", "Pixel logo must use image-rendering: pixelated");
+  assert.equal(headerBrandCheck.hasCountBadge, false, "#providers-count-badge must be removed");
+  assert.match(headerBrandCheck.providersAria, /6\/6/);
+  assert.match(headerBrandCheck.providersTitle, /6\/6/);
+
+  // 2. Providers Modal: Default Invocation (custom model, effort, Codex-only Fast switch) + summary pills + Host Context settings
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+
+  // Expand Claude -> MUST NOT render Default Fast Mode switch
+  await cdp.click('[data-testid="provider-expand-claude"]');
+  await cdp.waitForSelector('[data-testid="provider-config-claude"]');
+  const claudeHasFast = await cdp.evaluate(`Boolean(document.querySelector('[data-testid="provider-config-claude"] [data-provider-fast-toggle]'))`);
+  assert.equal(claudeHasFast, false, "Default Fast Mode switch must ONLY appear on Codex");
+  await cdp.click('[data-testid="provider-expand-claude"]');
+
+  // Expand Codex -> configure custom model + xhigh effort + Default Fast Mode ON
+  await cdp.click('[data-testid="provider-expand-codex"]');
+  await cdp.waitForSelector('[data-testid="provider-config-codex"]');
+  const codexFastInit = await cdp.evaluate(`({
+    hasFastSwitch: Boolean(document.querySelector('[data-testid="provider-default-fast-codex"]')),
+    fastChecked: document.querySelector('[data-testid="provider-default-fast-codex"]')?.getAttribute('aria-checked'),
+    hasEffortSelect: Boolean(document.querySelector('[data-testid="provider-default-effort-codex"]')),
+    defaultsText: document.querySelector('[data-testid="provider-defaults-codex"]')?.textContent?.trim() || '',
+  })`);
+  assert.equal(codexFastInit.hasFastSwitch, true);
+  assert.equal(codexFastInit.fastChecked, "false");
+  assert.equal(codexFastInit.hasEffortSelect, true);
+
+  await cdp.fill('[data-testid="provider-config-codex"] input[name="defaultModel"]', "gpt-6.2-sol");
+  await cdp.fill('[data-testid="provider-default-effort-codex"]', "xhigh");
+  await cdp.click('[data-testid="provider-default-fast-codex"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-default-fast-codex"]')?.getAttribute("aria-checked") === "true",
+  );
+  await cdp.click('[data-testid="provider-save-codex"]');
+  await cdp.waitForFunction(() => {
+    const txt = document.querySelector('[data-testid="provider-defaults-codex"]')?.textContent || "";
+    return txt.includes("gpt-6.2-sol") && txt.includes("xhigh") && txt.includes("Fast");
+  });
+
+  const savedSettings = await sidecar.fetchJson("/api/settings");
+  assert.equal(savedSettings.json?.settings?.agentOverrides?.codex?.defaultModel, "gpt-6.2-sol");
+  assert.equal(savedSettings.json?.settings?.agentOverrides?.codex?.defaultEffort, "xhigh");
+  assert.equal(savedSettings.json?.settings?.agentOverrides?.codex?.defaultServiceTier, "fast");
+
+  // Host Context & Memory panel persistence
+  const hcInit = await cdp.evaluate(`({
+    masterChecked: document.querySelector('[data-testid="host-context-master-switch"]')?.getAttribute('aria-checked'),
+    sessionChecked: Boolean(document.querySelector('[data-testid="host-context-src-sessionHistory"]')?.checked),
+  })`);
+  assert.equal(hcInit.masterChecked, "true");
+  assert.equal(hcInit.sessionChecked, true);
+
+  await cdp.click('[data-testid="host-context-src-sessionHistory"]');
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.hostContextSources?.sessionHistory === false ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "sessionHistory=false persisted" },
+  );
+
+  await cdp.click('[data-testid="host-context-master-switch"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="host-context-master-switch"]')?.getAttribute("aria-checked") === "false",
+  );
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.hostContextEnabled === false ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "hostContextEnabled=false persisted" },
+  );
+
+  // Re-enable master switch for Spawn test
+  await cdp.click('[data-testid="host-context-master-switch"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="host-context-master-switch"]')?.getAttribute("aria-checked") === "true",
+  );
+
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+
+  // 3. Spawn Modal: dynamic Provider default (⚡Fast) label, defaultsSig auto-invalidation, Reset defaults, Include Host Context
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  await cdp.click('[data-testid="spawn-card-codex"]');
+  const codexSpawnDefaults = await cdp.evaluate(`({
+    modelPlaceholder: document.querySelector("#spawn-model")?.getAttribute("placeholder") || "",
+    effortOpt0: document.querySelector('#spawn-effort option[value=""]')?.textContent?.trim() || "",
+    tierOpt0: document.querySelector('#spawn-service-tier option[value=""]')?.textContent?.trim() || "",
+    tierOptStd: document.querySelector('#spawn-service-tier option[value="default"]')?.textContent?.trim() || "",
+    defaultsSummary: document.querySelector('[data-testid="spawn-defaults-summary"]')?.textContent?.trim() || "",
+    includeHcChecked: Boolean(document.querySelector("#spawn-include-host-context")?.checked),
+  })`);
+  assert.equal(codexSpawnDefaults.modelPlaceholder, "Provider default (gpt-6.2-sol)");
+  assert.equal(codexSpawnDefaults.effortOpt0, "Provider default (xhigh)");
+  assert.equal(codexSpawnDefaults.tierOpt0, "Provider default (⚡Fast)");
+  assert.match(codexSpawnDefaults.tierOptStd, /Standard/i);
+  assert.match(codexSpawnDefaults.defaultsSummary, /gpt-6\.2-sol.*xhigh.*Fast/);
+  assert.equal(codexSpawnDefaults.includeHcChecked, true);
+
+  // Submit a Codex spawn with explicit model/effort/tier so lastPrefs records defaultsSig[codex]
+  await cdp.fill("#spawn-model", "gpt-5.3-codex");
+  await cdp.fill("#spawn-effort", "medium");
+  await cdp.fill("#spawn-mode", "readonly");
+  await cdp.fill("#spawn-service-tier", "flex");
+  await cdp.fill("#spawn-cwd", sb.cwd);
+  await cdp.fill("#spawn-title", "DefaultsSig Test Run");
+  await cdp.fill("#spawn-prompt", "Check defaultsSig invalidation");
+  await cdp.click("#btn-spawn-submit");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // Reopen Spawn -> explicit overrides remembered while defaultsSig unchanged
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  const beforeSigChange = await cdp.evaluate(`({
+    agent: document.querySelector("#spawn-agent").value,
+    model: document.querySelector("#spawn-model").value,
+    effort: document.querySelector("#spawn-effort").value,
+    serviceTier: document.querySelector("#spawn-service-tier").value,
+    mode: document.querySelector("#spawn-mode").value,
+    cwd: document.querySelector("#spawn-cwd").value,
+  })`);
+  assert.equal(beforeSigChange.agent, "codex");
+  assert.equal(beforeSigChange.model, "gpt-5.3-codex");
+  assert.equal(beforeSigChange.effort, "medium");
+  assert.equal(beforeSigChange.serviceTier, "flex");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // Update Codex defaultModel in Providers Modal -> changes defaultsSig[codex]
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+  await cdp.fill('[data-testid="provider-config-codex"] input[name="defaultModel"]', "gpt-6.2-sol-v2");
+  await cdp.click('[data-testid="provider-save-codex"]');
+  await cdp.waitForFunction(() =>
+    (document.querySelector('[data-testid="provider-defaults-codex"]')?.textContent || "").includes("gpt-6.2-sol-v2"),
+  );
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+
+  // Reopen Spawn -> stale model/effort/serviceTier auto-invalidated, while agent/mode/cwd preserved!
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  const afterSigChange = await cdp.evaluate(`({
+    agent: document.querySelector("#spawn-agent").value,
+    model: document.querySelector("#spawn-model").value,
+    effort: document.querySelector("#spawn-effort").value,
+    serviceTier: document.querySelector("#spawn-service-tier").value,
+    mode: document.querySelector("#spawn-mode").value,
+    cwd: document.querySelector("#spawn-cwd").value,
+    modelPlaceholder: document.querySelector("#spawn-model").getAttribute("placeholder") || "",
+  })`);
+  assert.equal(afterSigChange.agent, "codex");
+  assert.equal(afterSigChange.mode, "readonly", "mode must be preserved when defaultsSig invalidates overrides");
+  assert.equal(afterSigChange.cwd, sb.cwd, "cwd must be preserved when defaultsSig invalidates overrides");
+  assert.equal(afterSigChange.model, "", "Stale model must be auto-invalidated after provider defaults changed");
+  assert.equal(afterSigChange.effort, "", "Stale effort must be auto-invalidated after provider defaults changed");
+  assert.equal(afterSigChange.serviceTier, "", "Stale serviceTier must be auto-invalidated after provider defaults changed");
+  assert.equal(afterSigChange.modelPlaceholder, "Provider default (gpt-6.2-sol-v2)");
+
+  // Reset defaults link clears temporary overrides cleanly
+  await cdp.fill("#spawn-model", "temp-override-model");
+  await cdp.fill("#spawn-effort", "low");
+  await cdp.click('[data-testid="spawn-reset-defaults"]');
+  const afterResetDefaults = await cdp.evaluate(`({
+    model: document.querySelector("#spawn-model").value,
+    effort: document.querySelector("#spawn-effort").value,
+    tier: document.querySelector("#spawn-service-tier").value,
+  })`);
+  assert.equal(afterResetDefaults.model, "");
+  assert.equal(afterResetDefaults.effort, "");
+  assert.equal(afterResetDefaults.tier, "");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 4. Detail View: Host Context capsule + lazy preview & Coalesced THINK/MSG default collapse + final reply expanded
+  await cdp.click('#runs-list .run-card[data-run-id="v24_folded_run"]');
+  await cdp.waitForSelector("#view-detail");
+  await cdp.waitForSelector('[data-testid="detail-host-context-badge"]');
+  await cdp.waitForSelector("#timeline .ev-row");
+
+  const detailFoldCheck = await cdp.evaluate(`(() => {
+    const hcBadge = document.querySelector('[data-testid="detail-host-context-badge"]');
+    const hcPreview = document.querySelector('[data-testid="detail-host-context-preview"]');
+    const thinkRows = [...document.querySelectorAll('#timeline .ev-row.kind-think[data-chatter-key]')].map((r) => ({
+      preview: r.querySelector('.ev-cmd-preview')?.textContent?.trim() || '',
+      body: r.querySelector('.ev-chatter-body')?.textContent?.trim() || '',
+      expanded: r.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      hidden: Boolean(r.querySelector('.ev-cmd-detail')?.hidden),
+    }));
+    const collapsedMsgRows = [...document.querySelectorAll('#timeline .ev-row.kind-text[data-chatter-key]')].map((r) => ({
+      preview: r.querySelector('.ev-cmd-preview')?.textContent?.trim() || '',
+      body: r.querySelector('.ev-chatter-body')?.textContent?.trim() || '',
+      expanded: r.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      hidden: Boolean(r.querySelector('.ev-cmd-detail')?.hidden),
+    }));
+    const expandedFinalMsgs = [...document.querySelectorAll('#timeline .ev-row.kind-text:not(.ev-collapsible)')].map((r) =>
+      r.querySelector('.ev-body')?.textContent?.trim() || '',
+    );
+    const finalDone = [...document.querySelectorAll('#timeline .ev-row.kind-final:not(.ev-collapsible)')].map((r) =>
+      r.querySelector('.ev-body')?.textContent?.trim() || '',
+    );
+    return {
+      hcBadgeText: hcBadge?.textContent?.trim() || '',
+      hcPreviewHidden: hcPreview?.classList.contains('hidden'),
+      thinkRows,
+      collapsedMsgRows,
+      expandedFinalMsgs,
+      finalDone,
+      toggleAllText: document.querySelector('#btn-toggle-all-events')?.textContent?.trim() || '',
+    };
+  })()`);
+
+  assert.match(detailFoldCheck.hcBadgeText, /Context · 3 sources/);
+  assert.equal(detailFoldCheck.hcPreviewHidden, true);
+  // 3 adjacent THINK fragments ("Gu" + "ides installed." + " 152-68 = 84") coalesced into 1 row + 1 later THINK = 2 THINK rows!
+  assert.equal(detailFoldCheck.thinkRows.length, 2, "Adjacent THINK fragments must coalesce into a single row");
+  assert.equal(detailFoldCheck.thinkRows[0].preview, "Guides installed. 152-68 = 84");
+  assert.equal(detailFoldCheck.thinkRows[0].body, "Guides installed. 152-68 = 84");
+  assert.equal(detailFoldCheck.thinkRows[0].expanded, "false");
+  assert.equal(detailFoldCheck.thinkRows[0].hidden, true);
+  // 2 adjacent intermediate MSG fragments before TOOL coalesced into 1 collapsed MSG row!
+  assert.equal(detailFoldCheck.collapsedMsgRows.length, 1, "Intermediate MSG before tool must default collapsed");
+  assert.equal(detailFoldCheck.collapsedMsgRows[0].preview, "Step 1: checking layout and verifying widths.");
+  assert.equal(detailFoldCheck.collapsedMsgRows[0].expanded, "false");
+  assert.equal(detailFoldCheck.collapsedMsgRows[0].hidden, true);
+  // Final coalesced MSG + DONE stay expanded by default!
+  assert.equal(detailFoldCheck.expandedFinalMsgs.length, 1, "Final terminal MSG must stay expanded by default");
+  assert.equal(detailFoldCheck.expandedFinalMsgs[0], "Final summary: Everything passed with 0 regressions.");
+  assert.equal(detailFoldCheck.finalDone.length, 1, "DONE final row must stay expanded by default");
+  assert.equal(detailFoldCheck.toggleAllText, "Expand all");
+
+  // Click Host Context capsule -> fetches /api/runs/:id/host-context and shows redacted markdown preview
+  await cdp.click('[data-testid="detail-host-context-badge"]');
+  await cdp.waitForFunction(() =>
+    (document.querySelector('[data-testid="detail-host-context-preview"]')?.textContent || "").includes("Follow strict architecture rules"),
+  );
+  const hcPreviewText = await cdp.text('[data-testid="detail-host-context-preview"]');
+  assert.match(hcPreviewText || "", /Redacted Digest/i);
+  assert.match(hcPreviewText || "", /\[REDACTED\]/);
+
+  // Expand all -> Collapse all
+  await cdp.click("#btn-toggle-all-events");
+  const allExpanded = await cdp.evaluate(`({
+    openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
+    totalCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible').length,
+    btnText: document.querySelector('#btn-toggle-all-events')?.textContent?.trim(),
+  })`);
+  assert.equal(allExpanded.totalCount, 4, "Expected 2 THINK + 1 intermediate MSG + 1 TOOL = 4 collapsible rows");
+  assert.equal(allExpanded.openCount, 4);
+  assert.equal(allExpanded.btnText, "Collapse all");
+  await cdp.click("#btn-toggle-all-events");
+  const allCollapsed = await cdp.evaluate(`({
+    openCount: document.querySelectorAll('#timeline .ev-row.ev-collapsible.is-open').length,
+    btnText: document.querySelector('#btn-toggle-all-events')?.textContent?.trim(),
+  })`);
+  assert.equal(allCollapsed.openCount, 0);
+  assert.equal(allCollapsed.btnText, "Expand all");
+
+  // 5. Live streaming THINK run: expand THINK, append new streaming fragment, wait for live poll -> stays expanded with updated text!
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+  await cdp.click('#runs-list .run-card[data-run-id="v24_live_stream"]');
+  await cdp.waitForSelector('#timeline .ev-row.kind-think[data-chatter-key]');
+  await cdp.click('#timeline .ev-row.kind-think[data-chatter-key] .ev-cmd-toggle');
+  await cdp.waitForFunction(() =>
+    document.querySelector('#timeline .ev-row.kind-think[data-chatter-key]')?.classList.contains("is-open"),
+  );
+
+  // Append a new streaming chunk directly to events.jsonl & bump meta updatedAt
+  fs.appendFileSync(
+    path.join(sb.runsDir, "v24_live_stream", "events.jsonl"),
+    `${JSON.stringify({ ts: liveTs + 40, kind: "think", label: "THINK", text: " 152-68 = 84" })}\n`,
+    "utf8",
+  );
+  updateRun("v24_live_stream", { eventCount: 4, lastEvent: "Thinking... 152-68 = 84" }, { runsDir: sb.runsDir });
+
+  await cdp.waitForFunction(() =>
+    (document.querySelector('#timeline .ev-row.kind-think[data-chatter-key] .ev-chatter-body')?.textContent || "").includes("152-68 = 84"),
+    8000,
+  );
+  const afterLiveStream = await cdp.evaluate(`(() => {
+    const rows = [...document.querySelectorAll('#timeline .ev-row.kind-think[data-chatter-key]')];
+    return {
+      count: rows.length,
+      isOpen: rows[0]?.classList.contains('is-open'),
+      expanded: rows[0]?.querySelector('.ev-cmd-toggle')?.getAttribute('aria-expanded'),
+      detailHidden: Boolean(rows[0]?.querySelector('.ev-cmd-detail')?.hidden),
+      body: rows[0]?.querySelector('.ev-chatter-body')?.textContent?.trim() || '',
+    };
+  })()`);
+  assert.equal(afterLiveStream.count, 1, "New streaming THINK delta must merge into existing THINK row");
+  assert.equal(afterLiveStream.isOpen, true, "User-expanded THINK row must remain open across live SSE/poll refresh");
+  assert.equal(afterLiveStream.expanded, "true");
+  assert.equal(afterLiveStream.detailHidden, false);
+  assert.equal(afterLiveStream.body, "Guides installed. 152-68 = 84");
+
+  // 6. Strict zero horizontal overflow across 320x640 & 360x720 (header + full document) in Dark & Light themes
+  async function assertZeroOverflowAndHeader(label) {
+    const m = await cdp.evaluate(`(() => {
+      const header = document.querySelector('#view-board:not(.hidden) .header, #view-detail:not(.hidden) .header');
+      return {
+        docSw: document.documentElement.scrollWidth,
+        docCw: document.documentElement.clientWidth,
+        hdrSw: header ? header.scrollWidth : 0,
+        hdrCw: header ? header.clientWidth : 0,
+      };
+    })()`);
+    assert.ok(m.docSw <= m.docCw, `Document horizontal overflow in ${label}: scrollWidth=${m.docSw} > clientWidth=${m.docCw}`);
+    assert.ok(m.hdrSw <= m.hdrCw, `Header horizontal overflow in ${label}: scrollWidth=${m.hdrSw} > clientWidth=${m.hdrCw}`);
+  }
+
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+
+      // Detail view (folded THINK/MSG + Host Context preview open)
+      await assertZeroOverflowAndHeader(`${vw}x${vh}/${theme}/v24-detail`);
+
+      // Board Overview (Reimu pixel logo + clean header without count badge)
+      await cdp.click("#btn-back");
+      await cdp.waitForSelector("#view-board");
+      await assertZeroOverflowAndHeader(`${vw}x${vh}/${theme}/v24-overview`);
+
+      // Providers Modal (Codex Default Invocation + Fast switch + Host Context panel)
+      await cdp.click("#btn-providers");
+      await cdp.waitForSelector("#providers-modal");
+      await assertZeroOverflowAndHeader(`${vw}x${vh}/${theme}/v24-providers-modal`);
+      await cdp.click("#btn-providers-close");
+      await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+
+      // Spawn Modal (Provider default ⚡Fast + Reset defaults + Include Host Context)
+      await cdp.click("#btn-spawn");
+      await cdp.waitForSelector("#spawn-modal");
+      await assertZeroOverflowAndHeader(`${vw}x${vh}/${theme}/v24-spawn-modal`);
+      await cdp.click("#btn-spawn-close");
+      await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+      // Re-open Detail for next iteration
+      await cdp.click('#runs-list .run-card[data-run-id="v24_folded_run"]');
+      await cdp.waitForSelector("#view-detail");
+    }
+  }
+
+  // Zero XSS execution & zero console/page errors
+  const xssVal = await cdp.evaluate("window.__xss_v24");
+  assert.equal(xssVal, undefined, "XSS payload executed in v2.4 UI!");
   cdp.assertNoRuntimeErrors();
 });

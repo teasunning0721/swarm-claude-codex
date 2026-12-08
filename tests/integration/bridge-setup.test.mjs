@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -63,7 +64,7 @@ function makeSandboxEnv(t, prefix = "ext-swarm-sandbox-") {
     fs.mkdirSync(d, { recursive: true });
   }
   const env = {
-    ...process.env,
+    ...isolateHostContextEnv(process.env),
     HOME: home,
     USERPROFILE: home,
     LOCALAPPDATA: localAppData,

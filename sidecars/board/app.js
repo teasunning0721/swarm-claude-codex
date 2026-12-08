@@ -73,12 +73,17 @@
     detailEventFilter: "all", // "all" | "think" | "tool" | "text" | "warn" | "child_spawn"
     detailDensity: "detailed", // "compact" | "detailed"
     renderedFilteredSigs: [],
+    renderedCoalescedKeys: [],
     renderedFilter: "all",
     renderedDensity: "detailed",
     renderedQuestionKey: "",
     autoFollow: true,
     expandedEvents: new Set(),
     expandedTools: new Set(),
+    expandedChatter: new Set(),
+    renderedCollapsibleText: new Map(),
+    hostContextOpen: false,
+    hostContextCache: new Map(),
     uiVersion: "",
     pendingReload: false,
     detailKey: "",
@@ -102,6 +107,14 @@
       defaultFullAccess: true,
       claudeChromeEnabled: true,
       enableOfficialPlugins: true,
+      hostContextEnabled: true,
+      hostContextSource: "default",
+      hostContextSources: {
+        workspaceInstructions: true,
+        hostMemory: true,
+        sessionHistory: true,
+        siblingRuns: true,
+      },
       enabledAgents: {},
       enabledAgentsSource: {},
       agentOverrides: {},
@@ -112,6 +125,8 @@
     spawnModalOrigin: "spawn", // "spawn" | "child" | "rerun"
     providersModalOpen: false,
     expandedProviderConfigs: new Set(),
+    dirtyProviderForms: new Set(),
+    hostContextBusy: false,
     pendingAgyMcpAction: null, // null | "sync" | "unsync"
     syncAllBusy: false,
     busyProviders: new Set(),
@@ -604,7 +619,8 @@
     const enabled = settings.enabledAgents || {};
     const source = settings.enabledAgentsSource || {};
     const overrides = settings.agentOverrides || {};
-    return JSON.stringify(
+    const hcSources = settings.hostContextSources || {};
+    return JSON.stringify([
       PROVIDER_ORDER.map((id) => [
         id,
         enabled[id] ?? null,
@@ -613,8 +629,34 @@
         overrides[id]?.homeDir ?? "",
         overrides[id]?.profile ?? "",
         overrides[id]?.defaultModel ?? "",
+        overrides[id]?.defaultEffort ?? "",
+        overrides[id]?.defaultServiceTier ?? "",
       ]),
-    );
+      settings.hostContextEnabled ?? null,
+      settings.hostContextSource ?? null,
+      hcSources.workspaceInstructions ?? null,
+      hcSources.hostMemory ?? null,
+      hcSources.sessionHistory ?? null,
+      hcSources.siblingRuns ?? null,
+    ]);
+  }
+
+  function computeAgentDefaultsSig(agentId) {
+    const id = normalizeAgentKey(agentId);
+    if (!id) return "||";
+    const a = getAgentCapability(id);
+    const ov = a?.override || state.settings?.agentOverrides?.[id] || {};
+    const defaultModel = String(ov.defaultModel || a?.defaultModel || "").trim();
+    const defaultEffort = String(ov.defaultEffort || a?.defaultEffort || "").trim();
+    const defaultServiceTier = String(ov.defaultServiceTier || a?.defaultServiceTier || "").trim();
+    return `${defaultModel}|${defaultEffort}|${defaultServiceTier}`;
+  }
+
+  function fmtBytesCompact(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${Math.round(n)} B`;
   }
 
   function modelBadgeText(run) {
@@ -933,14 +975,18 @@
     state.detailTotalEvents = 0;
     state.detailDensity = "detailed";
     state.renderedFilteredSigs = [];
+    state.renderedCoalescedKeys = [];
     state.renderedFilter = "all";
     state.renderedDensity = "detailed";
     state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
     state.expandedTools.clear();
+    state.expandedChatter.clear();
+    state.renderedCollapsibleText.clear();
+    state.hostContextOpen = false;
     if ($("timeline")) $("timeline").innerHTML = "";
-    $("btn-toggle-all-tools")?.classList.add("hidden");
+    $("btn-toggle-all-events")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
     $("detail-diagnosis-card")?.classList.add("hidden");
@@ -964,14 +1010,18 @@
     state.detailEvents = [];
     state.detailTotalEvents = 0;
     state.renderedFilteredSigs = [];
+    state.renderedCoalescedKeys = [];
     state.renderedFilter = "all";
     state.renderedDensity = "detailed";
     state.renderedQuestionKey = "";
     state.detailKey = "";
     state.expandedEvents.clear();
     state.expandedTools.clear();
+    state.expandedChatter.clear();
+    state.renderedCollapsibleText.clear();
+    state.hostContextOpen = false;
     if ($("timeline")) $("timeline").innerHTML = "";
-    $("btn-toggle-all-tools")?.classList.add("hidden");
+    $("btn-toggle-all-events")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
     $("detail-diagnosis-card")?.classList.add("hidden");
@@ -1349,10 +1399,47 @@
         agent.enabledSource = source[agent.id];
       }
       if (overrides && typeof overrides === "object") {
-        agent.override = overrides[agent.id] ? { ...overrides[agent.id] } : {};
+        const ov = overrides[agent.id] ? { ...overrides[agent.id] } : {};
+        agent.override = ov;
+        agent.defaultEffort = ov.defaultEffort || null;
+        agent.defaultServiceTier = ov.defaultServiceTier || null;
+        if (ov.defaultModel) {
+          agent.defaultModel = ov.defaultModel;
+          agent.defaultModelSource = "override";
+        } else if (agent.defaultModelSource === "override") {
+          agent.defaultModelSource = agent.defaultModel ? "cli" : null;
+        }
       }
     }
     state.agentMap = new Map(state.agents.map((a) => [a.id, a]));
+  }
+
+  function normalizeHostContextSources(raw, fallback) {
+    const prev = fallback || {
+      workspaceInstructions: true,
+      hostMemory: true,
+      sessionHistory: true,
+      siblingRuns: true,
+    };
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+      workspaceInstructions:
+        typeof src.workspaceInstructions === "boolean"
+          ? src.workspaceInstructions
+          : prev.workspaceInstructions !== false,
+      hostMemory:
+        typeof src.hostMemory === "boolean"
+          ? src.hostMemory
+          : prev.hostMemory !== false,
+      sessionHistory:
+        typeof src.sessionHistory === "boolean"
+          ? src.sessionHistory
+          : prev.sessionHistory !== false,
+      siblingRuns:
+        typeof src.siblingRuns === "boolean"
+          ? src.siblingRuns
+          : prev.siblingRuns !== false,
+    };
   }
 
   function applySettings(settings, { fromCapabilities = false } = {}) {
@@ -1390,6 +1477,18 @@
       defaultFullAccess: settings.defaultFullAccess !== false,
       claudeChromeEnabled: settings.claudeChromeEnabled !== false,
       enableOfficialPlugins: settings.enableOfficialPlugins !== false,
+      hostContextEnabled:
+        typeof settings.hostContextEnabled === "boolean"
+          ? settings.hostContextEnabled
+          : state.settings.hostContextEnabled !== false,
+      hostContextSource:
+        typeof settings.hostContextSource === "string" && settings.hostContextSource.trim()
+          ? settings.hostContextSource.trim()
+          : state.settings.hostContextSource || "default",
+      hostContextSources: normalizeHostContextSources(
+        settings.hostContextSources,
+        state.settings.hostContextSources,
+      ),
       enabledAgents: mergedEnabledAgents,
       enabledAgentsSource: settings.enabledAgentsSource
         ? { ...settings.enabledAgentsSource }
@@ -2262,6 +2361,52 @@
       `);
     }
 
+    if (run.hostContext?.injected) {
+      const hc = run.hostContext;
+      const srcList = Array.isArray(hc.sources) ? hc.sources.filter(Boolean) : [];
+      const srcCount = srcList.length || finiteNumOrZero(hc.itemCount);
+      const isHcOpen = state.hostContextOpen && state.selectedRunId === run.runId;
+      const cachedHc = state.hostContextCache.get(run.runId) || null;
+      const summaryParts = [];
+      if (srcList.length > 0) summaryParts.push(srcList.join(", "));
+      if (Number(hc.inlineBytes) > 0) summaryParts.push(`${fmtBytesCompact(hc.inlineBytes)} inline`);
+      let previewInnerHtml = "";
+      if (isHcOpen) {
+        if (!cachedHc || cachedHc.loading) {
+          previewInnerHtml = `<div class="host-context-preview-status">Loading redacted host context digest…</div>`;
+        } else if (cachedHc.error) {
+          previewInnerHtml = `<div class="host-context-preview-status">Failed to load host context: ${esc(cachedHc.error)}</div>`;
+        } else if (cachedHc.available && cachedHc.markdown) {
+          previewInnerHtml = `
+            <div class="host-context-preview-head">
+              <span>Redacted Digest · ${esc(fmtBytesCompact(cachedHc.bytes || cachedHc.markdown.length))}</span>
+              <button type="button" class="ghost-btn xs" data-copy-host-context="${esc(run.runId)}" data-testid="detail-host-context-copy">Copy</button>
+            </div>
+            <div class="host-context-preview-body md">${renderMarkdown(cachedHc.markdown)}</div>
+          `;
+        } else {
+          previewInnerHtml = `<div class="host-context-preview-status">Host context digest file is not available for this run.</div>`;
+        }
+      }
+      cells.push(`
+        <div class="meta-cell wide host-context-meta-cell" data-testid="detail-host-context-cell">
+          <span class="meta-k">Host Context</span>
+          <div class="meta-host-context-row">
+            <button type="button" class="badge-host-context" data-toggle-host-context="${esc(run.runId)}" data-testid="detail-host-context-badge" aria-expanded="${isHcOpen ? "true" : "false"}" title="Click to preview redacted host context digest">
+              <svg class="icon chevron" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M6 3.5 10.5 8 6 12.5"/>
+              </svg>
+              <span>Context · ${srcCount} ${srcCount === 1 ? "source" : "sources"}</span>
+            </button>
+            ${summaryParts.length ? `<span class="meta-v mono host-context-summary" title="${esc(summaryParts.join(" · "))}">${esc(summaryParts.join(" · "))}</span>` : ""}
+          </div>
+          <div id="detail-host-context-preview" class="host-context-preview${isHcOpen ? "" : " hidden"}" data-testid="detail-host-context-preview">
+            ${previewInnerHtml}
+          </div>
+        </div>
+      `);
+    }
+
     $("detail-meta").innerHTML = cells.join("");
 
     // Collapsible Changed Files Summary
@@ -2625,11 +2770,11 @@
     };
   }
 
-  function updateToggleAllToolsButton() {
-    const btn = $("btn-toggle-all-tools");
+  function updateToggleAllEventsButton() {
+    const btn = $("btn-toggle-all-events");
     const container = $("timeline");
     if (!btn || !container) return;
-    const rows = container.querySelectorAll(".ev-row.ev-collapsible[data-tool-key]");
+    const rows = container.querySelectorAll(".ev-row.ev-collapsible[data-collapse-key]");
     if (rows.length === 0) {
       btn.classList.add("hidden");
       return;
@@ -2640,8 +2785,204 @@
       if (row.classList.contains("is-open")) openCount += 1;
     });
     const allOpen = openCount === rows.length;
-    btn.textContent = allOpen ? "Collapse tools" : "Expand tools";
+    btn.textContent = allOpen ? "Collapse all" : "Expand all";
     btn.dataset.action = allOpen ? "collapse" : "expand";
+  }
+
+  function joinStreamFragments(acc, next) {
+    const a = String(acc ?? "");
+    const b = String(next ?? "");
+    if (!a) return b;
+    if (!b) return a;
+    if (/\s$/.test(a) || /^\s/.test(b)) {
+      return a + b;
+    }
+    if (
+      /(?:[.!?。！？:：]|\*\*)$/.test(a) &&
+      /^(?:#{1,4}\s|\*\*|[-*]\s|\d+\.\s)/.test(b)
+    ) {
+      return `${a}\n${b}`;
+    }
+    if (a.length >= 24 && /[.!?。！？]$/.test(a) && /^[A-Z\u4e00-\u9fff]/.test(b)) {
+      return a.includes("\n") ? `${a}\n${b}` : `${a} ${b}`;
+    }
+    return a + b;
+  }
+
+  function firstLinePreview(text) {
+    const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    const first = lines.map((l) => l.trim()).find(Boolean) || "(empty)";
+    return first.replace(/\s+/g, " ");
+  }
+
+  function normalizedChatterLabel(ev) {
+    const kind = ev?.kind || "text";
+    const raw = String(ev?.label || "").trim();
+    if (raw) return raw.toUpperCase();
+    return kind === "think" ? "THINK" : "MSG";
+  }
+
+  function canCoalesceAdjacent(prevEv, nextEv) {
+    if (!prevEv || !nextEv) return false;
+    const prevKind = prevEv.kind || "text";
+    const nextKind = nextEv.kind || "text";
+    if (prevKind !== nextKind) return false;
+    if (prevKind === "think") return true;
+    if (prevKind === "text") {
+      const prevLabel = normalizedChatterLabel(prevEv);
+      const nextLabel = normalizedChatterLabel(nextEv);
+      if (prevLabel === "RESULT" || nextLabel === "RESULT") return false;
+      return prevLabel === nextLabel;
+    }
+    return false;
+  }
+
+  function coalesceTimelineEvents(rawEvents, runStatus = "") {
+    const list = Array.isArray(rawEvents) ? rawEvents : [];
+    const coalesced = [];
+    const anchorCounts = new Map();
+
+    for (let i = 0; i < list.length; i += 1) {
+      const ev = list[i];
+      if (!ev || typeof ev !== "object") continue;
+      const last = coalesced.length > 0 ? coalesced[coalesced.length - 1] : null;
+      if (last && canCoalesceAdjacent(last, ev)) {
+        last.text = joinStreamFragments(last.text, ev.text ?? "");
+        last._lastTs = ev.ts ?? last._lastTs;
+        last._chunkCount += 1;
+        last._rawEndIdx = i;
+        continue;
+      }
+
+      const kind = ev.kind || "text";
+      const label = ev.label || (kind === "think" ? "THINK" : kind.toUpperCase());
+      let collapseKey = "";
+      if (kind === "think" || kind === "text") {
+        const firstTextPrefix = String(ev.text ?? "").slice(0, 64);
+        const baseAnchor = `${kind}:${ev.ts ?? i}:${fnv1aHex(`${kind}\x00${label}\x00${firstTextPrefix}`)}`;
+        const occ = anchorCounts.get(baseAnchor) || 0;
+        anchorCounts.set(baseAnchor, occ + 1);
+        collapseKey = `${baseAnchor}:${occ}`;
+      }
+      coalesced.push({
+        ...ev,
+        kind,
+        label,
+        text: String(ev.text ?? ""),
+        _lastTs: ev.ts ?? null,
+        _chunkCount: 1,
+        _rawStartIdx: i,
+        _rawEndIdx: i,
+        _collapseKey: collapseKey,
+        _isCollapsibleChatter: false,
+      });
+    }
+
+    const hasFinalEvent = coalesced.some((e) => e.kind === "final");
+    const runIsTerminal = hasFinalEvent || (Boolean(runStatus) && !ACTIVE_STATUSES.has(runStatus));
+    const SUBSTANTIVE_NEXT_KINDS = new Set([
+      "tool",
+      "think",
+      "text",
+      "child_spawn",
+      "question",
+      "steer",
+      "warn",
+    ]);
+
+    for (let k = 0; k < coalesced.length; k += 1) {
+      const ev = coalesced[k];
+      if (ev.kind === "think") {
+        ev._isCollapsibleChatter = true;
+        continue;
+      }
+      if (ev.kind === "text") {
+        const upperLabel = String(ev.label || "").trim().toUpperCase();
+        if (upperLabel === "RESULT") {
+          ev._isCollapsibleChatter = false;
+          continue;
+        }
+        let hasLaterWork = false;
+        for (let m = k + 1; m < coalesced.length; m += 1) {
+          if (SUBSTANTIVE_NEXT_KINDS.has(coalesced[m].kind)) {
+            hasLaterWork = true;
+            break;
+          }
+        }
+        const trimmed = ev.text.trim();
+        const lineCount = trimmed ? trimmed.replace(/\r\n/g, "\n").split("\n").length : 0;
+        const isLongInProgress = !runIsTerminal && (lineCount > 3 || trimmed.length > 180);
+        ev._isCollapsibleChatter = hasLaterWork || isLongInProgress;
+      }
+    }
+
+    return coalesced;
+  }
+
+  function coalescedEventFingerprint(ev) {
+    if (!ev || typeof ev !== "object") return "";
+    return `${eventFingerprint(ev)}\x00${ev._chunkCount || 1}\x00${ev._isCollapsibleChatter ? 1 : 0}\x00${ev._collapseKey || ""}`;
+  }
+
+  function buildCollapsibleChatterNode(ev, index) {
+    const kind = ev.kind || "think";
+    const label = ev.label || (kind === "think" ? "THINK" : "MSG");
+    const text = String(ev.text || "");
+    const trimmed = text.replace(/\s+$/, "");
+    const cKey = ev._collapseKey || `${kind}:${ev.ts ?? index}:${fnv1aHex(eventFingerprint(ev))}`;
+    const isOpen = state.expandedChatter.has(cKey);
+    state.renderedCollapsibleText.set(cKey, trimmed);
+
+    const preview = firstLinePreview(trimmed);
+    const lineCount = trimmed ? trimmed.replace(/\r\n/g, "\n").split("\n").length : 0;
+    const charCount = trimmed.length;
+    const statsText =
+      lineCount > 1
+        ? `${lineCount} ln · ${charCount} ch`
+        : `${charCount} ch`;
+
+    const el = document.createElement("article");
+    const rowClasses = ["ev-row", `kind-${kind}`, "ev-collapsible", "ev-chatter"];
+    if (isOpen) rowClasses.push("is-open");
+    el.className = rowClasses.join(" ");
+    el.dataset.evIndex = String(index);
+    el.dataset.collapseKey = cKey;
+    el.dataset.chatterKey = cKey;
+    el.dataset.chatterKind = kind;
+
+    const sectionTitle = kind === "think" ? "Thinking" : "Message";
+    const sectionMeta =
+      lineCount > 1
+        ? `${sectionTitle} · ${lineCount} lines · ${charCount} chars`
+        : `${sectionTitle} · ${charCount} chars`;
+    const bodyHtml =
+      kind === "think"
+        ? `<div class="ev-body think-body ev-chatter-body">${esc(trimmed)}</div>`
+        : `<div class="ev-body md ev-chatter-body">${renderMarkdown(trimmed)}</div>`;
+
+    el.innerHTML = `
+      <button type="button" class="ev-cmd-toggle" data-toggle-chatter="${esc(cKey)}" aria-expanded="${isOpen ? "true" : "false"}" title="${esc(preview)}">
+        <svg class="icon ev-chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M6 3.5 10.5 8 6 12.5"/>
+        </svg>
+        <span class="ev-badge ${esc(kind)}">${esc(label)}</span>
+        <span class="ev-cmd-preview ev-chatter-preview">${esc(preview)}</span>
+        <span class="ev-cmd-meta">
+          <span class="ev-cmd-pill lines">${esc(statsText)}</span>
+          <span class="ev-ts" title="${esc(fmtFull(ev.ts))}">${esc(fmtTs(ev.ts))}</span>
+        </span>
+      </button>
+      <div class="ev-cmd-detail"${isOpen ? "" : " hidden"}>
+        <div class="ev-cmd-section">
+          <div class="ev-cmd-section-head">
+            <span class="ev-cmd-section-label">${esc(sectionMeta)}</span>
+            <button type="button" class="ghost-btn xs ev-copy-btn" data-copy-target="chatter" data-copy-key="${esc(cKey)}" title="Copy full ${esc(sectionTitle.toLowerCase())}">Copy</button>
+          </div>
+          ${bodyHtml}
+        </div>
+      </div>
+    `;
+    return el;
   }
 
   function buildCollapsibleToolNode(ev, index) {
@@ -2655,6 +2996,7 @@
     if (parsed.isCmdStart) rowClasses.push("is-cmd-start");
     el.className = rowClasses.join(" ");
     el.dataset.evIndex = String(index);
+    el.dataset.collapseKey = tKey;
     el.dataset.toolKey = tKey;
 
     const exitPillHtml =
@@ -2725,6 +3067,9 @@
   function buildEventNode(ev, index) {
     if (isCollapsibleToolEvent(ev)) {
       return buildCollapsibleToolNode(ev, index);
+    }
+    if (ev?._isCollapsibleChatter) {
+      return buildCollapsibleChatterNode(ev, index);
     }
 
     const kind = ev.kind || "text";
@@ -2812,10 +3157,11 @@
 
   function renderTimeline(events, { forceRebuild = false } = {}) {
     renderDensityToggle();
+    const coalesced = coalesceTimelineEvents(events, state.detailRun?.status || "");
     const densityVisible = [];
-    for (let i = 0; i < events.length; i += 1) {
-      if (eventMatchesDensity(events[i], state.detailDensity)) {
-        densityVisible.push({ ev: events[i], idx: i });
+    for (let i = 0; i < coalesced.length; i += 1) {
+      if (eventMatchesDensity(coalesced[i], state.detailDensity)) {
+        densityVisible.push({ ev: coalesced[i], idx: i });
       }
     }
     updateEventFilterCounts(densityVisible.map((item) => item.ev));
@@ -2844,17 +3190,19 @@
     if (filtered.length === 0) {
       container.innerHTML = "";
       state.renderedFilteredSigs = [];
+      state.renderedCoalescedKeys = [];
       state.renderedFilter = state.detailEventFilter;
       state.renderedDensity = state.detailDensity;
       emptyEl.classList.remove("hidden");
-      updateToggleAllToolsButton();
+      updateToggleAllEventsButton();
       return;
     }
     emptyEl.classList.add("hidden");
 
-    const nextSigs = filtered.map((item) => eventFingerprint(item.ev));
+    const nextSigs = filtered.map((item) => coalescedEventFingerprint(item.ev));
+    const nextKeys = filtered.map((item) => item.ev._collapseKey || "");
     const existingCount = container.children.length;
-    let canAppend =
+    const sameContext =
       !forceRebuild &&
       state.renderedFilter === state.detailEventFilter &&
       state.renderedDensity === state.detailDensity &&
@@ -2863,22 +3211,46 @@
       state.renderedFilteredSigs.length === existingCount &&
       Number(container.lastElementChild?.dataset.evIndex) === filtered[existingCount - 1]?.idx;
 
-    if (canAppend) {
-      for (let i = 0; i < existingCount; i += 1) {
+    let prefixMatchesAllButLast = sameContext;
+    if (prefixMatchesAllButLast) {
+      for (let i = 0; i < existingCount - 1; i += 1) {
         if (state.renderedFilteredSigs[i] !== nextSigs[i]) {
-          canAppend = false;
+          prefixMatchesAllButLast = false;
           break;
         }
       }
     }
 
-    if (canAppend) {
+    const lastExactMatch =
+      prefixMatchesAllButLast &&
+      state.renderedFilteredSigs[existingCount - 1] === nextSigs[existingCount - 1];
+    const lastStreamUpdate =
+      prefixMatchesAllButLast &&
+      !lastExactMatch &&
+      Boolean(nextKeys[existingCount - 1]) &&
+      state.renderedCoalescedKeys[existingCount - 1] === nextKeys[existingCount - 1];
+
+    if (lastExactMatch) {
       if (filtered.length === existingCount) return;
       const frag = document.createDocumentFragment();
       for (let i = existingCount; i < filtered.length; i += 1) {
         frag.appendChild(buildEventNode(filtered[i].ev, filtered[i].idx));
       }
       container.appendChild(frag);
+    } else if (lastStreamUpdate) {
+      const updatedLast = buildEventNode(
+        filtered[existingCount - 1].ev,
+        filtered[existingCount - 1].idx,
+      );
+      updatedLast.style.animation = "none";
+      container.lastElementChild.replaceWith(updatedLast);
+      if (filtered.length > existingCount) {
+        const frag = document.createDocumentFragment();
+        for (let i = existingCount; i < filtered.length; i += 1) {
+          frag.appendChild(buildEventNode(filtered[i].ev, filtered[i].idx));
+        }
+        container.appendChild(frag);
+      }
     } else {
       const frag = document.createDocumentFragment();
       for (const item of filtered) {
@@ -2889,9 +3261,10 @@
     }
 
     state.renderedFilteredSigs = nextSigs;
+    state.renderedCoalescedKeys = nextKeys;
     state.renderedFilter = state.detailEventFilter;
     state.renderedDensity = state.detailDensity;
-    updateToggleAllToolsButton();
+    updateToggleAllEventsButton();
 
     if (state.autoFollow) {
       scrollToBottom();
@@ -2949,6 +3322,9 @@
         version: state.providerVersions.get(id) || null,
         loginHint: "",
         defaultModel: state.capabilities?.models?.defaults?.[id] || null,
+        defaultModelSource: null,
+        defaultEffort: state.settings?.agentOverrides?.[id]?.defaultEffort || null,
+        defaultServiceTier: state.settings?.agentOverrides?.[id]?.defaultServiceTier || null,
         efforts: ["low", "medium", "high", "xhigh", ...(id === "claude" || id === "agy" || id === "kimi" ? ["max"] : [])],
         modes: ["readonly", "write", "review"],
         capabilities: {
@@ -2977,13 +3353,13 @@
 
   function renderProvidersHeaderButton() {
     const btn = $("btn-providers");
-    const badge = $("providers-count-badge");
-    if (!btn || !badge) return;
+    if (!btn) return;
     const agents = getAgentsList();
     const enabledCount = agents.filter((a) => a.enabled).length;
     const installedCount = agents.filter((a) => a.available).length;
-    badge.textContent = String(enabledCount);
-    btn.title = `AI Providers: ${enabledCount}/${agents.length} active · ${installedCount} installed`;
+    const label = `AI Providers (${enabledCount}/${agents.length} active)`;
+    btn.setAttribute("aria-label", label);
+    btn.title = `${label} · ${installedCount} installed`;
   }
 
   function renderProviderStrip() {
@@ -3069,10 +3445,117 @@
 
   function isEditingInsideProvidersModal() {
     if (!state.providersModalOpen) return false;
+    if (state.dirtyProviderForms.size > 0) return true;
     const active = document.activeElement;
     if (!active) return false;
     const modal = $("providers-modal");
-    return Boolean(modal?.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA"));
+    return Boolean(
+      modal?.contains(active) &&
+        (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT"),
+    );
+  }
+
+  function formatProviderDefaultsSummary(agent) {
+    const ov = agent?.override || {};
+    const model = String(ov.defaultModel || agent?.defaultModel || "").trim();
+    const modelSource = ov.defaultModel
+      ? "override"
+      : agent?.defaultModelSource || (model ? "cli" : "");
+    const effort = String(ov.defaultEffort || agent?.defaultEffort || "").trim();
+    const fast =
+      agent?.id === "codex" &&
+      String(ov.defaultServiceTier || agent?.defaultServiceTier || "").trim().toLowerCase() === "fast";
+    const hasCustom = Boolean(ov.defaultModel || effort || fast);
+    const htmlParts = [];
+    const plainParts = [];
+    if (model) {
+      htmlParts.push(esc(model));
+      plainParts.push(model);
+    }
+    if (effort) {
+      htmlParts.push(esc(effort));
+      plainParts.push(effort);
+    }
+    if (fast) {
+      htmlParts.push(`<span class="provider-defaults-fast">⚡Fast</span>`);
+      plainParts.push("⚡Fast");
+    }
+    if (htmlParts.length === 0) {
+      return {
+        html: "CLI default",
+        text: "CLI default",
+        isCustom: false,
+        title: "Using CLI built-in defaults",
+      };
+    }
+    const tipParts = [
+      `Model: ${model ? `${model} (${modelSource === "override" ? "override" : "CLI default"})` : "CLI default"}`,
+      `Effort: ${effort || "CLI default"}`,
+    ];
+    if (agent?.id === "codex") {
+      tipParts.push(`Fast mode: ${fast ? "On (default)" : "Off"}`);
+    }
+    return {
+      html: htmlParts.join(" · "),
+      text: plainParts.join(" · "),
+      isCustom: hasCustom,
+      title: tipParts.join("\n"),
+    };
+  }
+
+  const HOST_CONTEXT_SOURCE_ITEMS = [
+    { key: "workspaceInstructions", label: "Workspace rules (AGENTS.md / CLAUDE.md)" },
+    { key: "hostMemory", label: "Host memory" },
+    { key: "sessionHistory", label: "Session history" },
+    { key: "siblingRuns", label: "Related swarm runs" },
+  ];
+
+  function renderProvidersHostContextPanel() {
+    const el = $("providers-host-context");
+    if (!el) return;
+    const enabled = state.settings.hostContextEnabled !== false;
+    const isEnvLocked = state.settings.hostContextSource === "env";
+    const sources = normalizeHostContextSources(state.settings.hostContextSources);
+    const busy = state.hostContextBusy;
+    const sourcesDisabled = !enabled || busy;
+
+    const itemsHtml = HOST_CONTEXT_SOURCE_ITEMS.map((item) => {
+      const checked = sources[item.key] !== false;
+      return `
+        <label class="host-context-source-item${sourcesDisabled ? " is-disabled" : ""}">
+          <input type="checkbox"
+            data-host-context-source="${esc(item.key)}"
+            data-testid="host-context-src-${esc(item.key)}"
+            ${checked ? " checked" : ""}
+            ${sourcesDisabled ? " disabled" : ""}>
+          <span>${esc(item.label)}</span>
+        </label>
+      `;
+    }).join("");
+
+    el.innerHTML = `
+      <div class="host-context-head">
+        <div class="host-context-title-wrap">
+          <span class="host-context-title">Host Context &amp; Memory</span>
+          ${isEnvLocked ? `<span class="provider-pill-tag env" data-testid="host-context-env-badge" title="Controlled by EXTERNAL_SWARM_HOST_CONTEXT">Overridden by env</span>` : ""}
+        </div>
+        <button type="button"
+          class="sw-switch"
+          role="switch"
+          data-host-context-master="1"
+          data-testid="host-context-master-switch"
+          aria-checked="${enabled ? "true" : "false"}"
+          aria-label="Share host context &amp; memory by default"
+          title="${esc(isEnvLocked ? "Overridden by env (EXTERNAL_SWARM_HOST_CONTEXT)" : "Share host context & memory with new subagents by default")}"
+          ${isEnvLocked || busy ? " disabled" : ""}></button>
+      </div>
+      <div class="host-context-desc">
+        Share host context &amp; memory by default — pass selected workspace rules, project memory, recent chat excerpts, and sibling runs to new subagents (auto-redacted).
+      </div>
+      <div class="host-context-sources${!enabled ? " is-disabled" : ""}">
+        ${itemsHtml}
+      </div>
+    `;
   }
 
   function providerInstallCommand(agent) {
@@ -3166,6 +3649,7 @@
     }
 
     if (preserveInputs && isEditingInsideProvidersModal()) {
+      renderProvidersHostContextPanel();
       return;
     }
 
@@ -3182,7 +3666,30 @@
       const mcpInfo = getProviderMcpPresentation(a);
       const installCmd = providerInstallCommand(a);
       const ov = a.override || {};
-      const hasOverride = Boolean(ov.bin || ov.homeDir || ov.profile || ov.defaultModel);
+      const defaultEffortVal = String(ov.defaultEffort || a.defaultEffort || "").trim();
+      const isFastDefault =
+        a.id === "codex" &&
+        String(ov.defaultServiceTier || a.defaultServiceTier || "").trim().toLowerCase() === "fast";
+      const hasOverride = Boolean(
+        ov.bin || ov.homeDir || ov.profile || ov.defaultModel || ov.defaultEffort || ov.defaultServiceTier,
+      );
+      const hasInvocationOverride = Boolean(ov.defaultModel || ov.defaultEffort || ov.defaultServiceTier);
+      const modelSourceTag = ov.defaultModel
+        ? { text: "override", isOverride: true }
+        : a.defaultModelSource === "cli" || a.defaultModel
+          ? { text: "CLI default", isOverride: false }
+          : { text: "CLI default", isOverride: false };
+      const supportsEffort = a.capabilities?.supportsEffort !== false;
+      const efforts = Array.isArray(a.efforts) && a.efforts.length > 0
+        ? a.efforts
+        : ["low", "medium", "high", "xhigh"];
+      const effortOptionsHtml = [
+        `<option value="">CLI default</option>`,
+        ...efforts.map(
+          (ef) => `<option value="${esc(ef)}"${defaultEffortVal === ef ? " selected" : ""}>${esc(ef)}</option>`,
+        ),
+      ].join("");
+      const defaultsSummary = formatProviderDefaultsSummary(a);
       const modelOptions = buildModelDatalistOptionsHtml(a);
       const profiles = Array.isArray(a.profiles) ? a.profiles : [];
       const hasProfileList = a.id === "dsh" || profiles.length > 0;
@@ -3225,32 +3732,77 @@
         );
       }
 
+      const codexFastRowHtml =
+        a.id === "codex"
+          ? `
+            <div class="provider-fast-row" data-testid="provider-fast-row-codex">
+              <div class="provider-fast-copy">
+                <span class="provider-fast-title">⚡ Default Fast Mode</span>
+                <span class="provider-fast-hint">Codex only · auto-applies when using default/unspecified model; override per run with Standard (--no-fast).</span>
+              </div>
+              <input type="hidden" name="defaultServiceTier" value="${isFastDefault ? "fast" : ""}">
+              <button type="button"
+                class="sw-switch provider-fast-switch"
+                role="switch"
+                data-provider-fast-toggle="codex"
+                data-testid="provider-default-fast-codex"
+                aria-checked="${isFastDefault ? "true" : "false"}"
+                aria-label="Default Fast Mode for Codex"
+                title="${isFastDefault ? "Disable Default Fast Mode for Codex" : "Enable Default Fast Mode for Codex"}"
+                ${isBusy ? " disabled" : ""}></button>
+            </div>
+          `
+          : "";
+
       const drawerHtml = isExpanded
         ? `
           <div class="provider-config-drawer" data-testid="provider-config-${esc(a.id)}">
-            <div class="provider-config-detected">
-              ${a.available ? `Detected: ${esc(a.bin || "(ok)")} (${esc(a.binSource || "path")})` : "Binary not detected automatically. Set an executable path below or install the CLI."}
-            </div>
             <form class="provider-override-form" data-provider-override-form="${esc(a.id)}">
-              <div class="provider-config-grid">
-                <label class="field">
-                  <span class="field-label">Executable Path (bin)</span>
-                  <input type="text" name="bin" value="${esc(ov.bin || "")}" placeholder="${esc(a.bin || "Auto-detect")}" autocomplete="off">
-                </label>
-                <label class="field">
-                  <span class="field-label">Home / Config Dir (homeDir)</span>
-                  <input type="text" name="homeDir" value="${esc(ov.homeDir || "")}" placeholder="${esc(homePlaceholder)}" title="${esc(a.resolvedHomeDir ? `Effective dir: ${a.resolvedHomeDir}` : "Default CLI home dir")}" autocomplete="off">
-                </label>
-                <label class="field">
-                  <span class="field-label">Profile</span>
-                  <input type="text" name="profile"${hasProfileList ? ` list="${esc(profileListId)}"` : ""} value="${esc(ov.profile || "")}" placeholder="${esc(profiles.length > 0 ? `Select or type (${profiles.length} found)` : "Optional profile")}" autocomplete="off">
-                  ${hasProfileList ? `<datalist id="${esc(profileListId)}">${profileOptions}</datalist>` : ""}
-                </label>
-                <label class="field">
-                  <span class="field-label">Default Model</span>
-                  <input type="text" name="defaultModel" list="provider-models-${esc(a.id)}" value="${esc(ov.defaultModel || "")}" placeholder="${esc(a.defaultModel || "CLI default")}" autocomplete="off">
-                  <datalist id="provider-models-${esc(a.id)}">${modelOptions}</datalist>
-                </label>
+              <div class="provider-invocation-box" data-testid="provider-invocation-${esc(a.id)}">
+                <div class="provider-sub-head">
+                  <span class="provider-sub-label">Default Invocation</span>
+                  <span class="provider-field-source${hasInvocationOverride ? " is-override" : ""}">${hasInvocationOverride ? "override" : "CLI default"}</span>
+                </div>
+                <div class="provider-config-grid">
+                  <label class="field">
+                    <span class="provider-field-head">
+                      <span class="field-label">Default Model</span>
+                      <span class="provider-field-source${modelSourceTag.isOverride ? " is-override" : ""}" data-testid="provider-model-source-${esc(a.id)}">${esc(modelSourceTag.text)}</span>
+                    </span>
+                    <input type="text" name="defaultModel" list="provider-models-${esc(a.id)}" value="${esc(ov.defaultModel || "")}" placeholder="${esc(a.defaultModel || "CLI default")}" autocomplete="off">
+                    <datalist id="provider-models-${esc(a.id)}">${modelOptions}</datalist>
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Default Effort</span>
+                    <select name="defaultEffort" data-testid="provider-default-effort-${esc(a.id)}"${supportsEffort ? "" : " disabled"}>
+                      ${effortOptionsHtml}
+                    </select>
+                  </label>
+                </div>
+                ${codexFastRowHtml}
+              </div>
+              <div class="provider-runtime-box" style="margin-top:8px">
+                <div class="provider-sub-head">
+                  <span class="provider-sub-label">CLI Path &amp; Environment</span>
+                </div>
+                <div class="provider-config-detected">
+                  ${a.available ? `Detected: ${esc(a.bin || "(ok)")} (${esc(a.binSource || "path")})` : "Binary not detected automatically. Set an executable path below or install the CLI."}
+                </div>
+                <div class="provider-config-grid">
+                  <label class="field">
+                    <span class="field-label">Executable Path (bin)</span>
+                    <input type="text" name="bin" value="${esc(ov.bin || "")}" placeholder="${esc(a.bin || "Auto-detect")}" autocomplete="off">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Home / Config Dir (homeDir)</span>
+                    <input type="text" name="homeDir" value="${esc(ov.homeDir || "")}" placeholder="${esc(homePlaceholder)}" title="${esc(a.resolvedHomeDir ? `Effective dir: ${a.resolvedHomeDir}` : "Default CLI home dir")}" autocomplete="off">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Profile</span>
+                    <input type="text" name="profile"${hasProfileList ? ` list="${esc(profileListId)}"` : ""} value="${esc(ov.profile || "")}" placeholder="${esc(profiles.length > 0 ? `Select or type (${profiles.length} found)` : "Optional profile")}" autocomplete="off">
+                    ${hasProfileList ? `<datalist id="${esc(profileListId)}">${profileOptions}</datalist>` : ""}
+                  </label>
+                </div>
               </div>
               ${overrideErr ? `<div class="form-error" role="alert" style="margin-top:7px">${esc(overrideErr)}</div>` : ""}
               <div class="provider-config-actions" style="margin-top:8px">
@@ -3323,6 +3875,9 @@
                   <span class="provider-pill-tag ${mcpInfo.cls}" data-testid="provider-row-mcp-${esc(a.id)}" title="${esc(mcpInfo.tooltip)}">${esc(mcpInfo.label)}</span>
                   ${isEnvLocked ? `<span class="provider-pill-tag env" title="Controlled by EXTERNAL_SWARM_ENABLED_AGENTS">Overridden by env</span>` : ""}
                 </div>
+                <div class="provider-defaults-row">
+                  <span class="provider-defaults-pill${defaultsSummary.isCustom ? " is-custom" : ""}" data-testid="provider-defaults-${esc(a.id)}" title="${esc(defaultsSummary.title)}">${defaultsSummary.html}</span>
+                </div>
               </div>
             </div>
             <div class="provider-row-right">
@@ -3349,6 +3904,7 @@
     });
 
     listEl.innerHTML = rows.join("");
+    renderProvidersHostContextPanel();
   }
 
   function renderProviderUiAll({ preserveInputs = false } = {}) {
@@ -3380,6 +3936,7 @@
   function closeProvidersModal() {
     state.providersModalOpen = false;
     state.pendingAgyMcpAction = null;
+    state.dirtyProviderForms.clear();
     $("providers-modal")?.classList.add("hidden");
     maybeFlushPendingReload();
   }
@@ -3471,7 +4028,14 @@
       homeDir: String(formEl.querySelector('input[name="homeDir"]')?.value || "").trim(),
       profile: String(formEl.querySelector('input[name="profile"]')?.value || "").trim(),
       defaultModel: String(formEl.querySelector('input[name="defaultModel"]')?.value || "").trim(),
+      defaultEffort: String(formEl.querySelector('select[name="defaultEffort"]')?.value || "").trim(),
     };
+    if (id === "codex") {
+      const tierVal = String(formEl.querySelector('input[name="defaultServiceTier"]')?.value || "")
+        .trim()
+        .toLowerCase();
+      fields.defaultServiceTier = tierVal === "fast" ? "fast" : "";
+    }
     state.busyProviders.add(id);
     state.providerOverrideErrors.delete(id);
     renderProvidersModal();
@@ -3484,6 +4048,7 @@
           clientSeq: seq,
         }),
       });
+      state.dirtyProviderForms.delete(id);
       if (res?.settings) {
         applySettings(res.settings, { fromCapabilities: true });
         state.providerSettingsSig = computeProviderSettingsSig(res.settings);
@@ -3506,13 +4071,22 @@
     renderProvidersModal();
     try {
       const seq = ++state.settingsClientSeq;
+      const clearFields = {
+        bin: "",
+        homeDir: "",
+        profile: "",
+        defaultModel: "",
+        defaultEffort: "",
+      };
+      if (id === "codex") clearFields.defaultServiceTier = "";
       const res = await apiFetch("/api/settings", {
         method: "POST",
         body: JSON.stringify({
-          agentOverrides: { [id]: { bin: "", homeDir: "", profile: "", defaultModel: "" } },
+          agentOverrides: { [id]: clearFields },
           clientSeq: seq,
         }),
       });
+      state.dirtyProviderForms.delete(id);
       if (res?.settings) {
         applySettings(res.settings, { fromCapabilities: true });
         state.providerSettingsSig = computeProviderSettingsSig(res.settings);
@@ -3524,6 +4098,66 @@
     } finally {
       state.busyProviders.delete(id);
       renderProvidersModal();
+    }
+  }
+
+  async function handleUpdateHostContextSettings(patch, successMessage) {
+    if (state.hostContextBusy) return;
+    state.hostContextBusy = true;
+    renderProvidersHostContextPanel();
+    try {
+      const seq = ++state.settingsClientSeq;
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ ...patch, clientSeq: seq }),
+      });
+      if (res?.settings) {
+        applySettings(res.settings, { fromCapabilities: true });
+        state.providerSettingsSig = computeProviderSettingsSig(res.settings);
+      }
+      if (successMessage) toast(successMessage);
+    } catch (err) {
+      toast(err.message || "Failed to update host context settings");
+    } finally {
+      state.hostContextBusy = false;
+      renderProvidersHostContextPanel();
+    }
+  }
+
+  async function handleToggleDetailHostContext(runId) {
+    if (!runId || state.selectedRunId !== runId) return;
+    state.hostContextOpen = !state.hostContextOpen;
+    if (state.detailRun) renderDetailView(state.detailRun);
+    if (!state.hostContextOpen) return;
+
+    const existing = state.hostContextCache.get(runId);
+    if (existing && !existing.loading && !existing.error) return;
+
+    state.hostContextCache.set(runId, { loading: true, error: "", available: false, markdown: "", bytes: 0 });
+    if (state.detailRun && state.selectedRunId === runId) {
+      renderDetailView(state.detailRun);
+    }
+    try {
+      const res = await apiFetch(`/api/runs/${encodeURIComponent(runId)}/host-context`, { method: "GET" });
+      state.hostContextCache.set(runId, {
+        loading: false,
+        error: "",
+        available: Boolean(res?.available),
+        markdown: String(res?.markdown || ""),
+        bytes: Number(res?.bytes || 0),
+        meta: res?.meta || null,
+      });
+    } catch (err) {
+      state.hostContextCache.set(runId, {
+        loading: false,
+        error: err?.message || "Unable to load host context",
+        available: false,
+        markdown: "",
+        bytes: 0,
+      });
+    }
+    if (state.view === "detail" && state.selectedRunId === runId && state.detailRun) {
+      renderDetailView(state.detailRun);
     }
   }
 
@@ -3794,12 +4428,30 @@
     const agentId = $("spawn-agent")?.value || "claude";
     const agentObj = getAgentCapability(agentId);
     const caps = agentObj?.capabilities || {};
+    const ov = agentObj?.override || state.settings?.agentOverrides?.[agentId] || {};
     const models = agentObj?.models || state.capabilities?.models?.[agentId];
-    const defaultModel = agentObj?.defaultModel ?? state.capabilities?.models?.defaults?.[agentId];
+    const defaultModel = ov.defaultModel || agentObj?.defaultModel || state.capabilities?.models?.defaults?.[agentId];
+    const defaultModelSource = ov.defaultModel ? "override" : agentObj?.defaultModelSource || (defaultModel ? "cli" : "");
+    const defaultEffort = String(ov.defaultEffort || agentObj?.defaultEffort || "").trim();
+    const defaultServiceTier = String(ov.defaultServiceTier || agentObj?.defaultServiceTier || "").trim().toLowerCase();
     const list = Array.isArray(models) ? models : [];
     datalist.innerHTML = buildModelDatalistOptionsHtml(agentObj, list);
     if (modelInput) {
-      modelInput.placeholder = defaultModel ? `default (${defaultModel})` : "default";
+      if (defaultModel) {
+        modelInput.placeholder =
+          defaultModelSource === "override"
+            ? `Provider default (${defaultModel})`
+            : `default (${defaultModel})`;
+      } else {
+        modelInput.placeholder = "default";
+      }
+    }
+
+    const defaultsSummaryEl = $("spawn-defaults-summary");
+    if (defaultsSummaryEl) {
+      const summary = formatProviderDefaultsSummary(agentObj || { id: agentId, override: ov });
+      defaultsSummaryEl.textContent = `Defaults: ${summary.text}`;
+      defaultsSummaryEl.title = summary.title;
     }
 
     // Modes
@@ -3825,8 +4477,9 @@
         ? agentObj.efforts
         : ["low", "medium", "high", "xhigh"];
       const prevEffort = effortSel.value;
+      const defaultEffortOptLabel = defaultEffort ? `Provider default (${defaultEffort})` : "default";
       effortSel.innerHTML = [
-        `<option value="">default</option>`,
+        `<option value="">${esc(defaultEffortOptLabel)}</option>`,
         ...efforts.map((ef) => `<option value="${esc(ef)}">${esc(ef)}</option>`),
       ].join("");
       effortSel.value = efforts.includes(prevEffort) ? prevEffort : "";
@@ -3861,6 +4514,11 @@
       const supportsTier = caps.supportsServiceTier ?? (agentId === "codex");
       tierSel.disabled = !supportsTier;
       tierField?.classList.toggle("hidden", !supportsTier);
+      const isDefaultFast = supportsTier && defaultServiceTier === "fast";
+      const emptyOpt = tierSel.querySelector('option[value=""]');
+      if (emptyOpt) {
+        emptyOpt.textContent = isDefaultFast ? "Provider default (⚡Fast)" : "Provider default";
+      }
       if (!supportsTier) tierSel.value = "";
     }
 
@@ -3945,6 +4603,9 @@
     if ($("spawn-worktree")) {
       $("spawn-worktree").checked = false;
     }
+    if ($("spawn-include-host-context")) {
+      $("spawn-include-host-context").checked = state.settings.hostContextEnabled !== false;
+    }
     renderTimeoutControl();
 
     const parentSel = $("spawn-parent");
@@ -3990,6 +4651,9 @@
       if ($("spawn-full-access")) {
         $("spawn-full-access").checked = hasFull || rerunFrom.dangerFullAccess === true;
       }
+      if ($("spawn-include-host-context") && rerunFrom.hostContext?.enabled !== undefined) {
+        $("spawn-include-host-context").checked = Boolean(rerunFrom.hostContext.enabled);
+      }
       updateSpawnAgentNotices();
     } else if (!parentRunId && lastPrefs) {
       if (lastPrefs.mode) selectOptionIfPresent($("spawn-mode"), lastPrefs.mode);
@@ -3997,10 +4661,28 @@
         $("spawn-cwd").value = lastPrefs.cwd.trim();
       }
       if (selectedAgent && normalizeAgentKey(lastPrefs.agent) === selectedAgent) {
-        if (typeof lastPrefs.model === "string") $("spawn-model").value = lastPrefs.model;
-        if (lastPrefs.effort) selectOptionIfPresent($("spawn-effort"), lastPrefs.effort);
-        if (lastPrefs.serviceTier && $("spawn-service-tier") && !$("spawn-service-tier").disabled) {
-          selectOptionIfPresent($("spawn-service-tier"), lastPrefs.serviceTier);
+        const currentSig = computeAgentDefaultsSig(selectedAgent);
+        const savedSigs = lastPrefs.defaultsSig && typeof lastPrefs.defaultsSig === "object" ? lastPrefs.defaultsSig : null;
+        const hasSavedSig = Boolean(savedSigs && Object.prototype.hasOwnProperty.call(savedSigs, selectedAgent));
+        const ov = state.settings?.agentOverrides?.[selectedAgent] || {};
+        const hasExplicitOverride = Boolean(ov.defaultModel || ov.defaultEffort || ov.defaultServiceTier);
+        const defaultsChanged = hasSavedSig
+          ? savedSigs[selectedAgent] !== currentSig
+          : hasExplicitOverride;
+        if (defaultsChanged) {
+          saveLastSpawnPrefs({
+            ...lastPrefs,
+            model: "",
+            effort: "",
+            serviceTier: "",
+            defaultsSig: { ...(savedSigs || {}), [selectedAgent]: currentSig },
+          });
+        } else {
+          if (typeof lastPrefs.model === "string") $("spawn-model").value = lastPrefs.model;
+          if (lastPrefs.effort) selectOptionIfPresent($("spawn-effort"), lastPrefs.effort);
+          if (lastPrefs.serviceTier && $("spawn-service-tier") && !$("spawn-service-tier").disabled) {
+            selectOptionIfPresent($("spawn-service-tier"), lastPrefs.serviceTier);
+          }
         }
       }
       updateSpawnAgentNotices();
@@ -4008,6 +4690,32 @@
 
     $("spawn-modal").classList.remove("hidden");
     $("spawn-prompt").focus();
+  }
+
+  function resetSpawnDefaults() {
+    const agent = $("spawn-agent")?.value || "";
+    if ($("spawn-model")) $("spawn-model").value = "";
+    if ($("spawn-effort")) $("spawn-effort").value = "";
+    if ($("spawn-service-tier")) $("spawn-service-tier").value = "";
+    if ($("spawn-context")) $("spawn-context").value = "";
+    if ($("spawn-timeout")) $("spawn-timeout").value = "";
+    if ($("spawn-include-host-context")) {
+      $("spawn-include-host-context").checked = state.settings.hostContextEnabled !== false;
+    }
+    const prev = loadLastSpawnPrefs();
+    if (prev && agent) {
+      const prevSigs = prev.defaultsSig && typeof prev.defaultsSig === "object" ? { ...prev.defaultsSig } : {};
+      prevSigs[agent] = computeAgentDefaultsSig(agent);
+      saveLastSpawnPrefs({
+        ...prev,
+        agent,
+        model: "",
+        effort: "",
+        serviceTier: "",
+        defaultsSig: prevSigs,
+      });
+    }
+    toast("Reset to provider defaults");
   }
 
   function closeSpawnModal() {
@@ -4041,6 +4749,9 @@
       ? Boolean($("spawn-official-plugins").checked)
       : state.settings.enableOfficialPlugins !== false;
     const worktree = Boolean($("spawn-worktree")?.checked);
+    const includeHostContext = $("spawn-include-host-context")
+      ? Boolean($("spawn-include-host-context").checked)
+      : undefined;
     const prompt = $("spawn-prompt").value;
 
     if (!agent) {
@@ -4075,6 +4786,7 @@
       enableOfficialPlugins: supportsPlugins ? enableOfficialPlugins : undefined,
       enableChrome: supportsChrome ? enableOfficialPlugins && state.settings.claudeChromeEnabled !== false : undefined,
       worktree,
+      includeHostContext,
       prompt,
       caller: "panel",
     };
@@ -4094,6 +4806,12 @@
         body: JSON.stringify(spawnPayload),
       });
       if (state.spawnModalOrigin === "spawn") {
+        const prevPrefs = loadLastSpawnPrefs() || {};
+        const prevSigs =
+          prevPrefs.defaultsSig && typeof prevPrefs.defaultsSig === "object"
+            ? { ...prevPrefs.defaultsSig }
+            : {};
+        prevSigs[agent] = computeAgentDefaultsSig(agent);
         saveLastSpawnPrefs({
           agent,
           model,
@@ -4101,6 +4819,7 @@
           mode,
           cwd,
           serviceTier: supportsTier ? serviceTier : "",
+          defaultsSig: prevSigs,
         });
       }
       closeSpawnModal();
@@ -4215,6 +4934,18 @@
     if (cap.settings) {
       applySettings(cap.settings, { fromCapabilities: true });
     } else {
+      if (typeof cap.hostContextEnabled === "boolean") {
+        state.settings.hostContextEnabled = cap.hostContextEnabled;
+      }
+      if (typeof cap.hostContextSource === "string") {
+        state.settings.hostContextSource = cap.hostContextSource;
+      }
+      if (cap.hostContextSources && typeof cap.hostContextSources === "object") {
+        state.settings.hostContextSources = normalizeHostContextSources(
+          cap.hostContextSources,
+          state.settings.hostContextSources,
+        );
+      }
       renderProviderUiAll({ preserveInputs: true });
     }
     updateSpawnCapabilityHint();
@@ -4310,7 +5041,7 @@
         void fetchRunDetail(state.selectedRunId);
         return;
       }
-      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${found.errorDiagnosis?.category || ""}:${found.mcpInjected ? 1 : 0}:${data.epoch ?? ""}`;
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${found.errorDiagnosis?.category || ""}:${found.mcpInjected ? 1 : 0}:${found.hostContext?.injected ? 1 : 0}:${found.hostContext?.itemCount || 0}:${data.epoch ?? ""}`;
       if (nextKey !== state.detailKey) {
         void fetchRunDetail(state.selectedRunId);
       }
@@ -4336,7 +5067,7 @@
       const prevLen = state.detailEvents.length;
       state.detailEvents = Array.isArray(data.events) ? data.events : [];
       state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
-      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}:${data.run.errorDiagnosis?.category || ""}:${data.run.mcpInjected ? 1 : 0}`;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}:${data.run.errorDiagnosis?.category || ""}:${data.run.mcpInjected ? 1 : 0}:${data.run.hostContext?.injected ? 1 : 0}:${data.run.hostContext?.itemCount || 0}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
     } catch (err) {
@@ -4898,12 +5629,28 @@
       void toggleProviderEnabled(id, !agent.enabled);
       return;
     }
+    const fastToggleBtn = e.target.closest("[data-provider-fast-toggle]");
+    if (fastToggleBtn) {
+      e.stopPropagation();
+      const id = fastToggleBtn.dataset.providerFastToggle;
+      const form = fastToggleBtn.closest("[data-provider-override-form]");
+      const hiddenInput = form?.querySelector('input[name="defaultServiceTier"]');
+      const nextOn = fastToggleBtn.getAttribute("aria-checked") !== "true";
+      fastToggleBtn.setAttribute("aria-checked", String(nextOn));
+      fastToggleBtn.title = nextOn
+        ? "Disable Default Fast Mode for Codex"
+        : "Enable Default Fast Mode for Codex";
+      if (hiddenInput) hiddenInput.value = nextOn ? "fast" : "";
+      if (id) state.dirtyProviderForms.add(id);
+      return;
+    }
     const expandBtn = e.target.closest("[data-provider-expand]");
     if (expandBtn) {
       e.stopPropagation();
       const id = expandBtn.dataset.providerExpand;
       if (state.expandedProviderConfigs.has(id)) {
         state.expandedProviderConfigs.delete(id);
+        state.dirtyProviderForms.delete(id);
         if (id === "agy") state.pendingAgyMcpAction = null;
       } else {
         state.expandedProviderConfigs.add(id);
@@ -4961,11 +5708,51 @@
     }
   });
 
+  $("providers-list")?.addEventListener("input", (e) => {
+    const form = e.target.closest("[data-provider-override-form]");
+    if (form?.dataset.providerOverrideForm) {
+      state.dirtyProviderForms.add(form.dataset.providerOverrideForm);
+    }
+  });
+
+  $("providers-list")?.addEventListener("change", (e) => {
+    const form = e.target.closest("[data-provider-override-form]");
+    if (form?.dataset.providerOverrideForm) {
+      state.dirtyProviderForms.add(form.dataset.providerOverrideForm);
+    }
+  });
+
   $("providers-list")?.addEventListener("submit", (e) => {
     const form = e.target.closest("[data-provider-override-form]");
     if (!form) return;
     e.preventDefault();
     void handleSaveProviderOverrides(form.dataset.providerOverrideForm, form);
+  });
+
+  $("providers-host-context")?.addEventListener("click", (e) => {
+    const masterBtn = e.target.closest("[data-host-context-master]");
+    if (!masterBtn || masterBtn.disabled) return;
+    if (state.settings.hostContextSource === "env") {
+      toast("Overridden by env (EXTERNAL_SWARM_HOST_CONTEXT)");
+      return;
+    }
+    const nextEnabled = !(state.settings.hostContextEnabled !== false);
+    void handleUpdateHostContextSettings(
+      { hostContextEnabled: nextEnabled },
+      nextEnabled ? "Host context enabled by default" : "Host context disabled by default",
+    );
+  });
+
+  $("providers-host-context")?.addEventListener("change", (e) => {
+    const cb = e.target.closest("[data-host-context-source]");
+    if (!cb || cb.disabled) return;
+    const key = cb.dataset.hostContextSource;
+    if (!key) return;
+    const checked = Boolean(cb.checked);
+    void handleUpdateHostContextSettings(
+      { hostContextSources: { [key]: checked } },
+      "Updated host context sources",
+    );
   });
 
   $("swarm-toast")?.addEventListener("click", (e) => {
@@ -4980,6 +5767,7 @@
   $("btn-empty-spawn").addEventListener("click", () => openSpawnModal());
   $("btn-spawn-close").addEventListener("click", closeSpawnModal);
   $("btn-spawn-cancel").addEventListener("click", closeSpawnModal);
+  $("btn-spawn-reset-defaults")?.addEventListener("click", resetSpawnDefaults);
   $("spawn-agent").addEventListener("change", () => {
     updateSpawnCapabilityHint();
     updateSpawnModelList();
@@ -5335,6 +6123,19 @@
   });
 
   $("detail-meta").addEventListener("click", (e) => {
+    const hcToggle = e.target.closest("[data-toggle-host-context]");
+    if (hcToggle) {
+      void handleToggleDetailHostContext(hcToggle.dataset.toggleHostContext);
+      return;
+    }
+    const hcCopy = e.target.closest("[data-copy-host-context]");
+    if (hcCopy) {
+      const cached = state.hostContextCache.get(hcCopy.dataset.copyHostContext);
+      if (cached?.markdown) {
+        void copyText(cached.markdown, "Host context digest copied");
+      }
+      return;
+    }
     const cleanBtn = e.target.closest("[data-clean-worktree]");
     if (cleanBtn) {
       void handleCleanWorktree(cleanBtn.dataset.cleanWorktree);
@@ -5394,24 +6195,30 @@
     scrollToBottom();
   });
 
-  $("btn-toggle-all-tools")?.addEventListener("click", () => {
+  $("btn-toggle-all-events")?.addEventListener("click", () => {
     const container = $("timeline");
     if (!container) return;
-    const rows = [...container.querySelectorAll(".ev-row.ev-collapsible[data-tool-key]")];
+    const rows = [...container.querySelectorAll(".ev-row.ev-collapsible[data-collapse-key]")];
     if (rows.length === 0) return;
-    const shouldExpand = $("btn-toggle-all-tools")?.dataset.action !== "collapse";
+    const shouldExpand = $("btn-toggle-all-events")?.dataset.action !== "collapse";
     for (const row of rows) {
-      const key = row.dataset.toolKey;
-      if (!key) continue;
-      if (shouldExpand) state.expandedTools.add(key);
-      else state.expandedTools.delete(key);
+      const toolKey = row.dataset.toolKey;
+      const chatterKey = row.dataset.chatterKey;
+      if (toolKey) {
+        if (shouldExpand) state.expandedTools.add(toolKey);
+        else state.expandedTools.delete(toolKey);
+      }
+      if (chatterKey) {
+        if (shouldExpand) state.expandedChatter.add(chatterKey);
+        else state.expandedChatter.delete(chatterKey);
+      }
       row.classList.toggle("is-open", shouldExpand);
       const toggle = row.querySelector(".ev-cmd-toggle");
       if (toggle) toggle.setAttribute("aria-expanded", String(shouldExpand));
       const detail = row.querySelector(".ev-cmd-detail");
       if (detail) detail.hidden = !shouldExpand;
     }
-    updateToggleAllToolsButton();
+    updateToggleAllEventsButton();
   });
 
   $("timeline").addEventListener("click", (e) => {
@@ -5424,6 +6231,12 @@
     const copyBtn = e.target.closest(".ev-copy-btn[data-copy-target]");
     if (copyBtn) {
       e.stopPropagation();
+      if (copyBtn.dataset.copyTarget === "chatter") {
+        const key = copyBtn.dataset.copyKey || "";
+        const raw = state.renderedCollapsibleText.get(key) || copyBtn.closest(".ev-cmd-section")?.querySelector(".ev-chatter-body")?.textContent || "";
+        void copyText(raw, "Copied");
+        return;
+      }
       const section = copyBtn.closest(".ev-cmd-section");
       const pre = section?.querySelector("pre");
       if (pre) {
@@ -5431,6 +6244,22 @@
           copyBtn.dataset.copyTarget === "cmd" ? "Command copied" : "Output copied";
         void copyText(pre.textContent || "", label);
       }
+      return;
+    }
+
+    const chatterToggle = e.target.closest(".ev-cmd-toggle[data-toggle-chatter]");
+    if (chatterToggle) {
+      const key = chatterToggle.dataset.toggleChatter;
+      const row = chatterToggle.closest(".ev-row.ev-collapsible");
+      const detail = row?.querySelector(".ev-cmd-detail");
+      if (!key || !row || !detail) return;
+      const opening = !state.expandedChatter.has(key);
+      if (opening) state.expandedChatter.add(key);
+      else state.expandedChatter.delete(key);
+      row.classList.toggle("is-open", opening);
+      chatterToggle.setAttribute("aria-expanded", String(opening));
+      detail.hidden = !opening;
+      updateToggleAllEventsButton();
       return;
     }
 
@@ -5446,7 +6275,7 @@
       row.classList.toggle("is-open", opening);
       toolToggle.setAttribute("aria-expanded", String(opening));
       detail.hidden = !opening;
-      updateToggleAllToolsButton();
+      updateToggleAllEventsButton();
       return;
     }
 

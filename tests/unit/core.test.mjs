@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -84,7 +85,7 @@ function spawnSleepSubprocess() {
 // F1: Cross-platform paths & host config resolution + portability scan
 // ---------------------------------------------------------------------------
 function sandboxEnv() {
-  const env = { ...process.env };
+  const env = isolateHostContextEnv(process.env);
   for (const key of [
     "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
     "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",
@@ -181,10 +182,12 @@ test("F1: M1 files contain zero hardcoded personal username or machine-specific 
     "package.json",
     "lib/paths.mjs",
     "lib/store.mjs",
+    "lib/context-bridge.mjs",
     "lib/parsers.mjs",
     "lib/runner.mjs",
     "scripts/delegate.mjs",
     "tests/unit/core.test.mjs",
+    "tests/unit/context-bridge.test.mjs",
   ];
   for (const rel of filesToScan) {
     const content = fs.readFileSync(path.join(PLUGIN_ROOT, rel), "utf8");

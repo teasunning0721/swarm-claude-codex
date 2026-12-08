@@ -1,4 +1,4 @@
-# External Swarm — Multi-CLI Subagent Guide (v2.3.0)
+# External Swarm — Multi-CLI Subagent Guide (v2.4.0)
 
 When the **External Swarm** (`external-swarm`) plugin is enabled, use this guide whenever the user asks to delegate work to external AI CLIs (**Claude Code**, **OpenAI Codex**, **Antigravity CLI**, **MiniMax Code**, **DeepSeek Harness**, or **Kimi Code**), requests a cross-model second opinion/code review, or wants multiple CLI agents to collaborate in a unified task tree.
 
@@ -7,11 +7,11 @@ When the **External Swarm** (`external-swarm`) plugin is enabled, use this guide
 | Canonical ID | Aliases | CLI Binary / Env | Readonly Enforcement | Key Traits & Guardrails |
 | --- | --- | --- | --- | --- |
 | `claude` | `claude-code`, `cc` | `claude` (`CLAUDE_BIN`) | `native` | 1M context default (`[1m]` + `--autocompact 1M`), `--chrome`, live mid-run steering (`claude-stream-json`), per-run MCP injection, efforts `low..max`. |
-| `codex` | `openai`, `gpt` | `codex` (`CODEX_BIN`, `CODEX_HOME`) | `native` | 666K context default (`580K` auto-compact), speed tiers (`--fast`), auto-archive sessions, live mid-run steering (`codex-app-server`), per-run MCP injection, efforts `low..xhigh`. |
-| `agy` | `antigravity-cli`, `antigravity` | `agy` (`AGY_BIN`, `ANTIGRAVITY_CONFIG_DIR`) | `native` (`--mode plan`) | Cross-harness Antigravity CLI (`--conversation` resume, effort-slug conflict guard, >20KB `stream-json` stdin). **Note:** as a *caller* label, `antigravity` stays reserved for the Antigravity App host session distinct from `agy` CLI. Shared MCP (`~/.gemini/config/mcp_config.json`) requires explicit confirmation (`--setup-agy-mcp`). |
-| `minimax` | `mcode`, `minimax-code` | `mcode` (`MINIMAX_BIN` / `MCODE_BIN`, `MINIMAX_DATA_DIR`) | **`prompt-only`** *(experimental)* | Marked **`experimental`**. Prefers direct Node JS entrypoint (`@minimax-ai/code`) to avoid Windows `.cmd` length limits; supports `exec review`, stdin prompt, `--session` resume. Readonly relies on prompt guardrails (no native write lock) — inspect changes carefully. |
-| `dsh` | `deepseek`, `deepseek-harness` | `dsh` (`DSH_BIN`, `DSH_HOME`, `DSH_BASE`) | `native` (`read-only`) | DeepSeek Harness (`@deepseek-ai/dsh`). Per-run MCP via ephemeral `0600` `--patch` YAML (strict `EXTERNAL_SWARM_*` + `AGY_*` env allowlist, deleted on exit). Resume (`--session-id`) requires matching `cwd` and `mode`. Supports non-PATH installs via `DSH_BIN`/`DSH_HOME` or `agentOverrides.dsh`. |
-| `kimi` | `kimi-code`, `kimi-cli` | `kimi` (`KIMI_BIN`, `KIMI_CODE_HOME`) | `tool-filtered` *(fresh)* / `prompt-only` *(resume)* | Kimi Code CLI v2.x. Headless `-p` mutual-exclusion guard (never combines `-p` with `-y`/`--yolo`/`--auto`/`--plan`; never sets `KIMI_CODE_TRUST_WORKSPACE=1`). Fresh readonly runs use an ephemeral `--agent-file` restricting tools to `[Read, Grep, Glob, mcp__external_swarm__*]`; `-S` resume falls back to `prompt-only`. Prompts >20KB use `<runDir>/prompt.md` handoff. |
+| `codex` | `openai`, `gpt` | `codex` (`CODEX_BIN`, `CODEX_HOME`) | `native` | 666K context default (`580K` auto-compact), speed tiers (`--fast` / `--no-fast`) + Codex-only Default Fast Mode (`defaultServiceTier: "fast"`), auto-archive sessions, live mid-run steering (`codex-app-server`), per-run MCP injection, efforts `low..xhigh`. |
+| `agy` | `antigravity-cli`, `antigravity` | `agy` (`AGY_BIN`, `ANTIGRAVITY_CONFIG_DIR`) | `native` (`--mode plan`) | Cross-harness Antigravity CLI (`--conversation` resume, effort-slug conflict guard, `stream-json` stdin for >20KB prompts or injected host context). **Note:** as a *caller* label, `antigravity` stays reserved for the Antigravity App host session distinct from `agy` CLI. Shared MCP (`~/.gemini/config/mcp_config.json`) requires explicit confirmation (`--setup-agy-mcp`). |
+| `minimax` | `mcode`, `minimax-code` | `mcode` (`MINIMAX_BIN` / `MCODE_BIN`, `MINIMAX_DATA_DIR`) | **`prompt-only`** *(experimental)* | Marked **`experimental`**. Prefers direct Node JS entrypoint (`@minimax-ai/code`) to avoid Windows `.cmd` length limits; supports `exec review` (stays on guarded user channel when host context is injected), stdin prompt, `--session` resume. Readonly relies on prompt guardrails (no native write lock) — inspect changes carefully. |
+| `dsh` | `deepseek`, `deepseek-harness` | `dsh` (`DSH_BIN`, `DSH_HOME`, `DSH_BASE`) | `native` (`read-only`) | DeepSeek Harness (`@deepseek-ai/dsh`). Per-run MCP via ephemeral `0600` `--patch` YAML (strict `EXTERNAL_SWARM_*` + `AGY_*` env allowlist, deleted on exit). Setting `defaultEffort` without `defaultModel` triggers Cordis `agent-default-model` resolution from profile/global `cordis.patch.yml` (falling back to `deepseek-official` / `deepseek-flash`). Resume (`--session-id`) requires matching `cwd` and `mode`. Supports non-PATH installs via `DSH_BIN`/`DSH_HOME` or `agentOverrides.dsh`. |
+| `kimi` | `kimi-code`, `kimi-cli` | `kimi` (`KIMI_BIN`, `KIMI_CODE_HOME`) | `tool-filtered` *(fresh)* / `prompt-only` *(resume)* | Kimi Code CLI v2.x. Headless `-p` mutual-exclusion guard (never combines `-p` with `-y`/`--yolo`/`--auto`/`--plan`; never sets `KIMI_CODE_TRUST_WORKSPACE=1`). Fresh readonly runs use an ephemeral `--agent-file` restricting tools to `[Read, Grep, Glob, mcp__external_swarm__*]`; `-S` resume falls back to `prompt-only`. Prompts >20KB or with injected host context hand off via file rather than `argv`. |
 
 ## 2. Preflight, Self-Installation & MCP Registration
 
@@ -80,9 +80,9 @@ Then repair or configure what is missing:
   - `--title "<concise task title>"`: label the run clearly on the External Swarm board and tree.
   - `--mode readonly` / `--mode write` / `--mode review`: External Swarm defaults to **Full Access** (`bypassPermissions` for Claude; `danger-full-access` + `approval_policy="never"` for Codex/DSH; `--dangerously-skip-permissions` for AGY write; `full` for MiniMax write), **Claude 1M context**, **Codex/GPT 666K context**, and **Browser Control + Official Plugins** (Claude/Codex). Pass `--sandboxed` (`dangerFullAccess: false`) for restricted execution, or `--context <size>` to override context window (Claude/Codex).
   - `--json`: capture `runId`, `sessionId`, `text`, `worktree`, `changedFiles`, and `exitCode` cleanly.
-- **Provider activation, health checks & override controls**:
-  - Inspect all 6 providers: `node "$DELEGATE" --agents --json`
-  - Run CLI health & connectivity doctor (`version` check by default across enabled providers, or target one provider with optional isolated `--live` probe that does not pollute runs):
+- **Provider activation, Default Invocation Profiles, health checks & override controls**:
+  - Inspect all 6 providers (including `defaultModel` / `defaultModelSource`, `defaultEffort`, `defaultServiceTier`): `node "$DELEGATE" --agents --json`
+  - Run CLI health & connectivity doctor (`version` check by default across enabled providers, or target one provider with optional isolated `--live` probe that strips `defaultEffort`/`defaultServiceTier`, passes `includeHostContext: false`, and does not pollute runs):
     ```bash
     node "$DELEGATE" --doctor --json
     node "$DELEGATE" --doctor codex --live --json
@@ -92,13 +92,18 @@ Then repair or configure what is missing:
     node "$DELEGATE" --disable-agent minimax --json
     node "$DELEGATE" --enable-agent kimi --json
     ```
-  - Persist per-provider `bin`, `homeDir`, `profile`, or `defaultModel` overrides (pass empty value `<id>=` to clear):
+  - Persist per-provider Default Invocation Profiles and path overrides (`bin`, `homeDir`, `profile`, `defaultModel`, `defaultEffort`, and Codex-only `defaultServiceTier`; pass empty value `<id>=` or `codex=off` to clear):
     ```bash
     node "$DELEGATE" --set-agent-bin dsh="<path-to-bin>" --json
     node "$DELEGATE" --set-agent-home dsh="<DSH_HOME>" --json
     node "$DELEGATE" --set-agent-profile dsh="<profile>" --json
-    node "$DELEGATE" --set-agent-model kimi="kimi-code/k3.1-pro" --json
+    node "$DELEGATE" --set-agent-model codex="gpt-6.2-sol" --json
+    node "$DELEGATE" --set-agent-effort codex=xhigh --json
+    node "$DELEGATE" --set-agent-fast codex=on --json
     ```
+  - **Codex Default Fast binding & follow-up inheritance**: Only `codex` supports `defaultServiceTier: "fast"`. Default Fast is automatically applied **only when the effective model is empty or equals `agentOverrides.codex.defaultModel`** — explicitly selecting another model does not inherit Fast unless `--fast` is passed. Opt out for a run with `--no-fast` (or MCP/API `serviceTier: "default"`), which persists `"default"` and is inherited by follow-ups.
+  - **DSH `defaultEffort` note**: Setting `defaultEffort` on `dsh` without `defaultModel` triggers Cordis `agent-default-model` resolution from the DSH profile or global `cordis.patch.yml` (falling back to `deepseek-official` / `deepseek-flash`).
+  - **Host Context & Memory Bridge (enabled by default: `hostContextEnabled: true`)**: Automatically bridges 4 configurable sources (`workspaceInstructions`, `hostMemory`, `sessionHistory`, `siblingRuns`) with secret redaction, `<host_context trust="reference-only">` safety framing, 300ms fail-open budget, global rules paths-only (never inlines global orchestrator rule bodies), and nested `depth > 0` isolation (never forwards `hostMemory` or `sessionHistory` across nested hops). Control persistently with `node "$DELEGATE" --host-context on|off --json` (or `EXTERNAL_SWARM_HOST_CONTEXT=0|1`), or opt out per run with `--no-host-context`.
   - Environment allowlist override: `EXTERNAL_SWARM_ENABLED_AGENTS=claude,codex,kimi` enables only listed agents (`enabledSource: "env"`, locks UI toggles without mutating `settings.json`).
   - Disabling a provider blocks new `spawnRun` / `followUpRun` calls with `AGENT_DISABLED` (HTTP `409`), but **never** blocks `status`, `list`, `wait`, `steer`, `answer`, `export`, or `kill` on existing runs.
 - **Parallel write isolation (`--worktree`)**: Whenever launching parallel `--mode write` subagents in the same Git repository, pass `--worktree` (or `worktree: true` via MCP) so each subagent edits an isolated managed branch (`ext-swarm/<runId>`) outside the repo working tree. Clean up after review/merge with `--cleanup-worktree "<runId>"`.
@@ -142,8 +147,8 @@ Then repair or configure what is missing:
 All 6 harnesses can invoke one another via the **10-tool** `external_swarm` stdio MCP server (`lib/mcp-server.mjs`). `claude`, `codex`, and `dsh` receive inline per-run MCP injection; `agy`, `minimax`, and `kimi` connect via their synced host MCP config (`setup.mjs` or UI **Sync MCP**). External Swarm propagates lineage env vars (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, `EXTERNAL_SWARM_CALLER`, `AGY_DELEGATION_DEPTH`, default max depth `4`) and enforces a **PPID ancestor-chain fallback** (walking up to 6 parent PIDs against active runs) so parent-child trees and recursion limits remain intact even if a harness strips environment variables.
 
 - Available MCP tools (10 tools):
-  - `external_swarm_spawn` (supports all 6 canonical IDs + aliases, `wait`, `worktree: true`, `noTimeout`)
-  - `external_swarm_followup` (auto-reuses uncleaned managed worktrees)
+  - `external_swarm_spawn` (supports all 6 canonical IDs + aliases, `wait`, `worktree: true`, `noTimeout`, `serviceTier: "default"` to explicitly disable Codex default Fast mode, and `includeHostContext: false` for one-way opt-out — passing `true` cannot override a disabled global `hostContextEnabled: false`)
+  - `external_swarm_followup` (auto-reuses uncleaned managed worktrees; preserves `"default"` service tier when Fast was explicitly disabled)
   - `external_swarm_steer` (live mid-run steering/interjection for active `claude` and `codex` runs; `mode: "steer" | "interrupt"`; reports `deliveryMode: "live" | "inbox" | "unreachable"` with an honest warning when neither a live channel nor Harness MCP inbox is attached)
   - `external_swarm_wait` (event-driven wait on `runIds` with `mode: "any" | "all"`)
   - `external_swarm_note` (`info` / `warn` / `milestone` timeline updates)
@@ -151,17 +156,19 @@ All 6 harnesses can invoke one another via the **10-tool** `external_swarm` stdi
   - `external_swarm_status`
   - `external_swarm_list`
   - `external_swarm_kill`
-  - `external_swarm_settings` (returns live `agents[]` capability/availability matrix — `id`, `label`, `enabled`, `available`, `defaultModel`, `liveSteer`, `mcpRegistered`, `readonlyEnforcement` — alongside `settings`)
-- **Security boundary (`external_swarm_settings`)**: Subagents calling `external_swarm_settings` receive the real-time `agents[]` matrix and may read settings or toggle `enabledAgents` (plus timeout/context/archive settings), **but are strictly blocked from modifying or resetting `agentOverrides`** (`bin`, `homeDir`, `profile`, `defaultModel`). Executable path overrides can only be changed locally by the user via `delegate.mjs --set-agent-*`, `settings.json`, or the trusted Sidecar UI.
+  - `external_swarm_settings` (returns live `agents[]` capability/availability matrix — `id`, `label`, `enabled`, `available`, `defaultModel`, `defaultModelSource`, `defaultEffort`, `defaultServiceTier`, `liveSteer`, `mcpRegistered`, `readonlyEnforcement` — alongside `settings` including read-only `hostContextEnabled` and `hostContextSources`)
+- **Security boundary (`external_swarm_settings`)**: Subagents calling `external_swarm_settings` receive the real-time `agents[]` matrix and may read settings or toggle `enabledAgents` (plus timeout/context/archive settings), **but are strictly blocked from modifying or resetting `agentOverrides` (`bin`, `homeDir`, `profile`, `defaultModel`, `defaultEffort`, `defaultServiceTier`), `hostContextEnabled`, or `hostContextSources`** (`allowOverrides: false`; `reset: true` preserves them). Default profiles, path overrides, and host context settings can only be changed locally by the user via `delegate.mjs`, `settings.json`, or the trusted Sidecar UI.
 - **Live mid-run steering & honest unreachable feedback**: Active `claude` (`stream-json`) and `codex` (`app-server` `turn/steer` / `turn/interrupt`) runs expose a real-time steering channel (`deliveryMode: "live"`). Other harnesses with per-run or synced **Harness MCP** receive queued steers via the MCP inbox (`deliveryMode: "inbox"`). If a running subagent has neither a live channel nor connected Harness MCP, steer reports `deliveryMode: "unreachable"` with an explicit warning (and the Sidecar UI disables **Send Steer** with a clear banner advising to wait for completion to Follow-up or enable Harness MCP for future runs).
 
 ## 5. Lifecycle Hooks, Live Side-Pane Board & Cleanup
 
 - **Automatic lifecycle hooks (`hooks.json`)**: Registers `PreInvocation` and `Stop` Antigravity hooks (`hooks/swarm-hook.mjs`) that surface safe, watermarked reminders when runs in the current chat enter `Needs Input`, newly finish, or remain active before stopping.
-- **Provider Filter Strip & Switchboard in the Side Pane**:
+- **Provider Filter Strip, Switchboard & Refined UI in the Side Pane**:
+  - Top bar renders the pixel-art Reimu Hakurei emblem (`assets/logo.png`) beside the title and a clean **`#btn-providers`** icon button (no notification-style blue numeric badge; active counts are shown in `title`/`aria-label`).
   - Overview top **`#provider-strip`** displays all 6 brand-icon pills — click any pill to **filter runs by AI provider** (synced across **Overview**, **Tree**, and **Graph**, with a filter summary bar and `Clear ×`, preventing accidental global disable; shows `Off` and run counts for disabled/historical providers).
-  - All global activation/deactivation toggles live centrally in **`#providers-modal`** (open via top-bar **`#btn-providers`** or the strip gear button): per-provider `role="switch"` toggles with a 4-second **Undo** toast, custom `bin`/`homeDir`/`profile`/`defaultModel` overrides, **Check CLI** / **Live Test** diagnostics, official install hints, **Harness MCP: On / Off / Stale** status badges, per-provider **Sync MCP** / **Unsync MCP** (`agy` prompts for explicit confirmation on both), and batch **Sync All**.
-  - Finished runs support one-click **Re-run** (from Overview cards or Detail View), and fresh root spawns remember your last-used Spawn preferences (`agent`, `mode`, `cwd`, `model`, `effort`, `serviceTier`).
+  - All global toggles live centrally in **`#providers-modal`** (open via top-bar **`#btn-providers`** or the strip gear button): per-provider `role="switch"` toggles with a 4-second **Undo** toast, per-row **Default Invocation summary capsules**, expandable **Default Invocation** (`defaultModel`, `defaultEffort`, Codex-only **Default Fast Mode** switch) & path overrides (`bin`, `homeDir`, `profile`), a **Host Context & Memory** toggle section (master + 4 source checkboxes), **Check CLI** / **Live Test** diagnostics, official install hints, **Harness MCP: On / Off / Stale** status badges, per-provider **Sync MCP** / **Unsync MCP** (`agy` prompts for explicit confirmation on both), and batch **Sync All**.
+  - Detail View automatically coalesces adjacent streaming `THINK` and `MSG` fragments, collapses all `THINK` blocks and verbose/intermediate `MSG` chatter into single-line Codex-style rows by default (retaining manual expand/collapse across live updates) while keeping final replies expanded by default, offers a compact **`Expand all` / `Collapse all`** toggle, and shows a **`Context`** badge to inspect the redacted host-context digest (`GET /api/runs/:runId/host-context`).
+  - Finished runs support one-click **Re-run** (from Overview cards or Detail View); `#spawn-modal` adapts Codex tier defaults (`Provider default (⚡Fast)` / `Standard`), tracks `defaultsSig[agent]` to auto-invalidate stale cached model/effort/tier preferences when provider defaults change, and provides a **Reset defaults** action.
 - **Side-pane shortcut**: Whenever dispatching external CLI subagents while this plugin is enabled, include the one-click pill in your reply (at most once per response):
   ```markdown
   [External Swarm](sidecar://external-swarm/board/)

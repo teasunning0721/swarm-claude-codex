@@ -172,11 +172,12 @@ test("MCP caller inference preserves Antigravity App and recognizes each CLI", (
 });
 
 function sandbox(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-providers-"));
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "swarm-providers-")));
   t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 4 }));
   const env = {
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, "appdata"),
     LOCALAPPDATA: path.join(home, "local"), AGY_SWARM_CONSOLE_DIR: path.join(home, "swarm"),
+    EXTERNAL_SWARM_HOST_CONTEXT: "0",
     PATH: path.join(home, "bin"), npm_config_prefix: path.join(home, "npm"),
     ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     ...(process.env.ComSpec ? { ComSpec: process.env.ComSpec } : {}),
@@ -388,6 +389,11 @@ function fakeBin(sb, id, { nativeEntry = false, data } = {}) {
     '  if (id === "minimax" && args.includes("--append-system-prompt-file")) capture.reviewPrompt = fs.readFileSync(after("--append-system-prompt-file"), "utf8");',
     '  if (id === "dsh") capture.overlay = fs.readFileSync(args[args.lastIndexOf("--patch") + 1], "utf8");',
     '  if (id === "kimi" && args.includes("--agent-file")) capture.agentFile = fs.readFileSync(after("--agent-file"), "utf8");',
+    '  const promptFilePrefix = "Read and follow the complete task instructions in ";',
+    '  if (id === "kimi" && args.includes("-p") && after("-p").startsWith(promptFilePrefix)) {',
+    '    capture.promptPath = after("-p").slice(promptFilePrefix.length);',
+    '    capture.filePrompt = fs.readFileSync(capture.promptPath, "utf8");',
+    '  }',
     '  fs.writeFileSync(process.env.FAKE_CAPTURE, JSON.stringify(capture));',
     '  process.stdout.write(output + "\\n");',
     '  if (process.env.FAKE_MODE === "fail") process.exitCode = 1;',
@@ -797,6 +803,44 @@ test("Stage 2A files are portable and require no runtime npm dependencies", () =
   assert.equal(Object.keys(pkg.dependencies || {}).length, 0);
 });
 
+
+test("injected context stays out of AGY/Kimi argv and MiniMax review system instructions", async (t) => {
+  const sb = sandbox(t);
+  put(path.join(sb.home, "MEMORY.md"), "PRIVATE_REFERENCE_FIXTURE");
+  for (const id of ["agy", "kimi", "minimax"]) {
+    const bin = fakeBin(sb, id, { nativeEntry: true });
+    const mode = id === "minimax" ? "review" : "readonly";
+    const opts = spawnOpts(sb, id, bin);
+    const res = await runner.spawnRun({ ...opts, mode, includeHostContext: true });
+    assert.equal(res.ok, true, res.stderrTail);
+    assert.equal(res.hostContext.injected, true);
+    const child = capture(sb);
+    assert.doesNotMatch(child.args.join(" "), /PRIVATE_REFERENCE_FIXTURE/);
+    assert.equal(child.args.includes("--append-system-prompt-file"), false);
+    const prompt = id === "agy" ? child.stdin.message.content : id === "kimi" ? child.filePrompt : child.stdin;
+    assert.match(prompt, /PRIVATE_REFERENCE_FIXTURE/);
+    assert.ok(prompt.endsWith("</host_context>\n\n" + opts.prompt));
+    if (child.promptPath) assert.equal(fs.existsSync(child.promptPath), false);
+  }
+});
+
+test("DSH applies a default effort without a model override through its existing Cordis overlay", async (t) => {
+  const sb = sandbox(t);
+  const bin = fakeBin(sb, "dsh", { nativeEntry: true });
+  const settingsOpts = { env: sb.env, runsDir: sb.runsDir };
+  const homeDir = path.join(sb.home, "dsh-home");
+  put(path.join(homeDir, "cordis.patch.yml"), '- id: "agent-default-model"\n  config:\n    provider: fixture-provider\n    model: fixture-model\n');
+  updateSettings({ agentOverrides: { dsh: { homeDir, defaultEffort: "HIGH" } } }, settingsOpts);
+  const result = await runner.spawnRun({ ...spawnOpts(sb, "dsh", bin), injectMcp: false });
+  assert.equal(result.ok, true, result.stderrTail);
+  assert.deepEqual(result.defaultsApplied, { model: false, effort: true, serviceTier: false });
+  assert.equal(result.meta.model, "");
+  const { args, overlay } = capture(sb);
+  assert.match(overlay, /model: "fixture-model"/);
+  assert.match(overlay, /provider: "fixture-provider"/);
+  assert.match(overlay, /reasoningEffort: "high"/);
+  assert.equal(fs.existsSync(args[args.lastIndexOf("--patch") + 1]), false);
+});
 
 test("a pre-launch kill removes the prepared DSH overlay before returning", async (t) => {
   const sb = sandbox(t);

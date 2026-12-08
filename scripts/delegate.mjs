@@ -59,6 +59,7 @@ const CLI_ENABLE_TIMEOUT_WORDS = new Set([
 const AGENT_OVERRIDE_FLAGS = new Map([
   ["--set-agent-bin", "bin"], ["--set-agent-home", "homeDir"],
   ["--set-agent-profile", "profile"], ["--set-agent-model", "defaultModel"],
+  ["--set-agent-effort", "defaultEffort"], ["--set-agent-fast", "defaultServiceTier"],
 ]);
 
 function requireAgent(raw) {
@@ -96,6 +97,8 @@ function printUsage() {
     "  --effort <level>          Optional effort: low | medium | high | xhigh | max (provider-dependent)",
     "  --service-tier <tier>     Optional Codex speed tier: fast | priority | flex | default",
     "  --fast / --no-fast        Shortcut for --service-tier fast / default (Codex)",
+    "  --host-context / --no-host-context  Enable or disable reference context for this run",
+    "  --host-context <on|off>  Set the persistent host context default",
     "  --title <text>            Short task title displayed in External Swarm panel",
     "  --worktree                Isolate run in a managed git worktree branch (parallel-safe writes)",
     "  --resume <id>             Resume an existing session/thread ID",
@@ -124,6 +127,8 @@ function printUsage() {
     "  --set-agent-home <id>=<path>     Override data directory; empty value clears",
     "  --set-agent-profile <id>=<name>  Override profile; empty value clears",
     "  --set-agent-model <id>=<model>   Override default model; empty value clears",
+    "  --set-agent-effort <id>=<effort> Override default reasoning effort; empty value clears",
+    "  --set-agent-fast codex=<on|off>   Set or clear Codex default Fast mode",
     "  --disable-timeout <runId> Disable auto-timeout for an active running subagent",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
     "  --context <size>          Per-run context window override (Claude: 1m/200k/default; Codex: 666k/666000/default)",
@@ -232,6 +237,7 @@ function parseCliArgs(argv) {
     configClaudeChromeEnabled: undefined,
     configEnableOfficialPlugins: undefined,
     configAutoArchiveSessions: undefined,
+    configHostContextEnabled: undefined,
     configReset: false,
     showAgents: false,
     doctorLive: false,
@@ -324,6 +330,17 @@ function parseCliArgs(argv) {
       opts.serviceTier = "default";
       continue;
     }
+    if (arg === "--host-context" || arg === "--no-host-context") {
+      const token = argv[i + 1]?.trim().toLowerCase() ?? "";
+      if (arg === "--host-context" && /^(?:on|off|true|false|1|0|yes|no|enabled|disabled)$/.test(token)) {
+        opts.configHostContextEnabled = parseBooleanSettingToken(token);
+        opts.action = "config";
+        i += 1;
+      } else {
+        opts.includeHostContext = arg === "--host-context";
+      }
+      continue;
+    }
     if (arg === "--archive-finished") {
       opts.action = "archive-finished";
       continue;
@@ -402,11 +419,21 @@ function parseCliArgs(argv) {
         case "--set-agent-bin":
         case "--set-agent-home":
         case "--set-agent-profile":
-        case "--set-agent-model": {
+        case "--set-agent-model":
+        case "--set-agent-effort":
+        case "--set-agent-fast": {
           const eq = value.indexOf("=");
           if (eq < 1) throw new SwarmError("INVALID_OVERRIDE", "Expected " + arg + " <id>=<value>.");
           const id = requireAgent(value.slice(0, eq));
-          (opts.agentOverrides[id] ??= {})[AGENT_OVERRIDE_FLAGS.get(arg)] = value.slice(eq + 1);
+          let overrideValue = value.slice(eq + 1);
+          if (arg === "--set-agent-fast") {
+            const token = overrideValue.trim().toLowerCase();
+            if (token && !/^(?:on|off|true|false|1|0)$/.test(token)) {
+              throw new SwarmError("INVALID_OVERRIDE", "--set-agent-fast expects on, off, true, false, 1, 0, or an empty value.", { agent: id });
+            }
+            overrideValue = parseBooleanSettingToken(token) === true ? "fast" : "";
+          }
+          (opts.agentOverrides[id] ??= {})[AGENT_OVERRIDE_FLAGS.get(arg)] = overrideValue;
           opts.action = "config";
           break;
         }
@@ -714,19 +741,23 @@ async function printAgents(settings, json) {
   const agents = listProviders().map((provider) => {
     const { id, label, experimental, readonlyEnforcement } = provider;
     const { available, bin, source } = findProviderBin(id, opts);
+    const override = settings.agentOverrides[id] ?? null;
+    const defaultModel = discovered.defaults[id] ?? null;
     return {
       id, label, enabled: settings.enabledAgents[id], enabledSource: settings.enabledAgentsSource[id],
       available, bin, binSource: source, experimental, readonlyEnforcement,
-      override: settings.agentOverrides[id] ?? null, defaultModel: discovered.defaults[id],
+      override, defaultModel, defaultModelSource: override?.defaultModel ? "override" : defaultModel ? "cli" : null,
+      defaultEffort: override?.defaultEffort ?? null, defaultServiceTier: override?.defaultServiceTier ?? null,
       models: discovered[id], mcp: getProviderMcpStatus(id, opts),
     };
   });
   if (json) return writeOut(JSON.stringify({ ok: true, agents }, null, 2));
-  const header = "Agent     Enabled     Installed   MCP             Binary";
-  const lines = agents.map(({ id, enabled, available, mcp, bin }) =>
-    id.padEnd(10) + (enabled ? "yes" : "no").padEnd(12) + (available ? "yes" : "no").padEnd(12) +
-    (mcp.stale ? "stale" : mcp.registered ? "registered" : "not registered").padEnd(16) + (bin || "-"));
-  return writeOut([header, ...lines].join("\n"));
+  const rows = [["Agent", "Enabled", "Installed", "MCP", "Default model", "Source", "Default effort", "Default tier", "Binary"],
+    ...agents.map((a) => [a.id, a.enabled ? "yes" : "no", a.available ? "yes" : "no",
+      a.mcp.stale ? "stale" : a.mcp.registered ? "registered" : "not registered",
+      a.defaultModel ?? "-", a.defaultModelSource ?? "-", a.defaultEffort ?? "-", a.defaultServiceTier ?? "-", a.bin || "-"])];
+  const widths = rows[0].map((_, index) => Math.max(...rows.map((row) => row[index].length)));
+  return writeOut(rows.map((row) => row.map((cell, i) => i === row.length - 1 ? cell : cell.padEnd(widths[i])).join("  ")).join("\n"));
 }
 
 async function runDoctor(opts) {
@@ -783,6 +814,7 @@ async function main() {
       opts.configClaudeChromeEnabled !== undefined ||
       opts.configEnableOfficialPlugins !== undefined ||
       opts.configAutoArchiveSessions !== undefined ||
+      opts.configHostContextEnabled !== undefined ||
       opts.configReset;
     const settings = hasUpdate
       ? updateSettings({
@@ -795,6 +827,7 @@ async function main() {
           claudeChromeEnabled: opts.configClaudeChromeEnabled,
           enableOfficialPlugins: opts.configEnableOfficialPlugins,
           autoArchiveSessions: opts.configAutoArchiveSessions,
+          hostContextEnabled: opts.configHostContextEnabled,
           reset: opts.configReset,
           ...(hasActivation ? { enabledAgents: opts.enabledAgents } : {}),
           ...(hasOverrides ? { agentOverrides: opts.agentOverrides } : {}),
@@ -818,6 +851,8 @@ async function main() {
         `Default full access: ${settings.defaultFullAccess ? "ON" : "OFF"}`,
         `Browser & official plugins: ${settings.enableOfficialPlugins ? "ON" : "OFF"} (Claude --chrome: ${settings.claudeChromeEnabled ? "ON" : "OFF"})`,
         `Auto-archive Codex sessions: ${settings.autoArchiveSessions ? "ON" : "OFF"}`,
+        `Host context: ${settings.hostContextEnabled ? "ON" : "OFF"} (${settings.hostContextSource})`,
+        `Host context sources: ${JSON.stringify(settings.hostContextSources)}`,
         `Settings file: ${settings.settingsPath}`,
       ];
       const activeEnv = Object.fromEntries(
@@ -1262,6 +1297,7 @@ async function main() {
     model: opts.model,
     effort: opts.effort,
     serviceTier: opts.serviceTier || undefined,
+    includeHostContext: opts.includeHostContext,
     title: opts.title,
     resume: opts.resume,
     conversationId: opts.conversationId || undefined,
@@ -1297,6 +1333,8 @@ async function main() {
     model: result.model,
     effort: result.effort || result.meta?.effort || "",
     serviceTier: result.serviceTier || result.meta?.resolvedServiceTier || result.meta?.serviceTier || "",
+    defaultsApplied: result.defaultsApplied,
+    hostContext: result.hostContext,
     sessionId: result.sessionId,
     sessionArchived: Boolean(result.sessionArchived ?? result.meta?.sessionArchived),
     exitCode: result.exitCode,

@@ -13,6 +13,7 @@ import {
   realpathNativeSafe,
 } from "../../lib/paths.mjs";
 import {
+  AGENT_OVERRIDE_FIELDS,
   answerRunQuestion,
   buildTreeMarkdown,
   clearFinishedRunsDetailed,
@@ -28,6 +29,7 @@ import {
   markWorktreeCleaned,
   readRun,
   readRunEvents,
+  readRunHostContext,
   readSettings,
   updateSettings,
 } from "../../lib/store.mjs";
@@ -62,7 +64,7 @@ function readPackageVersion() {
       // Try next metadata file
     }
   }
-  return "2.3.0";
+  return "2.4.0";
 }
 
 const PKG_VERSION = readPackageVersion();
@@ -164,6 +166,8 @@ const STATIC_ASSETS = new Map([
   ["/graph.js", { file: "graph.js", type: "application/javascript; charset=utf-8" }],
   ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
   ["/icons.js", { file: "icons.js", type: "application/javascript; charset=utf-8" }],
+  ["/logo.png", { file: "../../assets/logo.png", type: "image/png", binary: true }],
+  ["/favicon.ico", { file: "../../assets/logo.png", type: "image/png", binary: true }],
 ]);
 
 const UI_WATCH_FILES = ["index.html", "styles.css", "graph.js", "app.js", "icons.js"];
@@ -412,13 +416,13 @@ function settingsSignature(settings) {
   const { enabledAgents, enabledAgentsSource, agentOverrides, ...rest } = settings;
   const providers = PROVIDER_ORDER.map((id) => [
     id, enabledAgents?.[id], enabledAgentsSource?.[id],
-    ...["bin", "homeDir", "profile", "defaultModel"].map((field) => agentOverrides?.[id]?.[field]),
+    ...AGENT_OVERRIDE_FIELDS.map((field) => agentOverrides?.[id]?.[field]),
   ]);
   const { enabledAgents: persistedEnabled, agentOverrides: persistedOverrides, ...persisted } = rest.persisted ?? {};
   return createHash("sha256").update(JSON.stringify([
     { ...rest, persisted }, providers,
     PROVIDER_ORDER.map((id) => persistedEnabled?.[id]),
-    PROVIDER_ORDER.map((id) => ["bin", "homeDir", "profile", "defaultModel"].map((field) => persistedOverrides?.[id]?.[field])),
+    PROVIDER_ORDER.map((id) => AGENT_OVERRIDE_FIELDS.map((field) => persistedOverrides?.[id]?.[field])),
   ])).digest("hex");
 }
 
@@ -438,7 +442,8 @@ function runsSignature(payload) {
         : 0;
       const steerSig = `${r.steerChannel?.protocol || ""}:${steerLen}:${steerDelivered}`;
       const tierSig = `${r.effort || ""}:${r.resolvedServiceTier || r.serviceTier || ""}`;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${tierSig}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${r.lastEvent || ""}`;
+      const contextSig = `${r.hostContext?.injected ? 1 : 0}:${r.hostContext?.itemCount || 0}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${tierSig}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${contextSig}:${r.lastEvent || ""}`;
     })
     .join("|");
   return `${settingsSig}#${runsSig}`;
@@ -490,6 +495,9 @@ function buildCapabilities({ refresh = false } = {}) {
       id, aliases, label, shortLabel, experimental, readonlyEnforcement,
       enabled: settings.enabledAgents[id], enabledSource: settings.enabledAgentsSource[id],
       available, bin, binSource, models: discovered[id], defaultModel: discovered.defaults[id],
+      defaultModelSource: settings.agentOverrides[id]?.defaultModel ? "override" : discovered.defaults[id] ? "cli" : null,
+      defaultEffort: settings.agentOverrides[id]?.defaultEffort ?? null,
+      defaultServiceTier: settings.agentOverrides[id]?.defaultServiceTier ?? null,
       modelMeta: discovered.modelMeta[id], resolvedHomeDir: discovered.resolvedHomeDirs[id] ?? null,
       profiles: id === "dsh" ? discovered.dshProfiles : [],
       version: available ? getCachedProviderVersion(id, bin) : null,
@@ -505,6 +513,9 @@ function buildCapabilities({ refresh = false } = {}) {
     maxDelegationDepth: getMaxDelegationDepth(process.env),
     defaultTimeoutSec: settings.defaultTimeoutSec ?? DEFAULT_TIMEOUT_SEC,
     autoTimeoutEnabled: settings.autoTimeoutEnabled, settings,
+    hostContextEnabled: settings.hostContextEnabled,
+    hostContextSource: settings.hostContextSource,
+    hostContextSources: settings.hostContextSources,
     models: {
       claude: discovered.claude, codex: discovered.codex,
       defaults: { claude: discovered.defaults.claude, codex: discovered.defaults.codex },
@@ -755,9 +766,10 @@ const server = http.createServer(async (req, res) => {
 
   // Static frontend assets
   if (method === "GET" && STATIC_ASSETS.has(pathname)) {
-    const { file, type } = STATIC_ASSETS.get(pathname);
+    const { file, type, binary } = STATIC_ASSETS.get(pathname);
     try {
-      const content = fs.readFileSync(path.join(__dirname, file), "utf8");
+      const assetPath = path.resolve(__dirname, file);
+      const content = binary === true ? fs.readFileSync(assetPath) : fs.readFileSync(assetPath, "utf8");
       res.writeHead(200, {
         "Content-Type": type,
         "Cache-Control": "no-store",
@@ -895,9 +907,10 @@ const server = http.createServer(async (req, res) => {
       const contentType = req.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
       const origin = req.headers.origin?.trim();
       const canModifyOverrides = contentType === "application/json" && Boolean(origin && origin !== "null" && isAllowedOrigin(origin));
-      if (body.agentOverrides !== undefined && !canModifyOverrides) {
-        if (contentType !== "application/json") throw new HttpError(415, "agentOverrides requires application/json");
-        throw new HttpError(403, "agentOverrides requires an allowed, non-null Origin");
+      const protectedField = ["agentOverrides", "hostContextEnabled", "hostContextSources"].find((key) => body[key] !== undefined);
+      if (protectedField && !canModifyOverrides) {
+        if (contentType !== "application/json") throw new HttpError(415, protectedField + " requires application/json");
+        throw new HttpError(403, protectedField + " requires an allowed, non-null Origin");
       }
       if (
         body.autoTimeoutEnabled !== undefined &&
@@ -913,6 +926,7 @@ const server = http.createServer(async (req, res) => {
         "claudeChromeEnabled",
         "enableOfficialPlugins",
         "autoArchiveSessions",
+        "hostContextEnabled",
       ]) {
         if (body[boolKey] !== undefined && typeof body[boolKey] !== "boolean") {
           throw new HttpError(400, `Invalid ${boolKey} (expected boolean)`);
@@ -944,6 +958,8 @@ const server = http.createServer(async (req, res) => {
           autoArchiveSessions: body.autoArchiveSessions,
           enabledAgents: body.enabledAgents,
           agentOverrides: body.agentOverrides,
+          hostContextEnabled: body.hostContextEnabled,
+          hostContextSources: body.hostContextSources,
           reset: body.reset === true,
         },
         { swarmRoot: getSwarmRoot(), runsDir: getRunsDir(), allowOverrides: canModifyOverrides },
@@ -1079,6 +1095,9 @@ const server = http.createServer(async (req, res) => {
       if (body.noTimeout !== undefined && typeof body.noTimeout !== "boolean") {
         throw new HttpError(400, "Invalid noTimeout");
       }
+      if (body.includeHostContext !== undefined && typeof body.includeHostContext !== "boolean") {
+        throw new HttpError(400, "Invalid includeHostContext (expected boolean)");
+      }
       if (body.worktree !== undefined && typeof body.worktree !== "boolean") {
         throw new HttpError(400, "Invalid worktree (expected boolean)");
       }
@@ -1128,6 +1147,7 @@ const server = http.createServer(async (req, res) => {
         model: typeof body.model === "string" ? body.model : undefined,
         effort: typeof body.effort === "string" ? body.effort : undefined,
         serviceTier: typeof body.serviceTier === "string" ? body.serviceTier : undefined,
+        includeHostContext: body.includeHostContext,
         title: typeof body.title === "string" ? body.title : undefined,
         timeoutSec: body.timeoutSec,
         noTimeout: body.noTimeout,
@@ -1614,6 +1634,36 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     sendJson(res, 200, { ok: true, runId, markdown });
+    return;
+  }
+
+  // GET /api/runs/:runId/host-context
+  const hostContextMatch = pathname.match(/^\/api\/runs\/([^/]+)\/host-context$/);
+  if (method === "GET" && hostContextMatch) {
+    try {
+      const runId = decodeRunIdParam(hostContextMatch[1]);
+      if ([...url.searchParams.keys()].some((key) => key !== "format" && key !== "token")) {
+        throw new HttpError(400, "Unsupported host context query parameter");
+      }
+      if (!validateToken(req, url)) throw new HttpError(401, "unauthorized");
+      const runsDir = getRunsDir();
+      const run = readRun(runId, { reconcileStale: false, runsDir });
+      if (!run) throw new HttpError(404, "Run not found");
+      const { exists: available, markdown, bytes } = readRunHostContext(runId, { runsDir });
+      if (url.searchParams.get("format") === "raw") {
+        if (!available) throw new HttpError(404, "Host context digest not available");
+        res.writeHead(200, {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(markdown);
+      } else {
+        sendJson(res, 200, { ok: true, runId, available, meta: run.hostContext ?? null, markdown, bytes });
+      }
+    } catch (err) {
+      sendApiError(res, err);
+    }
     return;
   }
 

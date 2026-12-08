@@ -5,6 +5,34 @@ All notable changes to **External Swarm (`swarm-claude-codex`)** are documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-08
+
+### Added
+- **Default Invocation Profiles (`defaultModel`, `defaultEffort`, Codex `defaultServiceTier`)**:
+  - Extended per-provider `agentOverrides` to 6 validated fields (`bin`, `homeDir`, `profile`, `defaultModel`, `defaultEffort`, `defaultServiceTier`), configurable in `#providers-modal` (with per-row summary capsules and a dedicated **Default Invocation** editor) or via CLI (`--set-agent-model`, `--set-agent-effort`, `--set-agent-fast codex=on|off`).
+  - Added Codex-only Default Fast Mode (`defaultServiceTier: "fast"`): automatically applied only when the effective model is empty (CLI default) or equals `agentOverrides.codex.defaultModel` so explicit switches to another model never silently inherit Fast. Single-run opt-out via `--no-fast`, MCP/API `serviceTier: "default"`, or Spawn Modal **Standard** (`value="default"`) persists `"default"` on the run and is inherited across follow-ups.
+  - Persisted `runMeta.defaultsApplied` (`{ model, effort, serviceTier }`) and added `defaultsSig[agent]` tracking in `#spawn-modal` preference memory so changing provider defaults automatically invalidates stale cached model/effort/tier selections (with dynamic `Provider default (⚡Fast)` labels and a **Reset defaults** action).
+  - For DeepSeek Harness (`dsh`), configuring `defaultEffort` without `defaultModel` triggers Cordis `agent-default-model` resolution from the active profile or global `cordis.patch.yml` (falling back to `deepseek-official` / `deepseek-flash`).
+- **Cross-Harness Host Context & Memory Bridge (`lib/context-bridge.mjs`)**:
+  - Added a pure-function, zero-env-side-effect bridge (enabled by default: `hostContextEnabled: true`, 300ms fail-open budget) collecting 4 configurable sources: `workspaceInstructions` (allowlisted workspace rules bounded by Git root / `$HOME`, prioritizing files non-native to the target CLI), `hostMemory` (global rule paths only + compact project/session memory excerpts), `sessionHistory` (exact-ID transcript tail for Antigravity, Claude, and Codex on root runs only), and `siblingRuns` (same-conversation ancestors and finished sibling summaries without `finalOutput`).
+  - Added global and per-run controls across UI (`#providers-modal` **Host Context & Memory** master switch + 4 source checkboxes, `#spawn-modal` toggle), CLI (`--host-context on|off`, `--host-context` / `--no-host-context`), environment (`EXTERNAL_SWARM_HOST_CONTEXT=0|1`), and MCP (`external_swarm_spawn.includeHostContext: false` one-way tightening).
+  - Persisted atomic `0o600` redacted digests to `<runDir>/host-context.md` (≤ 24 KB, UTF-8 safe truncation) with metadata on `runMeta.hostContext` (never mutating `runMeta.prompt`), served read-only via token-authenticated `GET /api/runs/:runId/host-context` (`?format=raw` supported) and previewable from the Detail View `Context` badge.
+- **Pixel-Art Reimu Hakurei Plugin & Side-Pane Icon (`assets/logo.png`)**:
+  - Replaced the legacy SVG plugin icon with a `184×184` RGBA pixel-art Reimu Hakurei icon (`assets/logo.png`), served as binary `image/png` at `GET /logo.png` and `GET /favicon.ico` (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) and rendered as a crisp `20×20` (`image-rendering: pixelated`) header emblem with narrow-pane ellipsis support.
+- **Detail Timeline Coalescing & Default-Collapsed Chatter**:
+  - Automatically coalesces adjacent streaming `THINK` and `MSG` (`assistant`) fragments into unified blocks instead of fragmented cards.
+  - Collapses all `THINK` blocks and verbose/intermediate `MSG` narrative chatter into compact Codex-style single-line rows by default (preserving manual expand/collapse state across SSE updates), keeps final conclusions (`result` and terminal replies) expanded by default, and adds a compact `Expand all` / `Collapse all` timeline toolbar control.
+
+### Changed
+- **Cleaner Header Providers Button**: Removed the notification-style blue numeric badge (`#providers-count-badge`) from `#btn-providers`; active provider counts are communicated cleanly via `title` and `aria-label` (`AI Providers (N/6 active)`).
+- **Isolated Live Health Probes**: `--doctor [agent] --live` and `POST /api/providers/:id/test` (`mode: "live"`) strip `defaultEffort` and `defaultServiceTier` and pass `includeHostContext: false` so minimal `"Reply OK"` probes avoid burning high-effort/Fast quota or injecting context.
+- **Expanded Capabilities, CLI & MCP Reporting**: `delegate.mjs --agents`, `GET /api/capabilities`, and `external_swarm_settings` now expose `defaultModelSource`, `defaultEffort`, `defaultServiceTier`, `hostContextEnabled`, `hostContextSource`, and `hostContextSources`.
+- **Downgrade Note (`v2.4.0` → `v2.3.0`)**: If you downgrade from `v2.4.0` back to `v2.3.0` and save settings in `v2.3.0`, `v2.3.0` does not recognize the new `v2.4.0` fields (`agentOverrides.*.defaultEffort`, `agentOverrides.*.defaultServiceTier`, `hostContextEnabled`, `hostContextSources`) and will drop them when rewriting `settings.json`.
+
+### Security
+- **Host Context Guardrails & Isolation**: Redacts API keys, tokens, JWTs, `Bearer` headers, URL credentials, secret assignments, and PEM/OpenSSH private keys (`redactSecrets`); wraps inline excerpts in `<host_context trust="reference-only">` with `<`/`>` escaping; never inlines global orchestrator rules (paths only); never guesses session transcripts by directory mtime (filters Codex synthetic `AGENTS.md` user turns); strips `hostMemory` and `sessionHistory` for nested runs (`depth > 0`); validates symlinks relative to trusted bases (preserving OS aliases like `/var -> /private/var`); routes context-injected prompts off `argv` for `agy`/`kimi` and keeps `minimax` review on the user channel.
+- **Settings Write Boundaries**: MCP `external_swarm_settings` (`allowOverrides: false`) rejects modifying or resetting `agentOverrides`, `hostContextEnabled`, and `hostContextSources`; MCP `external_swarm_spawn.includeHostContext` permits one-way opt-out (`false`) only; HTTP `POST /api/settings` requires `Content-Type: application/json` (`415`) and a valid non-null allowed `Origin` (`403`) whenever `agentOverrides`, `hostContextEnabled`, or `hostContextSources` is written.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added

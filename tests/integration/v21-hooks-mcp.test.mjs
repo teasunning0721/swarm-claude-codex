@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -30,7 +31,7 @@ function makeSandbox(t, prefix = "ext-swarm-v21-") {
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
   const env = {
-    ...process.env,
+    ...isolateHostContextEnv(process.env),
     AGY_SWARM_CONSOLE_DIR: swarmRoot,
   };
   for (const key of [
@@ -233,9 +234,13 @@ test("MCP settings reads and updates the provider matrix and steer reports reach
       assert.deepEqual(payload.agents.map(({ id }) => id), PROVIDER_ORDER);
       for (const row of payload.agents) {
         assert.deepEqual(Object.keys(row).sort(), [
-          "available", "defaultModel", "enabled", "id", "label", "liveSteer", "mcpRegistered", "readonlyEnforcement",
+          "available", "defaultEffort", "defaultModel", "defaultModelSource", "defaultServiceTier",
+          "enabled", "id", "label", "liveSteer", "mcpRegistered", "readonlyEnforcement",
         ]);
         assert.equal(row.enabled, payload.settings.enabledAgents[row.id]);
+        assert.equal(row.defaultModelSource, row.defaultModel ? "cli" : null);
+        assert.equal(row.defaultEffort, null);
+        assert.equal(row.defaultServiceTier, null);
         assert.equal(typeof row.mcpRegistered, "boolean");
         assert.equal(row.liveSteer, ["claude", "codex"].includes(row.id));
       }

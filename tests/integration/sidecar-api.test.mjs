@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -42,7 +43,7 @@ function withSandboxCleanup(t, sb) {
 }
 
 function createTempSandbox(prefix = "ext-swarm-m3-") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   const swarmDir = path.join(root, "swarm");
   const runsDir = path.join(swarmDir, "runs");
   const binDir = path.join(root, "bin");
@@ -59,7 +60,7 @@ function createTempSandbox(prefix = "ext-swarm-m3-") {
   fs.mkdirSync(xdgState, { recursive: true });
 
   const env = {
-    ...process.env,
+    ...isolateHostContextEnv(process.env),
     HOME: home,
     USERPROFILE: home,
     LOCALAPPDATA: localAppData,
@@ -514,13 +515,21 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
   });
   onCleanup(() => sidecar.stop());
 
-  for (const p of ["/", "/index.html", "/styles.css", "/app.js", "/graph.js", "/preload.js"]) {
+  for (const p of ["/", "/index.html", "/styles.css", "/app.js", "/graph.js", "/icons.js", "/preload.js"]) {
     const res = await fetch(`${sidecar.baseUrl}${p}`);
     assert.equal(res.status, 200, `GET ${p} failed`);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     const body = await res.text();
     assert.ok(body.length > 0);
+  }
+  for (const p of ["/logo.png", "/favicon.ico"]) {
+    const res = await fetch(sidecar.baseUrl + p);
+    assert.equal(res.status, 200, p);
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual([...new Uint8Array(await res.arrayBuffer()).slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
   }
 
   const metaRes = await sidecar.fetchJson("/_sidecar/get-conversation-metadata", {
@@ -547,6 +556,17 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
   // Capabilities
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
+  assert.equal(cap.json.version, "2.4.0");
+  assert.equal(cap.json.hostContextEnabled, false);
+  assert.equal(cap.json.hostContextSource, "env");
+  assert.deepEqual(cap.json.hostContextSources, {
+    workspaceInstructions: true, hostMemory: true, sessionHistory: true, siblingRuns: true,
+  });
+  for (const agent of cap.json.agents) {
+    assert.ok([null, "cli"].includes(agent.defaultModelSource));
+    assert.equal(agent.defaultEffort, null);
+    assert.equal(agent.defaultServiceTier, null);
+  }
   assert.equal(cap.json.claude?.available, true);
   assert.equal(cap.json.codex?.available, true);
   assert.equal(path.resolve(cap.json.runsDir), path.resolve(sb.runsDir));
@@ -588,6 +608,86 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
 
   // Server still healthy
   assert.equal((await sidecar.fetchJson("/api/runs")).status, 200);
+});
+
+test("protected defaults and host context settings share CSRF gates; digest routes only read the addressed run", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const codex = createCliStub(sb.binDir, "codex", { agent: "codex" });
+  fs.writeFileSync(path.join(sb.cwd, "CLAUDE.md"), "Workspace résumé 中文\nFOO_API_KEY=fixture-private-value");
+  const sidecar = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env, extraEnv: { CODEX_BIN: codex } });
+  onCleanup(() => sidecar.stop());
+  const origin = { Origin: sidecar.baseUrl };
+  const post = (route, data, headers = origin) => sidecar.fetchJson(route, { method: "POST", body: JSON.stringify(data), headers });
+  const patch = {
+    hostContextEnabled: false,
+    hostContextSources: { hostMemory: false, sessionHistory: false, siblingRuns: false },
+    agentOverrides: { codex: { defaultModel: "fixture-model", defaultEffort: " HIGH ", defaultServiceTier: " FAST " } },
+  };
+  for (const field of Object.keys(patch)) {
+    const body = { [field]: patch[field] };
+    assert.equal((await post("/api/settings", body, { ...origin, "Content-Type": "text/plain" })).status, 415);
+    for (const headers of [{}, { Origin: "null" }, { Origin: "https://untrusted.example" }]) {
+      assert.equal((await post("/api/settings", body, headers)).status, 403);
+    }
+  }
+  for (const body of [{ hostContextEnabled: "false" }, { hostContextSources: [] },
+    { hostContextSources: { invented: true } }, { hostContextSources: { hostMemory: 0 } },
+    { agentOverrides: { codex: { defaultEffort: "invented" } } },
+    { agentOverrides: { claude: { defaultServiceTier: "fast" } } }]) {
+    const res = await post("/api/settings", body);
+    assert.equal(res.status, 400, res.text);
+  }
+  const written = await post("/api/settings", patch);
+  assert.equal(written.status, 200, written.text);
+  assert.equal(written.json.settings.persisted.hostContextEnabled, false);
+  assert.deepEqual(written.json.settings.persisted.hostContextSources, patch.hostContextSources);
+  const cap = (await sidecar.fetchJson("/api/capabilities")).json;
+  assert.equal(cap.hostContextSources.hostMemory, false);
+  const cfg = cap.agents.find(({ id }) => id === "codex");
+  assert.deepEqual([cfg.defaultModel, cfg.defaultModelSource, cfg.defaultEffort, cfg.defaultServiceTier],
+    ["fixture-model", "override", "high", "fast"]);
+  const reset = await post("/api/settings", { reset: true }, {});
+  assert.equal(reset.status, 200, reset.text);
+  assert.deepEqual(reset.json.settings.persisted.agentOverrides, written.json.settings.persisted.agentOverrides);
+  assert.deepEqual(reset.json.settings.persisted.hostContextSources, patch.hostContextSources);
+  assert.equal(reset.json.settings.persisted.hostContextEnabled, false);
+  const cleared = await post("/api/settings", { hostContextSources: { hostMemory: null } });
+  assert.equal(cleared.json.settings.hostContextSources.hostMemory, true);
+
+  const task = { agent: "codex", cwd: sb.cwd, prompt: "Raw task", injectMcp: false, autoArchiveSessions: false };
+  assert.equal((await post("/api/runs/spawn", { ...task, includeHostContext: "false" })).status, 400);
+  const launch = await post("/api/runs/spawn", { ...task, includeHostContext: true });
+  assert.equal(launch.status, 201, launch.text);
+  assert.equal(launch.json.run.prompt, task.prompt);
+  assert.equal(launch.json.run.hostContext.injected, true);
+  const route = "/api/runs/" + launch.json.run.runId + "/host-context";
+  assert.equal((await sidecar.fetchJson(route, { useToken: false })).status, 401);
+  const available = await sidecar.fetchJson(route);
+  assert.equal(available.status, 200);
+  assert.equal(available.json.available, true);
+  assert.deepEqual(available.json.meta, launch.json.run.hostContext);
+  assert.equal(available.json.bytes, Buffer.byteLength(available.json.markdown));
+  assert.match(available.json.markdown, /Workspace résumé 中文/);
+  assert.doesNotMatch(available.json.markdown, /fixture-private-value/);
+  const raw = await sidecar.fetchJson(route + "?format=raw");
+  assert.equal(raw.status, 200);
+  assert.equal(raw.headers.get("content-type"), "text/markdown; charset=utf-8");
+  assert.equal(raw.headers.get("cache-control"), "no-store");
+  assert.equal(raw.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(raw.text, available.json.markdown);
+  assert.equal((await sidecar.fetchJson(route + "?path=%2E%2E%2Fsecret")).status, 400);
+  const legacy = "/api/runs/legacy-no-digest/host-context";
+  seedRun(sb.runsDir, { runId: "legacy-no-digest", status: "done" });
+  assert.deepEqual((await sidecar.fetchJson(legacy)).json,
+    { ok: true, runId: "legacy-no-digest", available: false, meta: null, markdown: "", bytes: 0 });
+  const absent = await sidecar.fetchJson(legacy + "?format=raw");
+  assert.equal(absent.status, 404);
+  assert.equal(absent.json.error, "Host context digest not available");
+  assert.equal((await sidecar.fetchJson("/api/runs/invalid%2Fpath/host-context")).status, 400);
+  assert.equal((await sidecar.fetchJson("/api/runs/missing-run/host-context")).status, 404);
+  await waitFor(async () => (await sidecar.fetchJson("/api/runs/" + launch.json.run.runId)).json?.run?.status === "done",
+    { label: "host context fixture run done" });
 });
 
 test("Multi-level tree API enrichment, SSE live updates, spawn -> followup -> cascade kill -> clear", async (t) => {

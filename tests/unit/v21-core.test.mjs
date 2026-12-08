@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -108,7 +109,7 @@ function createMockCli(dir, name, jsBody) {
 // 1. Git Worktree module (lib/worktree.mjs)
 // ---------------------------------------------------------------------------
 function sandboxEnv() {
-  const env = { ...process.env };
+  const env = isolateHostContextEnv(process.env);
   for (const key of [
     "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
     "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",

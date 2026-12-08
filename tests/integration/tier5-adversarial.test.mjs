@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -53,7 +54,7 @@ function createSandbox(t, prefix = "ext-swarm-t5-") {
   }
 
   const env = {
-    ...process.env,
+    ...isolateHostContextEnv(process.env),
     HOME: home,
     USERPROFILE: home,
     LOCALAPPDATA: localAppData,

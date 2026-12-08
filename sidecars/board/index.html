@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>External Swarm</title>
+  <link rel="icon" type="image/png" href="/logo.png">
   <script src="/preload.js"></script>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -13,6 +14,7 @@
     <header class="header">
       <div class="header-row">
         <div class="title-wrap">
+          <img class="pane-logo" src="/logo.png" width="20" height="20" alt="" aria-hidden="true">
           <h1 class="pane-title">External Swarm</h1>
           <span id="live-pill" class="live-pill" role="status" data-testid="ext-swarm-live" title="Live updates connected">
             <span class="live-dot" aria-hidden="true"></span>
@@ -20,14 +22,13 @@
           </span>
         </div>
         <div class="header-actions">
-          <button id="btn-providers" type="button" class="icon-btn sm providers-btn" data-testid="ext-swarm-providers-open" aria-label="AI Providers" title="Manage AI Providers">
+          <button id="btn-providers" type="button" class="icon-btn sm providers-btn" data-testid="ext-swarm-providers-open" aria-label="AI Providers" title="AI Providers">
             <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
               <circle cx="5.5" cy="4" r="1.4" fill="currentColor" stroke="none"/>
               <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none"/>
               <circle cx="6.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>
             </svg>
-            <span id="providers-count-badge" class="providers-btn-count" aria-hidden="true">6</span>
           </button>
           <button id="btn-spawn" type="button" class="primary-btn sm" data-testid="ext-swarm-spawn-open" title="Spawn a new external CLI subagent">
             <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
@@ -422,7 +423,7 @@
         </div>
 
         <div class="timeline-controls">
-          <button id="btn-toggle-all-tools" type="button" class="ghost-btn xs hidden" data-testid="toggle-all-tools" title="Expand or collapse all command and tool rows">Expand tools</button>
+          <button id="btn-toggle-all-events" type="button" class="ghost-btn xs hidden" data-testid="toggle-all-events" title="Expand or collapse all thinking, intermediate messages, and tool rows">Expand all</button>
           <div id="detail-density-toggle" class="segmented density-toggle" role="group" aria-label="Timeline detail density" data-testid="ext-swarm-density-toggle">
             <button type="button" class="density-btn" data-density="compact" aria-pressed="false" data-testid="density-compact">Compact</button>
             <button type="button" class="density-btn on" data-density="detailed" aria-pressed="true" data-testid="density-detailed">Detailed</button>
@@ -468,6 +469,10 @@
       </div>
       <div class="modal-body">
         <div id="spawn-agent-cards" class="spawn-agent-cards" role="radiogroup" aria-label="Select AI provider" data-testid="spawn-agent-cards"></div>
+        <div class="spawn-defaults-bar">
+          <span id="spawn-defaults-summary" class="spawn-defaults-summary" data-testid="spawn-defaults-summary"></span>
+          <button id="btn-spawn-reset-defaults" type="button" class="link-btn xs" data-testid="spawn-reset-defaults" title="Reset model, effort, and speed tier to provider defaults">Reset defaults</button>
+        </div>
         <div class="form-grid">
           <label class="field">
             <span class="field-label">Agent</span>
@@ -503,9 +508,9 @@
           <label class="field" data-spawn-field="serviceTier">
             <span class="field-label">Speed Tier (Codex)</span>
             <select id="spawn-service-tier" name="serviceTier">
-              <option value="">default (config)</option>
-              <option value="fast">⚡ Fast (priority)</option>
-              <option value="default">Standard</option>
+              <option value="">Provider default</option>
+              <option value="fast">⚡ Fast</option>
+              <option value="default">Standard (force off Fast)</option>
               <option value="flex">Flex</option>
             </select>
           </label>
@@ -561,6 +566,13 @@
             <span class="field-checkbox-hint">Run in an isolated managed git worktree branch outside your repo</span>
           </span>
         </label>
+        <label class="field-checkbox" for="spawn-include-host-context">
+          <input id="spawn-include-host-context" name="includeHostContext" type="checkbox" checked data-testid="spawn-include-host-context">
+          <span class="field-checkbox-copy">
+            <span class="field-checkbox-title">Include Host Context</span>
+            <span id="spawn-host-context-hint" class="field-checkbox-hint">Attach workspace rules, project memory &amp; recent session excerpts (auto-redacted)</span>
+          </span>
+        </label>
         <label class="field">
           <span class="field-label">Prompt</span>
           <textarea id="spawn-prompt" name="prompt" rows="4" data-testid="spawn-prompt" placeholder="Describe the task for this subagent..."></textarea>
@@ -595,6 +607,7 @@
       <div class="modal-body providers-modal-body">
         <div id="providers-env-banner" class="providers-env-banner hidden" role="status"></div>
         <div id="providers-list" class="providers-list" data-testid="providers-list"></div>
+        <section id="providers-host-context" class="host-context-panel" data-testid="providers-host-context" aria-label="Host Context and Memory settings"></section>
       </div>
       <div class="modal-foot providers-modal-foot">
         <span class="providers-foot-hint">Disabled providers are hidden from Spawn and blocked for new runs.</span>
