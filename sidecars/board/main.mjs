@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -5,8 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
-  findClaudeBin,
-  findCodexBin,
+  findProviderBin,
+  getProviderConfigPaths,
   getRunsDir,
   getSwarmRoot,
   realpathNativeSafe,
@@ -30,14 +31,18 @@ import {
   readSettings,
   updateSettings,
 } from "../../lib/store.mjs";
-import { discoverLocalModels } from "../../lib/models.mjs";
+import { discoverProviderModels, refreshAgyModelsAsync } from "../../lib/models.mjs";
+import { getProviderMcpStatus, removeProviderMcp, syncProviderMcp } from "../../lib/host-mcp.mjs";
+import { isSwarmError, listProviders, normalizeAgentId, normalizeCaller, PROVIDER_ORDER, SwarmError } from "../../lib/providers.mjs";
 import { cleanupManagedWorktree } from "../../lib/worktree.mjs";
 import {
   DEFAULT_TIMEOUT_SEC,
   followUpRun,
   getMaxDelegationDepth,
+  getCachedProviderVersion,
   spawnRun,
   steerRun,
+  testProvider,
 } from "../../lib/runner.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -57,7 +62,7 @@ function readPackageVersion() {
       // Try next metadata file
     }
   }
-  return "2.2.0";
+  return "2.3.0";
 }
 
 const PKG_VERSION = readPackageVersion();
@@ -158,9 +163,10 @@ const STATIC_ASSETS = new Map([
   ["/styles.css", { file: "styles.css", type: "text/css; charset=utf-8" }],
   ["/graph.js", { file: "graph.js", type: "application/javascript; charset=utf-8" }],
   ["/app.js", { file: "app.js", type: "application/javascript; charset=utf-8" }],
+  ["/icons.js", { file: "icons.js", type: "application/javascript; charset=utf-8" }],
 ]);
 
-const UI_WATCH_FILES = ["index.html", "styles.css", "graph.js", "app.js"];
+const UI_WATCH_FILES = ["index.html", "styles.css", "graph.js", "app.js", "icons.js"];
 
 function computeUiAssetVersion() {
   const parts = [];
@@ -401,11 +407,23 @@ function buildRunsPayload(limit = 200, { conversationId = "" } = {}) {
   };
 }
 
+function settingsSignature(settings) {
+  if (!settings) return "";
+  const { enabledAgents, enabledAgentsSource, agentOverrides, ...rest } = settings;
+  const providers = PROVIDER_ORDER.map((id) => [
+    id, enabledAgents?.[id], enabledAgentsSource?.[id],
+    ...["bin", "homeDir", "profile", "defaultModel"].map((field) => agentOverrides?.[id]?.[field]),
+  ]);
+  const { enabledAgents: persistedEnabled, agentOverrides: persistedOverrides, ...persisted } = rest.persisted ?? {};
+  return createHash("sha256").update(JSON.stringify([
+    { ...rest, persisted }, providers,
+    PROVIDER_ORDER.map((id) => persistedEnabled?.[id]),
+    PROVIDER_ORDER.map((id) => ["bin", "homeDir", "profile", "defaultModel"].map((field) => persistedOverrides?.[id]?.[field])),
+  ])).digest("hex");
+}
+
 function runsSignature(payload) {
-  const s = payload.settings;
-  const settingsSig = s
-    ? `cfg:${s.autoTimeoutEnabled ? 1 : 0}:${s.defaultTimeoutSec}:${s.claudeContextWindow || ""}:${s.codexContextWindow ?? ""}:${s.defaultFullAccess ? 1 : 0}:${s.claudeChromeEnabled ? 1 : 0}:${s.enableOfficialPlugins ? 1 : 0}:${s.autoArchiveSessions ? 1 : 0}:${s.persisted?.updatedAt || 0}`
-    : "";
+  const settingsSig = settingsSignature(payload.settings);
   const runsSig = payload.runs
     .map((r) => {
       const childLen = Array.isArray(r.childRunIds) ? r.childRunIds.length : 0;
@@ -426,12 +444,97 @@ function runsSignature(payload) {
   return `${settingsSig}#${runsSig}`;
 }
 
-function mapFollowUpErrorStatus(err) {
-  if (err instanceof HttpError) return err.status;
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/^Run not found:/i.test(msg)) return 404;
-  if (/currently (running|starting)/i.test(msg)) return 409;
-  return 400;
+function sendApiError(res, err) {
+  if (isSwarmError(err)) return sendJson(res, err.status, err.toJSON());
+  sendJson(res, err instanceof HttpError ? err.status : 400, {
+    ok: false, error: err instanceof Error ? err.message : String(err),
+  });
+}
+
+const CAPABILITIES_CACHE_TTL_MS = 10_000;
+let capabilitiesCache = null;
+
+function invalidateCapabilities() {
+  capabilitiesCache = null;
+}
+
+function buildCapabilities({ refresh = false } = {}) {
+  const runsDir = getRunsDir();
+  const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir });
+  const settingsSig = settingsSignature(settings);
+  if (!refresh && capabilitiesCache?.settingsSig === settingsSig &&
+      capabilitiesCache.uiVersion === uiAssetVersion && Date.now() < capabilitiesCache.expiresAt) {
+    return capabilitiesCache.payload;
+  }
+
+  const opts = { env: process.env, platform: process.platform, homeDir: os.homedir(), overrides: settings.agentOverrides };
+  const agy = findProviderBin("agy", opts);
+  const agyBin = agy.available ? agy.bin : null;
+  const discovered = discoverProviderModels({ ...opts, agyBin });
+  if (refresh && agyBin) {
+    void refreshAgyModelsAsync({ bin: agyBin, env: process.env, timeoutMs: 5000, force: true })
+      .then((result) => { if (result.ok) invalidateCapabilities(); })
+      .catch(() => {});
+  }
+  const legacyBins = {};
+  const agents = listProviders().map(({
+    id, aliases, label, shortLabel, experimental, readonlyEnforcement,
+    efforts, modes, capabilities, installHint, loginHint, brand,
+  }) => {
+    const { available, bin, source: binSource, rawSource } = id === "agy" ? agy : findProviderBin(id, opts);
+    const { registered, stale, path: configPath, reason } = getProviderMcpStatus(id, opts);
+    if (id === "claude" || id === "codex") {
+      legacyBins[id] = { available, bin, source: rawSource ?? binSource };
+    }
+    return {
+      id, aliases, label, shortLabel, experimental, readonlyEnforcement,
+      enabled: settings.enabledAgents[id], enabledSource: settings.enabledAgentsSource[id],
+      available, bin, binSource, models: discovered[id], defaultModel: discovered.defaults[id],
+      modelMeta: discovered.modelMeta[id], resolvedHomeDir: discovered.resolvedHomeDirs[id] ?? null,
+      profiles: id === "dsh" ? discovered.dshProfiles : [],
+      version: available ? getCachedProviderVersion(id, bin) : null,
+      efforts, modes, capabilities, installHint, loginHint, brand,
+      override: settings.agentOverrides[id] ? { ...settings.agentOverrides[id] } : {},
+      mcp: { registered, stale, path: configPath, ...(reason ? { reason } : {}) },
+    };
+  });
+
+  const payload = {
+    platform: process.platform, defaultCwd: process.cwd(), runsDir, version: PKG_VERSION,
+    uiVersion: uiAssetVersion, ...legacyBins, agents,
+    maxDelegationDepth: getMaxDelegationDepth(process.env),
+    defaultTimeoutSec: settings.defaultTimeoutSec ?? DEFAULT_TIMEOUT_SEC,
+    autoTimeoutEnabled: settings.autoTimeoutEnabled, settings,
+    models: {
+      claude: discovered.claude, codex: discovered.codex,
+      defaults: { claude: discovered.defaults.claude, codex: discovered.defaults.codex },
+    },
+    modes: ["readonly", "write", "review"],
+    efforts: ["low", "medium", "high", "xhigh"],
+    serviceTiers: ["fast", "priority", "flex", "default"],
+  };
+  capabilitiesCache = { payload, settingsSig, uiVersion: uiAssetVersion, expiresAt: Date.now() + CAPABILITIES_CACHE_TTL_MS };
+  return payload;
+}
+
+const mcpFileLocks = new Map();
+async function withMcpFileLock(file, fn) {
+  const target = path.join(realpathNativeSafe(path.dirname(file)), path.basename(file));
+  const key = process.platform === "win32" ? target.toLowerCase() : target;
+  const before = mcpFileLocks.get(key) ?? Promise.resolve();
+  const pending = before.catch(() => {}).then(fn);
+  mcpFileLocks.set(key, pending);
+  try { return await pending; } finally {
+    if (mcpFileLocks.get(key) === pending) mcpFileLocks.delete(key);
+  }
+}
+
+function decodeProviderId(raw) {
+  let value;
+  try { value = decodeURIComponent(raw); } catch { /* Treat malformed URL escapes as unknown. */ }
+  const id = normalizeAgentId(value);
+  if (!id) throw new SwarmError("UNKNOWN_AGENT", `Unknown agent "${value ?? raw}".`);
+  return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -551,9 +654,11 @@ function startRunsWatcher() {
     settingsWatcher = fs.watch(watchSwarmRoot, { recursive: false }, (_ev, filename) => {
       const name = filename ? String(filename) : "";
       if (name === "settings.json") {
+        invalidateCapabilities();
         scheduleBroadcast(true);
-      } else if (!name && fs.existsSync(path.join(watchSwarmRoot, "settings.json"))) {
-        scheduleBroadcast(false);
+      } else if (!name) {
+        invalidateCapabilities();
+        if (fs.existsSync(path.join(watchSwarmRoot, "settings.json"))) scheduleBroadcast(false);
       }
     });
     settingsWatcher.on("error", () => {
@@ -660,7 +765,8 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(content);
     } catch (err) {
-      sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "Failed to read asset" });
+      if (err?.code === "ENOENT") sendJson(res, 404, { ok: false, error: "Asset not found" });
+      else sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : "Failed to read asset" });
     }
     return;
   }
@@ -678,39 +784,96 @@ const server = http.createServer(async (req, res) => {
 
   // GET /api/capabilities
   if (method === "GET" && pathname === "/api/capabilities") {
-    const claude = findClaudeBin(process.env);
-    const codex = findCodexBin(process.env);
-    const runsDir = getRunsDir();
-    const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir });
-    sendJson(res, 200, {
-      platform: process.platform,
-      defaultCwd: process.cwd(),
-      runsDir,
-      version: PKG_VERSION,
-      uiVersion: uiAssetVersion,
-      claude: {
-        available: Boolean(claude),
-        bin: claude?.bin || null,
-        source: claude?.source || null,
-      },
-      codex: {
-        available: Boolean(codex),
-        bin: codex?.bin || null,
-        source: codex?.source || null,
-      },
-      maxDelegationDepth: getMaxDelegationDepth(process.env),
-      defaultTimeoutSec: settings.defaultTimeoutSec ?? DEFAULT_TIMEOUT_SEC,
-      autoTimeoutEnabled: settings.autoTimeoutEnabled,
-      settings,
-      models: discoverLocalModels({
-        env: process.env,
-        platform: process.platform,
-        homeDir: os.homedir(),
-      }),
-      modes: ["readonly", "write", "review"],
-      efforts: ["low", "medium", "high", "xhigh"],
-      serviceTiers: ["fast", "priority", "flex", "default"],
-    });
+    const refresh = ["1", "true"].includes(url.searchParams.get("refresh"));
+    sendJson(res, 200, buildCapabilities({ refresh }));
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/providers/sync-all-mcp") {
+    try {
+      const { includeAgy = false, dryRun = false } = await readJsonBody(req);
+      if (typeof includeAgy !== "boolean" || typeof dryRun !== "boolean") {
+        throw new HttpError(400, "includeAgy and dryRun must be booleans.");
+      }
+      const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir: getRunsDir() });
+      const opts = { env: process.env, platform: process.platform, homeDir: os.homedir(), overrides: settings.agentOverrides };
+      const paths = getProviderConfigPaths(opts);
+      const results = [];
+      for (const id of PROVIDER_ORDER) {
+        const reason = !settings.enabledAgents[id] ? "disabled"
+          : !findProviderBin(id, opts).available ? "not_installed"
+          : id === "agy" && !includeAgy ? "requires_confirm" : null;
+        if (reason) {
+          results.push({ id, ok: true, changed: false, skipped: true, reason });
+          continue;
+        }
+        const result = await withMcpFileLock(paths[id].mcpConfig,
+          () => syncProviderMcp(id, { ...opts, dryRun, confirm: id === "agy" && includeAgy }));
+        const { ok, changed, path: configPath, backupPath, error } = result;
+        results.push({
+          id, ok: Boolean(ok), changed: Boolean(changed),
+          ...(configPath ? { path: configPath } : {}), ...(backupPath ? { backupPath } : {}), ...(error ? { error } : {}),
+        });
+      }
+      const syncedCount = results.filter((r) => !r.skipped && r.ok).length;
+      const skippedCount = results.filter((r) => r.skipped).length;
+      const failedCount = results.length - syncedCount - skippedCount;
+      if (!dryRun && results.some((r) => !r.skipped && r.changed)) {
+        invalidateCapabilities();
+        changeEpoch += 1;
+        broadcastSnapshot({ force: true });
+      }
+      sendJson(res, 200, { ok: failedCount === 0, syncedCount, skippedCount, failedCount, results });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+    return;
+  }
+
+  const providerTestMatch = pathname.match(/^\/api\/providers\/([^/]+)\/test$/);
+  if (method === "POST" && providerTestMatch) {
+    try {
+      const agent = decodeProviderId(providerTestMatch[1]);
+      const { mode = "version" } = await readJsonBody(req);
+      if (mode !== "version" && mode !== "live") {
+        throw new HttpError(400, 'mode must be "version" or "live".');
+      }
+      const result = await testProvider(agent, { mode, env: process.env, runsDir: getRunsDir(), swarmRoot: getSwarmRoot() });
+      if (mode === "version" && result.version) invalidateCapabilities();
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendApiError(res, err);
+    }
+    return;
+  }
+
+  const providerMcpMatch = pathname.match(/^\/api\/providers\/([^/]+)\/(mcp-status|sync-mcp|unsync-mcp)$/);
+  if (providerMcpMatch && ((method === "GET" && providerMcpMatch[2] === "mcp-status") ||
+      (method === "POST" && providerMcpMatch[2] !== "mcp-status"))) {
+    try {
+      const agent = decodeProviderId(providerMcpMatch[1]);
+      const { dryRun = false, confirm = false } = method === "POST" ? await readJsonBody(req) : {};
+      if (typeof dryRun !== "boolean" || typeof confirm !== "boolean") {
+        throw new HttpError(400, "dryRun and confirm must be booleans.");
+      }
+      const { agentOverrides: overrides } = readSettings({ swarmRoot: getSwarmRoot(), runsDir: getRunsDir() });
+      const opts = { env: process.env, platform: process.platform, homeDir: os.homedir(), overrides };
+      if (method === "GET") {
+        sendJson(res, 200, { ok: true, agent, ...getProviderMcpStatus(agent, opts) });
+      } else {
+        const file = getProviderConfigPaths(opts)[agent].mcpConfig;
+        const updateMcp = providerMcpMatch[2] === "unsync-mcp" ? removeProviderMcp : syncProviderMcp;
+        const result = await withMcpFileLock(file, () => updateMcp(agent, { ...opts, dryRun, confirm }));
+        if (result.ok && !dryRun) {
+          invalidateCapabilities();
+          changeEpoch += 1;
+          broadcastSnapshot({ force: true });
+        }
+        sendJson(res, result.ok ? 200 : 409, { agent, ...result });
+      }
+    } catch (err) {
+      sendApiError(res, err);
+    }
     return;
   }
 
@@ -725,6 +888,17 @@ const server = http.createServer(async (req, res) => {
   if (method === "POST" && pathname === "/api/settings") {
     try {
       const body = await readJsonBody(req, { required: true });
+      const { clientSeq } = body;
+      if (clientSeq !== undefined && typeof clientSeq !== "string" && !Number.isFinite(clientSeq)) {
+        throw new HttpError(400, "Invalid clientSeq (expected a finite number or string)");
+      }
+      const contentType = req.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+      const origin = req.headers.origin?.trim();
+      const canModifyOverrides = contentType === "application/json" && Boolean(origin && origin !== "null" && isAllowedOrigin(origin));
+      if (body.agentOverrides !== undefined && !canModifyOverrides) {
+        if (contentType !== "application/json") throw new HttpError(415, "agentOverrides requires application/json");
+        throw new HttpError(403, "agentOverrides requires an allowed, non-null Origin");
+      }
       if (
         body.autoTimeoutEnabled !== undefined &&
         typeof body.autoTimeoutEnabled !== "boolean"
@@ -768,19 +942,18 @@ const server = http.createServer(async (req, res) => {
           claudeChromeEnabled: body.claudeChromeEnabled,
           enableOfficialPlugins: body.enableOfficialPlugins,
           autoArchiveSessions: body.autoArchiveSessions,
+          enabledAgents: body.enabledAgents,
+          agentOverrides: body.agentOverrides,
           reset: body.reset === true,
         },
-        { swarmRoot: getSwarmRoot(), runsDir: getRunsDir() },
+        { swarmRoot: getSwarmRoot(), runsDir: getRunsDir(), allowOverrides: canModifyOverrides },
       );
+      invalidateCapabilities();
       changeEpoch += 1;
       broadcastSnapshot({ force: true });
-      sendJson(res, 200, { ok: true, settings });
+      sendJson(res, 200, { ok: true, settings, ...(clientSeq !== undefined ? { clientSeq } : {}) });
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 400;
-      sendJson(res, status, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      sendApiError(res, err);
     }
     return;
   }
@@ -940,10 +1113,7 @@ const server = http.createServer(async (req, res) => {
 
       const conversationId = parseOptionalConversationId(body.conversationId);
 
-      const resolvedCaller =
-        typeof body.caller === "string" && body.caller.trim()
-          ? body.caller.trim()
-          : "panel";
+      const resolvedCaller = normalizeCaller(body.caller, "panel");
 
       const bypassDepthGuard =
         body.bypassDepthGuard !== undefined
@@ -989,11 +1159,7 @@ const server = http.createServer(async (req, res) => {
       broadcastSnapshot({ force: true });
       sendJson(res, 201, { ok: true, run: spawned.meta });
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 400;
-      sendJson(res, status, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      sendApiError(res, err);
     }
     return;
   }
@@ -1118,12 +1284,13 @@ const server = http.createServer(async (req, res) => {
       ) {
         throw new HttpError(400, "Invalid autoCompactTokens");
       }
-      const resolvedCaller =
-        typeof body.caller === "string" && body.caller.trim()
-          ? body.caller.trim()
-          : "panel";
+      const resolvedCaller = normalizeCaller(body.caller, "panel");
 
+      if (body.cwd !== undefined && body.cwd !== null && typeof body.cwd !== "string") {
+        throw new HttpError(400, "Invalid cwd");
+      }
       const spawned = await followUpRun(runId, {
+        cwd: typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined,
         prompt: typeof body.prompt === "string" ? body.prompt : undefined,
         mode: typeof body.mode === "string" ? body.mode : undefined,
         model: typeof body.model === "string" ? body.model : undefined,
@@ -1155,11 +1322,7 @@ const server = http.createServer(async (req, res) => {
       broadcastSnapshot({ force: true });
       sendJson(res, 201, { ok: true, run: spawned.meta });
     } catch (err) {
-      const status = mapFollowUpErrorStatus(err);
-      sendJson(res, status, {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      sendApiError(res, err);
     }
     return;
   }

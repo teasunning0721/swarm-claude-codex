@@ -107,6 +107,17 @@ function createMockCli(dir, name, jsBody) {
 // ---------------------------------------------------------------------------
 // 1. Git Worktree module (lib/worktree.mjs)
 // ---------------------------------------------------------------------------
+function sandboxEnv() {
+  const env = { ...process.env };
+  for (const key of [
+    "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
+    "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",
+    "EXTERNAL_SWARM_PARENT_RUN_ID", "EXTERNAL_SWARM_ROOT_RUN_ID", "EXTERNAL_SWARM_CALLER",
+    "EXTERNAL_SWARM_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "AGY_DELEGATION_DEPTH",
+  ]) delete env[key];
+  return env;
+}
+
 test("v2.1 worktree: isGitRepo, createManagedWorktree, inspectChangedFiles, and cleanupManagedWorktree", (t) => {
   const root = makeTempDir(t, "wt-core-");
   const repoDir = path.join(root, "repo");
@@ -866,7 +877,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   );
 
   const baseEnv = {
-    ...process.env,
+    ...sandboxEnv(),
     AGY_SWARM_CONSOLE_DIR: swarmRoot,
     CLAUDE_BIN: mockClaudeBin,
   };
@@ -1216,7 +1227,7 @@ test("v2.1 regression: cleanupManagedWorktree refuses non-managed branches, mism
 test("settings defaults, parsing, updates, env overrides, and reset for 1M/666K/full-access/plugins", (t) => {
   const root = makeTempDir(t, "ctx-settings-");
   const swarmRoot = path.join(root, "swarm");
-  const cleanEnv = { ...process.env };
+  const cleanEnv = { ...sandboxEnv() };
   for (const key of [
     "EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW",
     "EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW",
@@ -1363,7 +1374,7 @@ test("Claude 1M & Codex 666K invocation builders, official plugin flags, and chr
     "utf8",
   );
   const env = {
-    ...process.env,
+    ...sandboxEnv(),
     HOME: fakeHome,
     USERPROFILE: fakeHome,
     CLAUDE_CONFIG_PATH: claudeCfgPath,
@@ -1429,7 +1440,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
   );
 
   const cleanEnv = {
-    ...process.env,
+    ...sandboxEnv(),
     AGY_SWARM_CONSOLE_DIR: swarmRoot,
     CLAUDE_BIN: claudeBin,
     CODEX_BIN: codexBin,
@@ -1621,7 +1632,7 @@ rl.on("close", () => process.exit(0));
     liveSteer: true,
     injectMcp: false,
     wait: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -1724,7 +1735,7 @@ rl.on("close", () => process.exit(0));
     liveSteer: true,
     injectMcp: false,
     wait: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -1830,7 +1841,7 @@ rl.on("close", () => process.exit(0));
     liveSteer: true,
     injectMcp: false,
     wait: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -1872,6 +1883,133 @@ rl.on("close", () => process.exit(0));
   assert.equal(slowFinal.text, "CODEX_RACE_OK:1:PRE_TURN_STEER");
 });
 
+test("codex review tracks the RPC turn through nested turn notifications", async (t) => {
+  const cases = [
+    ["primary completes while nested turn is still running", "nested-running"],
+    ["nested completion leaves the primary available for steering", "nested-completed"],
+    ["other-thread completion cannot finish the primary even with the same ID", "other-thread"],
+    ["primary completes before the RPC response after a nested start", "early-completion"],
+  ];
+
+  for (const [label, scenario] of cases) {
+    await t.test(label, async (t) => {
+      const root = makeTempDir(t, "codex-review-turn-");
+      const runsDir = path.join(root, "runs");
+      const bin = createMockCli(root, "codex-review", `
+import assert from "node:assert/strict";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const scenario = ${JSON.stringify(scenario)};
+const threadId = "review-thread";
+const primary = "turn-A";
+const nested = "turn-B";
+let primaryCompleted = false;
+const send = (msg) => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+const reply = (msg, result = {}) => send({ id: msg.id, result });
+const notify = (method, params) => send({ method, params: { threadId, ...params } });
+const started = (id, thread = threadId) => notify("turn/started", { threadId: thread, turn: { id } });
+const completed = (id, thread = threadId, items = []) =>
+  notify("turn/completed", { threadId: thread, turn: { id, status: "completed", items } });
+const itemCompleted = (item) => notify("item/completed", { turnId: primary, item });
+const message = (text) => itemCompleted({ type: "agentMessage", id: text, text });
+function finishReview() {
+  let items = [];
+  const reviewItem = { type: "exitedReviewMode", id: "exit-review", review: "Final review text" };
+  if (scenario === "early-completion") itemCompleted(reviewItem);
+  else if (scenario === "other-thread") items = [reviewItem];
+  else message("Final review text");
+  primaryCompleted = true;
+  completed(primary, threadId, items);
+}
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  switch (msg.method) {
+    case "initialize": return reply(msg);
+    case "initialized": return;
+    case "thread/start": return reply(msg, { thread: { id: threadId } });
+    case "review/start": {
+      assert.equal(msg.params.delivery, "inline");
+      const result = { reviewThreadId: threadId, turn: { id: primary, status: "inProgress" } };
+      if (scenario === "early-completion") {
+        started(primary);
+        started(nested);
+        finishReview();
+        return reply(msg, result);
+      }
+      reply(msg, result);
+      started(primary);
+      return message("review-ready");
+    }
+    case "turn/steer": {
+      assert.equal(msg.params.threadId, threadId);
+      assert.equal(msg.params.expectedTurnId, primary);
+      reply(msg, { turnId: primary });
+      if (msg.params.input[0].text === "Release nested turn") {
+        if (scenario === "nested-running") {
+          started(nested);
+          return finishReview();
+        }
+        if (scenario === "other-thread") {
+          started(nested, "other-thread");
+          completed(primary, "other-thread");
+        } else {
+          started(nested);
+          completed(nested);
+        }
+        // The test must still be able to steer A before the server emits its final item.
+        return message("review-still-running");
+      }
+      return finishReview();
+    }
+    case "thread/archive":
+      assert.equal(primaryCompleted, true, "must not archive before the primary turn completes");
+      assert.equal(msg.params.threadId, threadId);
+      return reply(msg);
+    default: assert.fail("Unexpected RPC: " + msg.method);
+  }
+});
+rl.on("close", () => process.exit(0));
+`);
+
+      let ready, stillRunning;
+      const reviewReady = new Promise((resolve) => { ready = resolve; });
+      const reviewStillRunning = new Promise((resolve) => { stillRunning = resolve; });
+      const handle = await spawnRun({
+        agent: "codex", mode: "review", uncommitted: true, bin, cwd: root,
+        liveSteer: true, injectMcp: false, autoArchiveSessions: true,
+        wait: false, timeoutSec: 4, env: sandboxEnv(), swarmRoot: root, runsDir,
+        onEvent(ev) {
+          if (ev.text === "review-ready") ready(true);
+          if (ev.text === "review-still-running") stillRunning(true);
+        },
+      });
+      const finished = handle.promise.then(() => false);
+      async function steerAfter(event, message) {
+        assert.equal(await Promise.race([event, finished]), true, "review ended before its marker");
+        const steered = await steerRun(handle.runId, { message, waitForDeliveryMs: 3000 }, { runsDir });
+        assert.equal(steered.delivered, true, steered.reason);
+        assert.equal(steered.deliveryMethod, "codex-app-server");
+      }
+
+      try {
+        if (scenario !== "early-completion") await steerAfter(reviewReady, "Release nested turn");
+        if (scenario === "nested-completed" || scenario === "other-thread") {
+          await steerAfter(reviewStillRunning, "Finish primary review");
+        }
+      } finally {
+        await handle.promise;
+      }
+
+      const result = await handle.promise;
+      assert.equal(result.timedOut, false, "primary review completion must not hang");
+      assert.equal(result.ok, true, result.stderrTail);
+      assert.equal(result.sessionArchived, true);
+      assert.equal(result.text, "Final review text");
+      assert.equal(store.readRun(result.runId, { runsDir }).status, "done");
+    });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 8b. Codex auto-archive on completion, opt-out, follow-up auto-unarchive, and retroactive sweep
 // ---------------------------------------------------------------------------
@@ -1886,7 +2024,7 @@ test("codex auto-archive: inline thread/archive, follow-up auto-unarchive+re-arc
   fs.mkdirSync(binDir, { recursive: true });
 
   // 1) Settings persistence + env override + reset
-  const cleanEnv = { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot };
+  const cleanEnv = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot };
   delete cleanEnv.EXTERNAL_SWARM_AUTO_ARCHIVE;
   assert.equal(store.readSettings({ swarmRoot, runsDir, env: cleanEnv }).autoArchiveSessions, true);
   assert.equal(
@@ -2235,7 +2373,7 @@ rl.on("close", () => process.exit(0));
     prompt: "Turn 1 fast",
     liveSteer: true,
     injectMcp: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -2251,7 +2389,7 @@ rl.on("close", () => process.exit(0));
     prompt: "Turn 2 inherited fast",
     liveSteer: true,
     injectMcp: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -2266,7 +2404,7 @@ rl.on("close", () => process.exit(0));
     prompt: "Turn 3 standard",
     liveSteer: true,
     injectMcp: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });
@@ -2590,7 +2728,7 @@ rl.on("close", () => process.exit(0));
     injectMcp: false,
     wait: false,
     timeoutSec: 5,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     swarmRoot,
     runsDir,
   });

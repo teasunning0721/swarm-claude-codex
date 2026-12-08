@@ -8,13 +8,19 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
-  findClaudeBin,
-  findCodexBin,
+  findProviderBin,
+  getProviderConfigPaths,
   getHostConfigPaths,
   getPluginRoot,
+  getSwarmRoot,
   realpathNativeSafe,
 } from "../lib/paths.mjs";
-import { writeJsonAtomic } from "../lib/store.mjs";
+import {
+  syncProviderMcp, removeProviderMcp, getProviderMcpStatus,
+  extractTomlSection, removeTomlSection, parseCodexSectionVerify as verifyCodexSectionBody,
+} from "../lib/host-mcp.mjs";
+import { getProvider, normalizeAgentId, PROVIDER_ORDER } from "../lib/providers.mjs";
+import { readSettings, writeJsonAtomic } from "../lib/store.mjs";
 
 const RUNTIME_DIRS = ["assets", "hooks", "lib", "rules", "scripts", "sidecars", "skills"];
 const RUNTIME_FILES = ["plugin.json", "hooks.json", "package.json", "README.md", "LICENSE"];
@@ -23,7 +29,7 @@ const EXCLUDED_NAMES = new Set([".git", "node_modules", ".agents", "tests"]);
 const EXCLUDED_EXT_RE = /\.(jsonl|log|tmp|bak)$/i;
 
 export function getCliInstallPlan(agent, platform = process.platform) {
-  const normalized = String(agent || "").trim().toLowerCase();
+  const normalized = normalizeAgentId(agent);
   if (normalized === "claude") {
     if (platform === "win32") {
       return {
@@ -83,7 +89,22 @@ export function getCliInstallPlan(agent, platform = process.platform) {
     };
   }
 
-  throw new Error(`Unsupported CLI agent for installation: ${agent}`);
+  const provider = getProvider(normalized);
+  if (!provider) throw new Error("Unsupported CLI agent for installation: " + agent);
+  const win = platform === "win32";
+  const displayCommand = provider.installHint[win ? "win32" : "posix"];
+  const autoInstall = normalized !== "agy";
+  return {
+    agent: normalized, platform, displayCommand, autoInstall,
+    ...(displayCommand.startsWith("npm ") ? {
+      command: win ? "npm.cmd" : "npm", args: displayCommand.split(" ").slice(1), shell: win,
+    } : autoInstall ? {
+      command: win ? "powershell" : "bash",
+      args: win ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", displayCommand] : ["-lc", displayCommand],
+      shell: false,
+    } : { command: null, args: [], shell: false }),
+    authHint: 'Run "' + provider.binNames[0] + '" once in a terminal to sign in or configure a provider.',
+  };
 }
 
 function defaultExecInstall(plan, env = process.env) {
@@ -127,6 +148,9 @@ export function printSetupUsage(stream = process.stderr) {
     "  --install-clis        Auto-install missing Claude Code and/or Codex CLIs (skips already installed)",
     "  --install-claude      Auto-install Claude Code CLI if missing",
     "  --install-codex       Auto-install OpenAI Codex CLI if missing",
+    "  --install-minimax / --install-dsh / --install-kimi  Auto-install missing optional CLIs",
+    "  --setup-agy-mcp      Allow changes to the shared Antigravity CLI MCP config",
+    "  --skip-minimax / --skip-kimi / --skip-dsh  Skip these optional MCP registrations",
     "  --skip-antigravity    Skip Antigravity plugin files and config.json registration",
     "  --skip-skills         Skip installing skills into Antigravity skills directory",
     "  --skip-claude         Skip registering MCP server in ~/.claude.json",
@@ -180,6 +204,27 @@ export function parseSetupArgs(argv) {
         break;
       case "--install-codex":
         opts.installCodex = true;
+        break;
+      case "--install-minimax":
+        opts.installMinimax = true;
+        break;
+      case "--install-dsh":
+        opts.installDsh = true;
+        break;
+      case "--install-kimi":
+        opts.installKimi = true;
+        break;
+      case "--setup-agy-mcp":
+        opts.setupAgyMcp = true;
+        break;
+      case "--skip-minimax":
+        opts.skipMinimax = true;
+        break;
+      case "--skip-dsh":
+        opts.skipDsh = true;
+        break;
+      case "--skip-kimi":
+        opts.skipKimi = true;
         break;
       case "--skip-antigravity":
         opts.skipAntigravity = true;
@@ -273,7 +318,7 @@ function writeTextAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
   let lastErr = null;
   try {
     for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -349,642 +394,15 @@ function createDirLink(srcDir, dstDir, platform = process.platform) {
   fs.symlinkSync(srcDir, dstDir, type);
 }
 
-function parseTomlHeader(trimmedLine) {
-  if (!trimmedLine.startsWith("[")) return null;
-  const isArrayTable = trimmedLine.startsWith("[[");
-  let idx = isArrayTable ? 2 : 1;
-  const len = trimmedLine.length;
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  let headerBodyEnd = -1;
+export { extractTomlSection, removeTomlSection };
 
-  while (idx < len) {
-    const ch = trimmedLine[idx];
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      idx += 1;
-      continue;
-    }
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
-      }
-      idx += 1;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      idx += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      idx += 1;
-      continue;
-    }
-    if (ch === "]") {
-      if (isArrayTable) {
-        if (trimmedLine[idx + 1] === "]") {
-          headerBodyEnd = idx;
-          idx += 2;
-          break;
-        }
-        return null;
-      }
-      headerBodyEnd = idx;
-      idx += 1;
-      break;
-    }
-    idx += 1;
-  }
-
-  if (headerBodyEnd === -1) return null;
-  const trailing = trimmedLine.slice(idx).trim();
-  if (trailing && !trailing.startsWith("#")) return null;
-
-  const rawBody = trimmedLine.slice(isArrayTable ? 2 : 1, headerBodyEnd).trim();
-  if (!rawBody) return null;
-
-  const parts = [];
-  let pos = 0;
-  while (pos < rawBody.length) {
-    while (pos < rawBody.length && /\s/.test(rawBody[pos])) pos += 1;
-    if (pos >= rawBody.length) break;
-
-    const ch = rawBody[pos];
-    if (ch === '"') {
-      let end = pos + 1;
-      let esc = false;
-      let val = "";
-      while (end < rawBody.length) {
-        const c = rawBody[end];
-        if (esc) {
-          val += c;
-          esc = false;
-        } else if (c === "\\") {
-          esc = true;
-        } else if (c === '"') {
-          break;
-        } else {
-          val += c;
-        }
-        end += 1;
-      }
-      if (end >= rawBody.length) return null;
-      parts.push(val);
-      pos = end + 1;
-    } else if (ch === "'") {
-      const end = rawBody.indexOf("'", pos + 1);
-      if (end === -1) return null;
-      parts.push(rawBody.slice(pos + 1, end));
-      pos = end + 1;
-    } else {
-      let end = pos;
-      while (end < rawBody.length && rawBody[end] !== "." && !/\s/.test(rawBody[end])) {
-        end += 1;
-      }
-      const token = rawBody.slice(pos, end);
-      if (!token) return null;
-      parts.push(token);
-      pos = end;
-    }
-
-    while (pos < rawBody.length && /\s/.test(rawBody[pos])) pos += 1;
-    if (pos < rawBody.length) {
-      if (rawBody[pos] !== ".") return null;
-      pos += 1;
-    }
-  }
-
-  return parts.length > 0 ? { parts, isArrayTable } : null;
-}
-
-function advanceTomlLineState(line, initialState) {
-  let multilineMode = initialState.multilineMode;
-  let bracketDepth = initialState.bracketDepth;
-  let i = 0;
-  while (i < line.length) {
-    if (multilineMode === '"') {
-      if (line[i] === "\\") {
-        i += 2;
-        continue;
-      }
-      if (line.startsWith('"""', i)) {
-        i += 3;
-        while (i < line.length && line[i] === '"') i += 1;
-        multilineMode = null;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (multilineMode === "'") {
-      if (line.startsWith("'''", i)) {
-        i += 3;
-        while (i < line.length && line[i] === "'") i += 1;
-        multilineMode = null;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-
-    const ch = line[i];
-    if (ch === "#") {
-      break;
-    }
-    if (line.startsWith('"""', i)) {
-      multilineMode = '"';
-      i += 3;
-      continue;
-    }
-    if (line.startsWith("'''", i)) {
-      multilineMode = "'";
-      i += 3;
-      continue;
-    }
-    if (ch === '"') {
-      i += 1;
-      while (i < line.length) {
-        if (line[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (line[i] === '"') {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      i += 1;
-      while (i < line.length && line[i] !== "'") {
-        i += 1;
-      }
-      if (i < line.length && line[i] === "'") i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]" && bracketDepth > 0) {
-      bracketDepth -= 1;
-    }
-    i += 1;
-  }
-  return { multilineMode, bracketDepth };
-}
-
-function isTargetServerParts(parts, sectionParts, includeSubtables = true) {
-  if (!parts || parts.length < sectionParts.length) return false;
-  if (!includeSubtables && parts.length !== sectionParts.length) return false;
-  for (let i = 0; i < sectionParts.length; i += 1) {
-    if (parts[i] !== sectionParts[i]) return false;
-  }
-  return true;
-}
-
-export function removeTomlSection(
-  tomlText,
-  sectionName = "mcp_servers.external_swarm",
-  { defaultEol = "" } = {},
-) {
-  const sectionParts = sectionName.split(".");
-  const raw = String(tomlText || "");
-  const hasBom = raw.startsWith("\uFEFF");
-  const body = hasBom ? raw.slice(1) : raw;
-  const detectedEol = body.includes("\r\n") ? "\r\n" : body.includes("\n") ? "\n" : "";
-  const eol = detectedEol || defaultEol || "";
-  const joinEol = eol || "\n";
-  const lines = body.split(/\r?\n/);
-  const kept = [];
-  let lineState = { multilineMode: null, bracketDepth: 0 };
-  let inTargetSection = false;
-  let removedAny = false;
-
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    if (lineState.multilineMode === null && lineState.bracketDepth === 0) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("[")) {
-        const header = parseTomlHeader(trimmed);
-        if (header) {
-          if (isTargetServerParts(header.parts, sectionParts, true)) {
-            inTargetSection = true;
-            removedAny = true;
-            while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
-              kept.pop();
-            }
-            lineState = advanceTomlLineState(line, lineState);
-            continue;
-          }
-          inTargetSection = false;
-        }
-      }
-    }
-
-    if (!inTargetSection) {
-      kept.push(line);
-    }
-    lineState = advanceTomlLineState(line, lineState);
-  }
-
-  while (kept.length > 0 && kept[kept.length - 1].trim() === "") {
-    kept.pop();
-  }
-
-  const joined = kept.length > 0 ? `${kept.join(joinEol)}${joinEol}` : "";
-  const text = hasBom && joined ? `\uFEFF${joined}` : joined;
-  return { text, removed: removedAny, eol };
-}
-
-export function extractTomlSection(tomlText, sectionName = "mcp_servers.external_swarm") {
-  const sectionParts = sectionName.split(".");
-  const lines = String(tomlText || "").replace(/^\uFEFF/, "").split(/\r?\n/);
-  const sectionLines = [];
-  let lineState = { multilineMode: null, bracketDepth: 0 };
-  let inExactSection = false;
-  let found = false;
-
-  for (const line of lines) {
-    if (lineState.multilineMode === null && lineState.bracketDepth === 0) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("[")) {
-        const header = parseTomlHeader(trimmed);
-        if (header) {
-          if (isTargetServerParts(header.parts, sectionParts, false)) {
-            inExactSection = true;
-            found = true;
-            lineState = advanceTomlLineState(line, lineState);
-            continue;
-          }
-          if (inExactSection) {
-            break;
-          }
-          inExactSection = false;
-        }
-      }
-    }
-
-    if (inExactSection) {
-      sectionLines.push(line);
-    }
-    lineState = advanceTomlLineState(line, lineState);
-  }
-
-  return { found, body: sectionLines.join("\n") };
-}
-
-function buildCodexSectionToml(command, args, eol = "\n") {
-  const lines = [
-    "[mcp_servers.external_swarm]",
-    `command = ${JSON.stringify(command)}`,
-    `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`,
-    "enabled = true",
-  ];
-  return `${lines.join(eol)}${eol}`;
-}
-
-function skipTomlHorizWs(text, idx) {
-  while (idx < text.length && (text[idx] === " " || text[idx] === "\t")) {
-    idx += 1;
-  }
-  return idx;
-}
-
-function skipTomlWsAndComments(text, idx) {
-  while (idx < text.length) {
-    const ch = text[idx];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      idx += 1;
-      continue;
-    }
-    if (ch === "#") {
-      while (idx < text.length && text[idx] !== "\n") {
-        idx += 1;
-      }
-      continue;
-    }
-    break;
-  }
-  return idx;
-}
-
-function decodeTomlEscape(text, idx) {
-  if (idx >= text.length) return null;
-  const esc = text[idx];
-  switch (esc) {
-    case "b":
-      return { ch: "\b", nextIdx: idx + 1 };
-    case "t":
-      return { ch: "\t", nextIdx: idx + 1 };
-    case "n":
-      return { ch: "\n", nextIdx: idx + 1 };
-    case "f":
-      return { ch: "\f", nextIdx: idx + 1 };
-    case "r":
-      return { ch: "\r", nextIdx: idx + 1 };
-    case '"':
-      return { ch: '"', nextIdx: idx + 1 };
-    case "\\":
-      return { ch: "\\", nextIdx: idx + 1 };
-    case "u": {
-      const hex = text.slice(idx + 1, idx + 5);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-      return { ch: String.fromCodePoint(parseInt(hex, 16)), nextIdx: idx + 5 };
-    }
-    case "U": {
-      const hex = text.slice(idx + 1, idx + 9);
-      if (!/^[0-9a-fA-F]{8}$/.test(hex)) return null;
-      const cp = parseInt(hex, 16);
-      if (cp > 0x10ffff) return null;
-      return { ch: String.fromCodePoint(cp), nextIdx: idx + 9 };
-    }
-    default:
-      return null;
-  }
-}
-
-function parseTomlStringValue(text, startIdx) {
-  if (text.startsWith('"""', startIdx)) {
-    let idx = startIdx + 3;
-    if (text.startsWith("\r\n", idx)) idx += 2;
-    else if (text[idx] === "\n") idx += 1;
-    let out = "";
-    while (idx < text.length) {
-      if (text.startsWith('"""', idx)) {
-        let quotes = 0;
-        while (idx + quotes < text.length && text[idx + quotes] === '"' && quotes < 5) {
-          quotes += 1;
-        }
-        if (quotes >= 3) {
-          out += '"'.repeat(quotes - 3);
-          return { kind: "string", value: out, nextIdx: idx + quotes };
-        }
-      }
-      const ch = text[idx];
-      if (ch === "\\") {
-        let look = idx + 1;
-        while (look < text.length && (text[look] === " " || text[look] === "\t")) {
-          look += 1;
-        }
-        if (text[look] === "\n" || text.startsWith("\r\n", look)) {
-          while (
-            look < text.length &&
-            (text[look] === " " || text[look] === "\t" || text[look] === "\n" || text[look] === "\r")
-          ) {
-            look += 1;
-          }
-          idx = look;
-          continue;
-        }
-        const dec = decodeTomlEscape(text, idx + 1);
-        if (!dec) return null;
-        out += dec.ch;
-        idx = dec.nextIdx;
-        continue;
-      }
-      out += ch;
-      idx += 1;
-    }
+export function parseCodexSectionVerify(sectionOrBody) {
+  try {
+    const extracted = extractTomlSection(sectionOrBody);
+    return verifyCodexSectionBody(extracted.found ? extracted.body : sectionOrBody);
+  } catch {
     return null;
   }
-
-  if (text[startIdx] === '"') {
-    let idx = startIdx + 1;
-    let out = "";
-    while (idx < text.length) {
-      const ch = text[idx];
-      if (ch === "\n" || ch === "\r") return null;
-      if (ch === '"') return { kind: "string", value: out, nextIdx: idx + 1 };
-      if (ch === "\\") {
-        const dec = decodeTomlEscape(text, idx + 1);
-        if (!dec) return null;
-        out += dec.ch;
-        idx = dec.nextIdx;
-        continue;
-      }
-      out += ch;
-      idx += 1;
-    }
-    return null;
-  }
-
-  if (text.startsWith("'''", startIdx)) {
-    let idx = startIdx + 3;
-    if (text.startsWith("\r\n", idx)) idx += 2;
-    else if (text[idx] === "\n") idx += 1;
-    let out = "";
-    while (idx < text.length) {
-      if (text.startsWith("'''", idx)) {
-        let quotes = 0;
-        while (idx + quotes < text.length && text[idx + quotes] === "'" && quotes < 5) {
-          quotes += 1;
-        }
-        if (quotes >= 3) {
-          out += "'".repeat(quotes - 3);
-          return { kind: "string", value: out, nextIdx: idx + quotes };
-        }
-      }
-      out += text[idx];
-      idx += 1;
-    }
-    return null;
-  }
-
-  if (text[startIdx] === "'") {
-    let idx = startIdx + 1;
-    while (idx < text.length) {
-      const ch = text[idx];
-      if (ch === "\n" || ch === "\r") return null;
-      if (ch === "'") {
-        return { kind: "string", value: text.slice(startIdx + 1, idx), nextIdx: idx + 1 };
-      }
-      idx += 1;
-    }
-    return null;
-  }
-
-  return null;
-}
-
-function parseTomlArrayValue(text, startIdx) {
-  if (text[startIdx] !== "[") return null;
-  let idx = startIdx + 1;
-  const items = [];
-  while (true) {
-    idx = skipTomlWsAndComments(text, idx);
-    if (idx >= text.length) return null;
-    if (text[idx] === "]") {
-      return { kind: "array", value: items, nextIdx: idx + 1 };
-    }
-    const elem = parseTomlValue(text, idx);
-    if (!elem) return null;
-    items.push({ kind: elem.kind, value: elem.value });
-    idx = skipTomlWsAndComments(text, elem.nextIdx);
-    if (idx >= text.length) return null;
-    if (text[idx] === ",") {
-      idx += 1;
-      continue;
-    }
-    if (text[idx] === "]") {
-      return { kind: "array", value: items, nextIdx: idx + 1 };
-    }
-    return null;
-  }
-}
-
-function parseTomlInlineTableValue(text, startIdx) {
-  if (text[startIdx] !== "{") return null;
-  let idx = startIdx + 1;
-  const obj = {};
-  while (true) {
-    idx = skipTomlHorizWs(text, idx);
-    if (idx >= text.length) return null;
-    if (text[idx] === "}") {
-      return { kind: "table", value: obj, nextIdx: idx + 1 };
-    }
-    const keyRes = parseTomlKey(text, idx);
-    if (!keyRes) return null;
-    idx = skipTomlHorizWs(text, keyRes.nextIdx);
-    if (text[idx] !== "=") return null;
-    idx = skipTomlHorizWs(text, idx + 1);
-    const valRes = parseTomlValue(text, idx);
-    if (!valRes) return null;
-    obj[keyRes.key] = valRes.value;
-    idx = skipTomlHorizWs(text, valRes.nextIdx);
-    if (text[idx] === ",") {
-      idx += 1;
-      continue;
-    }
-    if (text[idx] === "}") {
-      return { kind: "table", value: obj, nextIdx: idx + 1 };
-    }
-    return null;
-  }
-}
-
-function parseTomlValue(text, startIdx) {
-  if (startIdx >= text.length) return null;
-  const ch = text[startIdx];
-  if (ch === '"' || ch === "'") {
-    return parseTomlStringValue(text, startIdx);
-  }
-  if (ch === "[") {
-    return parseTomlArrayValue(text, startIdx);
-  }
-  if (ch === "{") {
-    return parseTomlInlineTableValue(text, startIdx);
-  }
-  let idx = startIdx;
-  while (
-    idx < text.length &&
-    text[idx] !== "\n" &&
-    text[idx] !== "\r" &&
-    text[idx] !== "#" &&
-    text[idx] !== "," &&
-    text[idx] !== "]" &&
-    text[idx] !== "}"
-  ) {
-    idx += 1;
-  }
-  const raw = text.slice(startIdx, idx).trim();
-  if (!raw) return null;
-  return { kind: "scalar", value: raw, nextIdx: idx };
-}
-
-function parseTomlKey(text, startIdx) {
-  const parts = [];
-  let idx = startIdx;
-  while (idx < text.length) {
-    idx = skipTomlHorizWs(text, idx);
-    if (idx >= text.length) return null;
-    const ch = text[idx];
-    if (ch === '"' || ch === "'") {
-      if (text.startsWith('"""', idx) || text.startsWith("'''", idx)) return null;
-      const str = parseTomlStringValue(text, idx);
-      if (!str) return null;
-      parts.push(str.value);
-      idx = str.nextIdx;
-    } else {
-      let end = idx;
-      while (end < text.length && /[A-Za-z0-9_-]/.test(text[end])) {
-        end += 1;
-      }
-      if (end === idx) return null;
-      parts.push(text.slice(idx, end));
-      idx = end;
-    }
-    idx = skipTomlHorizWs(text, idx);
-    if (text[idx] === ".") {
-      idx += 1;
-      continue;
-    }
-    break;
-  }
-  return parts.length > 0 ? { key: parts.join("."), nextIdx: idx } : null;
-}
-
-export function parseCodexSectionVerify(sectionBody) {
-  const text = String(sectionBody || "");
-  let idx = 0;
-  let command = null;
-  let args = null;
-
-  while (idx < text.length) {
-    idx = skipTomlWsAndComments(text, idx);
-    if (idx >= text.length) break;
-
-    const keyRes = parseTomlKey(text, idx);
-    if (!keyRes) {
-      while (idx < text.length && text[idx] !== "\n") idx += 1;
-      continue;
-    }
-    idx = skipTomlHorizWs(text, keyRes.nextIdx);
-    if (text[idx] !== "=") {
-      while (idx < text.length && text[idx] !== "\n") idx += 1;
-      continue;
-    }
-    idx = skipTomlHorizWs(text, idx + 1);
-    const valRes = parseTomlValue(text, idx);
-    if (!valRes) {
-      if (keyRes.key === "command" || keyRes.key === "args") {
-        return null;
-      }
-      while (idx < text.length && text[idx] !== "\n") idx += 1;
-      continue;
-    }
-    idx = skipTomlHorizWs(text, valRes.nextIdx);
-    if (idx < text.length && text[idx] === "#") {
-      while (idx < text.length && text[idx] !== "\n") idx += 1;
-    }
-    if (idx < text.length && text[idx] !== "\n" && text[idx] !== "\r") {
-      if (keyRes.key === "command" || keyRes.key === "args") {
-        return null;
-      }
-      while (idx < text.length && text[idx] !== "\n") idx += 1;
-      continue;
-    }
-
-    if (keyRes.key === "command") {
-      if (valRes.kind !== "string") return null;
-      command = valRes.value;
-    } else if (keyRes.key === "args") {
-      if (valRes.kind !== "array" || !valRes.value.every((item) => item.kind === "string")) {
-        return null;
-      }
-      args = valRes.value.map((item) => item.value);
-    }
-  }
-
-  if (!command || !args) return null;
-  return { command, args };
 }
 
 export function runSetup(options = {}, context = {}) {
@@ -1001,6 +419,51 @@ export function runSetup(options = {}, context = {}) {
 
   const steps = [];
   const verification = {};
+  const { agentOverrides: overrides } = readSettings({ env, platform, swarmRoot: getSwarmRoot(env, platform, homeDir) });
+  const hostOpts = { env, platform, homeDir, pluginRoot: installedPluginDir, overrides };
+  const providerPaths = getProviderConfigPaths(hostOpts);
+  const findBinaries = () => Object.fromEntries(PROVIDER_ORDER.map((id) => [
+    id, findProviderBin(id, { env, platform, homeDir, overrides }),
+  ]));
+  const reportBinaries = (found) => Object.fromEntries(PROVIDER_ORDER.map((id) => [
+    id, found[id].available ? { bin: found[id].bin, source: found[id].rawSource || found[id].source } : null,
+  ]));
+  const skipped = (id) => options["skip" + id[0].toUpperCase() + id.slice(1)];
+  const selectedForInstall = (id) => options["install" + id[0].toUpperCase() + id.slice(1)] ||
+    (options.installClis && (id === "claude" || id === "codex"));
+  const applyMcp = options.uninstall ? removeProviderMcp : syncProviderMcp;
+  const known = findBinaries();
+  const selectedMcp = (id, found, preflight = false) => {
+    if (skipped(id)) return false;
+    if (id === "agy") return Boolean(options.setupAgyMcp);
+    if (id === "claude" || id === "codex") return true;
+    if (options.uninstall) return Boolean(lstatSafe(providerPaths[id].mcpConfig));
+    return found[id].available || (preflight && selectedForInstall(id));
+  };
+  function updateHostMcp(id, dryRun) {
+    const result = applyMcp(id, { ...hostOpts, dryRun, confirm: id === "agy" && options.setupAgyMcp });
+    if (!result.ok) throw new Error(id + " MCP (" + result.path + "): " + result.error);
+    return result;
+  }
+  function recordHostMcp(found) {
+    for (const id of PROVIDER_ORDER.filter((id) => selectedMcp(id, found))) {
+      const existed = Boolean(lstatSafe(providerPaths[id].mcpConfig));
+      const result = updateHostMcp(id, options.dryRun === true);
+      if (!existed && id === "codex" && platform === "win32" && !options.dryRun && result.changed) {
+        // Preserve setup's legacy line ending for a newly created config.
+        // The shared writer owns the TOML structure and all existing files.
+        const text = fs.readFileSync(result.path, "utf8");
+        if (!text.includes("\r\n") && parseCodexSectionVerify(text)?.args[0] === mcpServerPath) {
+          writeTextAtomic(result.path, text.replace(/\n/g, "\r\n"));
+        }
+      }
+      steps.push({
+        target: id + "-mcp", path: result.path, dryRun: options.dryRun,
+        action: !result.changed ? "noop" : options.uninstall ? "update" : existed ? "merge" : "create",
+        ...(result.backupPath ? { backupPath: result.backupPath } : {}),
+      });
+    }
+  }
 
   if (options.verify) {
     let allPassed = true;
@@ -1101,33 +564,33 @@ export function runSetup(options = {}, context = {}) {
 
     if (!options.skipCodex) {
       const issues = [];
-      if (!fs.existsSync(hostPaths.codexConfig)) {
-        issues.push(`Missing Codex config: ${hostPaths.codexConfig}`);
+      if (!fs.existsSync(providerPaths.codex.mcpConfig)) {
+        issues.push(`Missing Codex config: ${providerPaths.codex.mcpConfig}`);
       } else {
-        const raw = fs.readFileSync(hostPaths.codexConfig, "utf8");
-        const extracted = extractTomlSection(raw, "mcp_servers.external_swarm");
-        if (!extracted.found) {
-          issues.push("Missing [mcp_servers.external_swarm] section in Codex config.toml");
-        } else {
-          const parsed = parseCodexSectionVerify(extracted.body);
-          if (!parsed || !parsed.command) {
-            issues.push("Unable to parse command/args in [mcp_servers.external_swarm]");
-          } else if (!Array.isArray(parsed.args) || !parsed.args[0] || !fs.existsSync(parsed.args[0])) {
-            issues.push(`Codex MCP script does not exist on disk: ${parsed.args?.[0] || "(none)"}`);
+        try {
+          const raw = fs.readFileSync(providerPaths.codex.mcpConfig, "utf8");
+          const parsed = parseCodexSectionVerify(raw);
+          if (!parsed?.command) {
+            issues.push("Missing or invalid [mcp_servers.external_swarm] in Codex config.toml");
+          } else if (!parsed.args[0] || !fs.existsSync(parsed.args[0])) {
+            issues.push("Codex MCP script does not exist on disk: " + (parsed.args[0] || "(none)"));
           }
+        } catch (err) {
+          issues.push(err instanceof Error ? err.message : String(err));
         }
       }
       const ok = issues.length === 0;
       if (!ok) allPassed = false;
       verification.codex = {
         ok,
-        configPath: hostPaths.codexConfig,
+        configPath: providerPaths.codex.mcpConfig,
         issues,
       };
     }
 
-    const claudeBin = findClaudeBin(env, platform, homeDir);
-    const codexBin = findCodexBin(env, platform, homeDir);
+    const providers = Object.fromEntries(PROVIDER_ORDER.map((id) => [
+      id, { id, label: getProvider(id).label, ...known[id], mcp: getProviderMcpStatus(id, hostOpts) },
+    ]));
 
     return {
       ok: allPassed,
@@ -1135,20 +598,18 @@ export function runSetup(options = {}, context = {}) {
       dryRun: true,
       paths: { sourcePluginDir, installedPluginDir, ...hostPaths },
       verification,
-      binaries: {
-        claude: claudeBin || null,
-        codex: codexBin || null,
-      },
+      binaries: reportBinaries(known),
+      providers,
     };
   }
 
-  // Validate existing JSON configs upfront so corrupt files fail without partial mutations.
+  // Validate every target before installing CLIs, copying files or writing registrations.
   const agyState = !options.skipAntigravity
     ? readJsonStrict(hostPaths.antigravityConfig)
     : null;
-  const claudeState = !options.skipClaude
-    ? readJsonStrict(hostPaths.claudeConfig)
-    : null;
+  for (const id of PROVIDER_ORDER.filter((id) => selectedMcp(id, known, true))) {
+    updateHostMcp(id, true);
+  }
 
   if (options.uninstall) {
     if (!options.skipAntigravity) {
@@ -1225,39 +686,7 @@ export function runSetup(options = {}, context = {}) {
       }
     }
 
-    if (!options.skipClaude && claudeState.exists) {
-      const nextClaude = { ...claudeState.data };
-      let changed = false;
-      if (isPlainObject(nextClaude.mcpServers) && "external_swarm" in nextClaude.mcpServers) {
-        nextClaude.mcpServers = { ...nextClaude.mcpServers };
-        delete nextClaude.mcpServers.external_swarm;
-        changed = true;
-      }
-      if (changed && !options.dryRun) {
-        writeJsonAtomic(hostPaths.claudeConfig, nextClaude);
-      }
-      steps.push({
-        target: "claude-mcp",
-        action: changed ? "update" : "noop",
-        path: hostPaths.claudeConfig,
-        dryRun: options.dryRun,
-      });
-    }
-
-    if (!options.skipCodex && fs.existsSync(hostPaths.codexConfig)) {
-      const rawToml = fs.readFileSync(hostPaths.codexConfig, "utf8");
-      const defaultEol = platform === "win32" ? "\r\n" : "\n";
-      const stripped = removeTomlSection(rawToml, "mcp_servers.external_swarm", { defaultEol });
-      if (stripped.removed && !options.dryRun) {
-        writeTextAtomic(hostPaths.codexConfig, stripped.text);
-      }
-      steps.push({
-        target: "codex-mcp",
-        action: stripped.removed ? "update" : "noop",
-        path: hostPaths.codexConfig,
-        dryRun: options.dryRun,
-      });
-    }
+    recordHostMcp(known);
 
     return {
       ok: true,
@@ -1266,6 +695,63 @@ export function runSetup(options = {}, context = {}) {
       paths: { sourcePluginDir, installedPluginDir, ...hostPaths },
       steps,
     };
+  }
+
+  let installOk = true;
+  const requestedAgents = PROVIDER_ORDER.filter(selectedForInstall);
+
+  const execInstall =
+    typeof context.execInstall === "function"
+      ? context.execInstall
+      : (plan) => defaultExecInstall(plan, env);
+
+  for (const agent of requestedAgents) {
+    const existing = known[agent];
+    if (existing.available) {
+      steps.push({
+        target: `cli:${agent}`,
+        action: "already-installed",
+        path: existing.bin,
+        source: existing.source,
+        dryRun: options.dryRun,
+      });
+      continue;
+    }
+
+    const plan = getCliInstallPlan(agent, platform);
+    if (options.dryRun) {
+      steps.push({
+        target: `cli:${agent}`,
+        action: "install",
+        command: plan.displayCommand,
+        altCommand: plan.altCommand || undefined,
+        authHint: plan.authHint,
+        dryRun: true,
+      });
+      continue;
+    }
+
+    const res = execInstall(plan, { env, platform, homeDir });
+    const detected = findProviderBin(agent, { env, platform, homeDir, overrides });
+    if (!res?.ok) {
+      installOk = false;
+    }
+    steps.push({
+      target: `cli:${agent}`,
+      action: res?.ok ? "installed" : "install-failed",
+      command: plan.displayCommand,
+      altCommand: plan.altCommand || undefined,
+      path: detected?.bin || null,
+      ok: Boolean(res?.ok),
+      error: res?.ok ? undefined : res?.error || "Installation failed",
+      authHint: plan.authHint,
+      dryRun: false,
+    });
+  }
+
+  const found = findBinaries();
+  for (const id of PROVIDER_ORDER.filter((id) => selectedMcp(id, found) && !selectedMcp(id, known, true))) {
+    updateHostMcp(id, true);
   }
 
   // Install / update mode
@@ -1373,109 +859,7 @@ export function runSetup(options = {}, context = {}) {
     }
   }
 
-  if (!options.skipClaude) {
-    const nextClaude = { ...claudeState.data };
-    nextClaude.mcpServers = isPlainObject(nextClaude.mcpServers)
-      ? { ...nextClaude.mcpServers }
-      : {};
-    nextClaude.mcpServers.external_swarm = {
-      type: "stdio",
-      command: process.execPath,
-      args: [mcpServerPath],
-      env: {},
-    };
-    if (!options.dryRun) {
-      writeJsonAtomic(hostPaths.claudeConfig, nextClaude);
-    }
-    steps.push({
-      target: "claude-mcp",
-      action: claudeState.exists ? "merge" : "create",
-      path: hostPaths.claudeConfig,
-      dryRun: options.dryRun,
-    });
-  }
-
-  if (!options.skipCodex) {
-    const exists = fs.existsSync(hostPaths.codexConfig);
-    const rawToml = exists ? fs.readFileSync(hostPaths.codexConfig, "utf8") : "";
-    const defaultEol = platform === "win32" ? "\r\n" : "\n";
-    const stripped = removeTomlSection(rawToml, "mcp_servers.external_swarm", { defaultEol });
-    const eol = stripped.eol || defaultEol;
-    const prefix = stripped.text ? `${stripped.text}${eol}` : "";
-    const nextToml = `${prefix}${buildCodexSectionToml(process.execPath, [mcpServerPath], eol)}`;
-    if (!options.dryRun) {
-      writeTextAtomic(hostPaths.codexConfig, nextToml);
-    }
-    steps.push({
-      target: "codex-mcp",
-      action: exists ? "merge" : "create",
-      path: hostPaths.codexConfig,
-      dryRun: options.dryRun,
-    });
-  }
-
-  let installOk = true;
-  const requestedAgents = [];
-  if (options.installClis || options.installClaude) requestedAgents.push("claude");
-  if (options.installClis || options.installCodex) requestedAgents.push("codex");
-
-  const execInstall =
-    typeof context.execInstall === "function"
-      ? context.execInstall
-      : (plan) => defaultExecInstall(plan, env);
-
-  for (const agent of requestedAgents) {
-    const existing =
-      agent === "claude"
-        ? findClaudeBin(env, platform, homeDir)
-        : findCodexBin(env, platform, homeDir);
-    if (existing) {
-      steps.push({
-        target: `cli:${agent}`,
-        action: "already-installed",
-        path: existing.bin,
-        source: existing.source,
-        dryRun: options.dryRun,
-      });
-      continue;
-    }
-
-    const plan = getCliInstallPlan(agent, platform);
-    if (options.dryRun) {
-      steps.push({
-        target: `cli:${agent}`,
-        action: "install",
-        command: plan.displayCommand,
-        altCommand: plan.altCommand || undefined,
-        authHint: plan.authHint,
-        dryRun: true,
-      });
-      continue;
-    }
-
-    const res = execInstall(plan, { env, platform, homeDir });
-    const detected =
-      agent === "claude"
-        ? findClaudeBin(env, platform, homeDir)
-        : findCodexBin(env, platform, homeDir);
-    if (!res?.ok) {
-      installOk = false;
-    }
-    steps.push({
-      target: `cli:${agent}`,
-      action: res?.ok ? "installed" : "install-failed",
-      command: plan.displayCommand,
-      altCommand: plan.altCommand || undefined,
-      path: detected?.bin || null,
-      ok: Boolean(res?.ok),
-      error: res?.ok ? undefined : res?.error || "Installation failed",
-      authHint: plan.authHint,
-      dryRun: false,
-    });
-  }
-
-  const claudeBin = findClaudeBin(env, platform, homeDir);
-  const codexBin = findCodexBin(env, platform, homeDir);
+  recordHostMcp(found);
 
   return {
     ok: installOk,
@@ -1483,10 +867,7 @@ export function runSetup(options = {}, context = {}) {
     dryRun: options.dryRun,
     paths: { sourcePluginDir, installedPluginDir, ...hostPaths },
     steps,
-    binaries: {
-      claude: claudeBin || null,
-      codex: codexBin || null,
-    },
+    binaries: reportBinaries(found),
   };
 }
 
@@ -1515,13 +896,10 @@ function formatHumanSummary(report) {
     }
   }
 
-  if (report.binaries) {
-    lines.push(
-      `- claude binary: ${report.binaries.claude ? `${report.binaries.claude.bin} (${report.binaries.claude.source})` : "not found (run with --install-clis or --install-claude to auto-install)"}`,
-    );
-    lines.push(
-      `- codex binary: ${report.binaries.codex ? `${report.binaries.codex.bin} (${report.binaries.codex.source})` : "not found (run with --install-clis or --install-codex to auto-install)"}`,
-    );
+  for (const [id, bin] of Object.entries(report.binaries || {})) {
+    const mcp = report.providers?.[id]?.mcp;
+    const mcpText = mcp ? "; MCP: " + (mcp.stale ? "stale" : mcp.registered ? "registered" : "not registered") : "";
+    lines.push("- " + id + " binary: " + (bin ? bin.bin + " (" + bin.source + ")" : "not found") + mcpText);
   }
 
   return lines.join("\n");

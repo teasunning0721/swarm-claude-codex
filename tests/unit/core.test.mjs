@@ -83,6 +83,17 @@ function spawnSleepSubprocess() {
 // ---------------------------------------------------------------------------
 // F1: Cross-platform paths & host config resolution + portability scan
 // ---------------------------------------------------------------------------
+function sandboxEnv() {
+  const env = { ...process.env };
+  for (const key of [
+    "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
+    "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",
+    "EXTERNAL_SWARM_PARENT_RUN_ID", "EXTERNAL_SWARM_ROOT_RUN_ID", "EXTERNAL_SWARM_CALLER",
+    "EXTERNAL_SWARM_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "AGY_DELEGATION_DEPTH",
+  ]) delete env[key];
+  return env;
+}
+
 test("F1: getPluginRoot, getSwarmRoot, getRunsDir across win32/darwin/linux and env overrides", () => {
   assert.equal(getPluginRoot(), PLUGIN_ROOT);
 
@@ -949,7 +960,7 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_FILE len=" + prompt.length, "utf8"
   const mockCodexBin = createMockCli(binDir, "codex", mockCodexJs);
 
   const baseEnv = {
-    ...process.env,
+    ...sandboxEnv(),
     AGY_SWARM_CONSOLE_DIR: swarmRoot,
     CLAUDE_BIN: mockClaudeBin,
     CODEX_BIN: mockCodexBin,
@@ -1222,7 +1233,7 @@ test("Regression (F3): killRun PID-reuse safety skips terminal runs and preserve
 test("Regression (F3/F4): delegate.mjs --kill and --kill --cascade terminate target PIDs immediately on exit", async (t) => {
   const root = makeTempDir(t, "cli-kill-immediate-");
   const runsDir = path.join(root, "runs");
-  const env = { ...process.env, AGY_SWARM_CONSOLE_DIR: root };
+  const env = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: root };
 
   // On POSIX, a direct child killed externally stays a zombie (isPidAlive === true) until
   // the parent Node event loop reaps SIGCHLD. Race child exit up to 150ms (vs 60s sleep)
@@ -1416,7 +1427,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     model: trickyModel,
     prompt: "hi",
     injectMcp: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     runsDir,
     swarmRoot,
   });
@@ -1441,7 +1452,7 @@ test("Regression (F4c): sync spawn() throw settles run to failed instead of stuc
     prompt: "fail synchronously",
     injectMcp: false,
     wait: false,
-    env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot },
+    env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot },
     runsDir,
     swarmRoot,
   });
@@ -1472,7 +1483,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     "utf8",
   );
   const mockBin = createMockCli(binDir, "claude", mockJs);
-  const env = { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot, CLAUDE_BIN: mockBin };
+  const env = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot, CLAUDE_BIN: mockBin };
 
   let current = await spawnRun({
     agent: "claude",
@@ -1544,7 +1555,7 @@ if (outFile) fs.writeFileSync(outFile, JSON.stringify(args), "utf8");
     process.execPath,
     [DELEGATE_SCRIPT, "codex", "--cwd", workDir, "--base", "main", "--json"],
     {
-      env: { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot, CODEX_BIN: mockCodexBin },
+      env: { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot, CODEX_BIN: mockCodexBin },
       encoding: "utf8",
     },
   );
@@ -1714,7 +1725,7 @@ if (outFile) fs.writeFileSync(outFile, JSON.stringify(args), "utf8");
     mode: "review",
     injectMcp: false,
     env: {
-      ...process.env,
+      ...sandboxEnv(),
       CODEX_BIN: mockCodexBin,
       CODEX_HOME: codexHome1,
       AGY_SWARM_CONSOLE_DIR: swarmRoot,
@@ -1833,7 +1844,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
     cwd: dir,
     prompt: "hello A",
     title: "Chat A Root",
-    env: { ...process.env, CLAUDE_BIN: mockClaude, ANTIGRAVITY_CONVERSATION_ID: "conv-alpha-1" },
+    env: { ...sandboxEnv(), CLAUDE_BIN: mockClaude, ANTIGRAVITY_CONVERSATION_ID: "conv-alpha-1" },
     runsDir,
     swarmRoot: dir,
   });
@@ -1843,7 +1854,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.match(convA.text, /CONV=conv-alpha-1/);
 
   // Child inherits parent's conversationId even without env var
-  const cleanEnv = { ...process.env, CLAUDE_BIN: mockClaude };
+  const cleanEnv = { ...sandboxEnv(), CLAUDE_BIN: mockClaude };
   delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
   delete cleanEnv.EXTERNAL_SWARM_CONVERSATION_ID;
 
@@ -1948,7 +1959,7 @@ test("Persistent timeout settings, unlimited mode (--no-timeout / --auto-timeout
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
-  const cleanEnv = { ...process.env, AGY_SWARM_CONSOLE_DIR: swarmRoot };
+  const cleanEnv = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: swarmRoot };
   delete cleanEnv.EXTERNAL_SWARM_AUTO_TIMEOUT;
   delete cleanEnv.EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC;
 
@@ -2127,7 +2138,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
 test("Regression (POSIX pipe flush): delegate.mjs --list --json and --export-md --json flush >256KB piped stdout without truncation", (t) => {
   const root = makeTempDir(t, "cli-large-stdout-");
   const runsDir = path.join(root, "runs");
-  const env = { ...process.env, AGY_SWARM_CONSOLE_DIR: root };
+  const env = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: root };
 
   // Seed runs whose combined serialized JSON exceeds 256KB (well above POSIX 64KB pipe buffer)
   const bigChunk = "L".repeat(90 * 1024);

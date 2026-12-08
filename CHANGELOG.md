@@ -5,6 +5,22 @@ All notable changes to **External Swarm (`swarm-claude-codex`)** are documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-08
+
+### Added
+- **Six-provider architecture and switchboard:** Claude Code, Codex, Antigravity CLI, MiniMax Code, DeepSeek Harness, and Kimi Code share a provider registry. Manage provider activation and per-provider binary, home, profile, and default-model overrides from the switchboard or CLI. Existing runs remain manageable after their provider is disabled.
+- **Host MCP management:** Sync or unsync individual providers, or sync all enabled, installed providers with `POST /api/providers/sync-all-mcp`. Changes support dry runs; shared Antigravity configuration always requires explicit opt-in for writes.
+- **Test / Doctor:** `delegate.mjs --doctor [agent] [--live] [--json]` and `POST /api/providers/:id/test` check a CLI version by default. Opt-in live probes run a minimal read-only prompt in a disposable workspace without adding runs to the board.
+- **Provider diagnostics:** Authentication, quota, model, network, binary, timeout, and unrecognized failures now get actionable hints. Failed and timed-out runs persist their diagnosis, and authentication failures include provider-specific sign-in instructions.
+- **Enriched capabilities:** `GET /api/capabilities` reports configured versus suggested models, resolved provider home directories, DeepSeek Harness profiles, login hints, and previously probed CLI versions. Explicit refreshes fetch Antigravity model slugs asynchronously without delaying the response.
+- **MCP settings matrix:** `external_swarm_settings` reports provider activation, availability, default model, live steering support, MCP registration, and read-only enforcement on both reads and updates.
+
+### Changed
+- **Steer reachability:** CLI and MCP responses distinguish live steering, a reachable MCP inbox, and an unreachable queue. Antigravity CLI remains inbox-only when MCP is connected; live steering is not enabled.
+
+### Fixed
+- **Kimi Code usage:** Token usage accumulates across steps and recognizes OpenAI-style counters. Runs without reported usage no longer show spurious zero totals.
+
 ## [2.2.0] - 2026-11-30
 
 ### Added

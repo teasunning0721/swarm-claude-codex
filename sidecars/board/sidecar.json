@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "External Swarm",
-  "description": "Live Swarm-style monitor and control board for external CLI subagents (Claude Code, Codex) with multi-level call trees, interactive graph replay, spawn, follow-up, and cascade kill.",
+  "description": "Live Swarm-style monitor and control board for external CLI subagents across Claude Code, Codex, Antigravity CLI, MiniMax Code, DeepSeek Harness, and Kimi Code with multi-level call trees, interactive graph replay, spawn, follow-up, and cascade kill.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

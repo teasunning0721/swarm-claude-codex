@@ -20,6 +20,15 @@
           </span>
         </div>
         <div class="header-actions">
+          <button id="btn-providers" type="button" class="icon-btn sm providers-btn" data-testid="ext-swarm-providers-open" aria-label="AI Providers" title="Manage AI Providers">
+            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+              <circle cx="5.5" cy="4" r="1.4" fill="currentColor" stroke="none"/>
+              <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none"/>
+              <circle cx="6.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+            </svg>
+            <span id="providers-count-badge" class="providers-btn-count" aria-hidden="true">6</span>
+          </button>
           <button id="btn-spawn" type="button" class="primary-btn sm" data-testid="ext-swarm-spawn-open" title="Spawn a new external CLI subagent">
             <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M8 3v10M3 8h10"/>
@@ -106,8 +115,12 @@
         </div>
       </div>
 
+      <!-- Active AI Filter Banner (visible on Tree & Graph tabs when an AI filter is active) -->
+      <div id="agent-filter-banner" class="agent-filter-banner hidden" role="status" data-testid="agent-filter-banner"></div>
+
       <!-- Tab: Overview -->
       <section id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tabbtn-overview" data-tab-panel="overview" data-testid="ext-swarm-overview">
+        <div id="provider-strip" class="provider-strip" role="region" aria-label="Filter runs by AI provider" data-testid="ext-swarm-provider-strip"></div>
         <div id="overview-metrics" class="overview-metrics hidden"></div>
         <div id="overview-active" class="overview-section hidden"></div>
         <div id="overview-trees" class="overview-section hidden"></div>
@@ -128,10 +141,11 @@
             </svg>
             <h2 id="empty-title" class="empty-title">No external subagents yet</h2>
             <p id="empty-body" class="empty-body">
-              Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.
+              Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude, Codex, AGY, MiniMax, DSH, Kimi) appear here live with multi-level call trees and real-time timelines.
             </p>
             <div class="empty-actions">
               <button id="btn-empty-spawn" type="button" class="primary-btn sm empty-cta">+ Spawn Subagent</button>
+              <button id="btn-empty-clear-filters" type="button" class="ghost-btn sm empty-cta hidden" data-testid="ext-swarm-empty-clear-filters">Clear filters</button>
               <button id="btn-empty-view-all" type="button" class="ghost-btn sm empty-cta hidden" data-testid="ext-swarm-empty-view-all">View all chats</button>
             </div>
             <p class="empty-hint">
@@ -257,6 +271,7 @@
         <div class="detail-actions">
           <span id="detail-status-badge" class="status-badge"></span>
           <button id="btn-disable-timeout" type="button" class="ghost-btn sm hidden" data-testid="ext-swarm-detail-disable-timeout" title="Disable auto-timeout for this active run (unlimited runtime)">∞ No Limit</button>
+          <button id="btn-rerun" type="button" class="ghost-btn sm hidden" data-testid="ext-swarm-detail-rerun" title="Re-run with the same configuration and prompt">Re-run</button>
           <button id="btn-export-md" type="button" class="ghost-btn sm" data-testid="ext-swarm-export-md" title="Export run tree as Markdown">Export MD</button>
           <button id="btn-spawn-child" type="button" class="ghost-btn sm" data-testid="ext-swarm-detail-spawn-child" title="Spawn a child subagent under this run">+ Child</button>
           <button id="btn-kill" type="button" class="danger-btn sm hidden" data-testid="ext-swarm-detail-kill" title="Terminate this running subagent">
@@ -302,6 +317,9 @@
           <button id="btn-answer-question" type="submit" class="primary-btn sm" data-testid="btn-answer-question">Send Answer</button>
         </form>
       </section>
+
+      <!-- Failure Diagnosis Card (shown for failed/timed-out runs with errorDiagnosis) -->
+      <section id="detail-diagnosis-card" class="diagnosis-card hidden" role="region" aria-label="Failure diagnosis" data-testid="detail-diagnosis-card"></section>
 
       <!-- Metadata card -->
       <section id="detail-meta" class="meta-card" aria-label="Subagent metadata"></section>
@@ -350,6 +368,7 @@
           <span id="followup-label" class="followup-label">Send Follow-up</span>
           <span id="followup-hint" class="followup-hint"></span>
         </div>
+        <div id="steer-unreachable-banner" class="steer-unreachable-banner hidden" role="note" data-testid="steer-unreachable-banner"></div>
         <textarea id="followup-prompt" name="followup" data-testid="followup-input" rows="2" placeholder="Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)..."></textarea>
         <div class="followup-foot">
           <div id="followup-opts" class="followup-opts">
@@ -448,12 +467,13 @@
         </button>
       </div>
       <div class="modal-body">
+        <div id="spawn-agent-cards" class="spawn-agent-cards" role="radiogroup" aria-label="Select AI provider" data-testid="spawn-agent-cards"></div>
         <div class="form-grid">
           <label class="field">
             <span class="field-label">Agent</span>
             <select id="spawn-agent" name="agent" data-testid="spawn-agent">
               <option value="claude">Claude Code (claude)</option>
-              <option value="codex">OpenAI Codex (codex)</option>
+              <option value="codex">Codex (codex)</option>
             </select>
             <span id="spawn-cap-hint" class="field-hint"></span>
           </label>
@@ -470,7 +490,7 @@
             <input id="spawn-model" name="model" type="text" list="spawn-model-list" placeholder="default" autocomplete="off">
             <datalist id="spawn-model-list"></datalist>
           </label>
-          <label class="field">
+          <label class="field" data-spawn-field="effort">
             <span class="field-label">Effort</span>
             <select id="spawn-effort" name="effort">
               <option value="">default</option>
@@ -480,7 +500,7 @@
               <option value="xhigh">xhigh</option>
             </select>
           </label>
-          <label class="field">
+          <label class="field" data-spawn-field="serviceTier">
             <span class="field-label">Speed Tier (Codex)</span>
             <select id="spawn-service-tier" name="serviceTier">
               <option value="">default (config)</option>
@@ -490,6 +510,7 @@
             </select>
           </label>
         </div>
+        <div id="spawn-agent-notices" class="spawn-notices hidden" data-testid="spawn-agent-notices"></div>
         <label class="field">
           <span class="field-label">Title (optional)</span>
           <input id="spawn-title" name="title" type="text" data-testid="spawn-title" placeholder="Short descriptive task title">
@@ -504,7 +525,7 @@
             <option value="">None (Root / Antigravity)</option>
           </select>
         </label>
-        <label class="field">
+        <label class="field" data-spawn-field="contextWindow">
           <span class="field-label">Context Window (optional)</span>
           <input id="spawn-context" name="contextWindow" type="text" data-testid="spawn-context" placeholder="Default (1M)" autocomplete="off">
         </label>
@@ -526,11 +547,11 @@
             <span class="field-checkbox-hint">Claude bypassPermissions · Codex danger-full-access + approval_policy=never</span>
           </span>
         </label>
-        <label class="field-checkbox" for="spawn-official-plugins">
+        <label class="field-checkbox" for="spawn-official-plugins" data-spawn-field="officialPlugins">
           <input id="spawn-official-plugins" name="enableOfficialPlugins" type="checkbox" checked data-testid="spawn-official-plugins">
           <span class="field-checkbox-copy">
             <span class="field-checkbox-title">Browser Control &amp; Official Plugins</span>
-            <span class="field-checkbox-hint">Enable Claude --chrome, chrome-devtools MCP, and Codex browser/computer-use plugins</span>
+            <span id="spawn-official-plugins-hint" class="field-checkbox-hint">Enable Claude --chrome, chrome-devtools MCP, and Codex browser/computer-use plugins</span>
           </span>
         </label>
         <label class="field-checkbox" for="spawn-worktree">
@@ -551,6 +572,35 @@
         <button id="btn-spawn-submit" type="submit" class="primary-btn" data-testid="ext-swarm-spawn-submit">Launch Subagent</button>
       </div>
     </form>
+  </div>
+
+  <!-- AI Providers Manager Modal -->
+  <div id="providers-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="providers-modal-title" data-testid="ext-swarm-providers-modal">
+    <div class="modal-card providers-modal-card">
+      <div class="modal-head">
+        <div class="providers-modal-title-wrap">
+          <h2 id="providers-modal-title" class="modal-title">AI Providers</h2>
+          <span id="providers-modal-summary" class="providers-modal-summary"></span>
+        </div>
+        <div class="providers-modal-head-actions">
+          <button id="btn-providers-sync-all" type="button" class="ghost-btn xs" data-testid="providers-sync-all" title="Sync Harness MCP for all active installed providers (skips shared AGY config)">Sync All</button>
+          <button id="btn-providers-refresh" type="button" class="ghost-btn xs" data-testid="providers-refresh" title="Refresh detected CLIs and MCP status">Refresh</button>
+          <button id="btn-providers-close" type="button" class="icon-btn" aria-label="Close AI providers dialog">
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4 4 8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-body providers-modal-body">
+        <div id="providers-env-banner" class="providers-env-banner hidden" role="status"></div>
+        <div id="providers-list" class="providers-list" data-testid="providers-list"></div>
+      </div>
+      <div class="modal-foot providers-modal-foot">
+        <span class="providers-foot-hint">Disabled providers are hidden from Spawn and blocked for new runs.</span>
+        <button id="btn-providers-done" type="button" class="primary-btn sm">Done</button>
+      </div>
+    </div>
   </div>
 
   <!-- Export Markdown Fallback Modal -->
@@ -575,7 +625,9 @@
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <div id="swarm-toast" class="swarm-toast hidden" role="status" aria-live="polite" data-testid="ext-swarm-undo-toast"></div>
 
+  <script src="/icons.js"></script>
   <script src="/graph.js"></script>
   <script src="/app.js"></script>
 </body>

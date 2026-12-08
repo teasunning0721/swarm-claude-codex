@@ -1,6 +1,6 @@
 (() => {
   const ACTIVE_STATUSES = new Set(["running", "starting"]);
-  const NODE_W = 168;
+  const NODE_W = 184;
   const NODE_H = 62;
   const H_GAP = 18;
   const V_GAP = 48;
@@ -152,6 +152,7 @@
         w: NODE_W,
         h: NODE_H,
         depth,
+        contextOnly: Boolean(node._filterContextOnly),
       });
 
       const children = node.children || [];
@@ -281,7 +282,10 @@
       if (edge.caller) {
         const lx = Math.round((edge.x1 + edge.x2) / 2);
         const ly = midY - 2;
-        edgeParts.push(`<text class="count" x="${lx}" y="${ly}" text-anchor="middle">${esc(edge.caller)}</text>`);
+        const callerText = window.SwarmIcons?.normalizeCallerLabel
+          ? window.SwarmIcons.normalizeCallerLabel(edge.caller)
+          : edge.caller;
+        edgeParts.push(`<text class="count" x="${lx}" y="${ly}" text-anchor="middle">${esc(truncate(callerText, 24))}</text>`);
       }
     }
 
@@ -301,32 +305,45 @@
 
       const classes = ["node", "graph-node"];
       if (!isVisible) classes.push("inactive");
+      if (n.contextOnly) classes.push("filter-context");
       if (isHot) classes.push("hot");
       if (isKilled) classes.push("killed");
       if (isFailed) classes.push("failed");
 
-      const agent = String(r.agent || "cli").toLowerCase();
-      const agentCls = agent === "claude" ? "claude" : agent === "codex" ? "codex" : "origin";
-      const titleText = truncate(r.title || r.runId, 21);
+      const meta = window.SwarmIcons?.getAgentMeta
+        ? window.SwarmIcons.getAgentMeta(r.agent)
+        : { id: String(r.agent || "cli").toLowerCase(), shortLabel: String(r.agent || "CLI").toUpperCase(), isKnown: false };
+      const agentId = meta.id;
+      const agentCls = meta.isKnown ? agentId : "origin";
+      const shortLabel = truncate(meta.shortLabel || agentId.toUpperCase(), 10);
+      const iconSvg = window.SwarmIcons?.createGraphIconSvg
+        ? window.SwarmIcons.createGraphIconSvg(r.agent, n.x + 22, n.y + 11, 12)
+        : "";
+      const labelX = iconSvg ? n.x + 38 : n.x + 24;
+      const titleText = truncate(r.title || r.runId, 23);
       const elapsedText = isLive
         ? fmtDuration(runElapsedMs(r))
         : finishedIds.has(n.runId)
           ? fmtDuration(runElapsedMs(r))
           : "active";
       const subText = `${replayStatus} · ${elapsedText} · d${r.depth ?? 0}`;
-      const tooltip = `${r.title || r.runId}\nAgent: ${r.agent}\nStatus: ${replayStatus}\nCaller: ${r.caller || "-"}\nDepth: ${r.depth ?? 0}\nDuration: ${elapsedText}`;
+      const callerDisplay = window.SwarmIcons?.normalizeCallerLabel
+        ? window.SwarmIcons.normalizeCallerLabel(r.caller)
+        : r.caller || "-";
+      const tooltip = `${r.title || r.runId}\nAgent: ${meta.label || r.agent}\nStatus: ${replayStatus}\nCaller: ${callerDisplay}\nDepth: ${r.depth ?? 0}\nDuration: ${elapsedText}`;
 
       const pulseRing = isVisible && isActive
         ? `<rect class="ring" x="${n.x - 3}" y="${n.y - 3}" width="${n.w + 6}" height="${n.h + 6}" rx="10" />`
         : "";
 
       nodeParts.push(`
-        <g class="${classes.join(" ")}" data-run-id="${esc(n.runId)}" data-node-id="${esc(n.runId)}" tabindex="0" role="button" aria-label="${esc(r.title || r.runId)} (${esc(replayStatus)})">
+        <g class="${classes.join(" ")}" data-run-id="${esc(n.runId)}" data-node-id="${esc(n.runId)}" data-agent="${esc(agentId)}" tabindex="0" role="button" aria-label="${esc(r.title || r.runId)} (${esc(replayStatus)})">
           <title>${esc(tooltip)}</title>
           ${pulseRing}
           <rect class="node-box" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="8" />
-          <circle class="status-dot ${esc(replayStatus)}" cx="${n.x + 14}" cy="${n.y + 17}" r="4.2" />
-          <text class="node-agent ${agentCls}" x="${n.x + 24}" y="${n.y + 20}">${esc(agent.toUpperCase())}</text>
+          <circle class="status-dot ${esc(replayStatus)}" cx="${n.x + 13}" cy="${n.y + 17}" r="3.8" />
+          ${iconSvg}
+          <text class="node-agent ${esc(agentCls)}" data-agent="${esc(agentId)}" x="${labelX}" y="${n.y + 20.5}">${esc(shortLabel)}</text>
           <text class="node-title" x="${n.x + 12}" y="${n.y + 37}">${esc(titleText)}</text>
           <text class="node-sub" x="${n.x + 12}" y="${n.y + 52}">${esc(subText)}</text>
         </g>

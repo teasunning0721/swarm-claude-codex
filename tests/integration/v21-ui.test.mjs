@@ -147,7 +147,7 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json?.version, "2.2.0", "capabilities.version must match unified v2.2.0 release");
+  assert.equal(cap.json?.version, "2.3.0", "capabilities.version must match unified v2.3.0 release");
   assert.deepEqual(cap.json?.serviceTiers, ["fast", "priority", "flex", "default"]);
   assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
   assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
@@ -626,16 +626,20 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     ],
   );
 
+  const claudeBin = createCliStub(sb.binDir, "claude", { agent: "claude", responseText: "V21_CLAUDE_OK" });
+  const codexBin = createCliStub(sb.binDir, "codex", { agent: "codex", responseText: "V21_CODEX_OK" });
+
   const sidecar = await startSidecar({
     swarmDir: sb.swarmDir,
     baseEnv: sb.env,
+    extraEnv: { CLAUDE_BIN: claudeBin, CODEX_BIN: codexBin },
   });
   onCleanup(() => sidecar.stop());
 
   const cdp = await launchCdp({ url: sidecar.uiUrl(), width: 1000, height: 820 });
   onCleanup(() => cdp.close());
 
-  // 1. Spawn Modal: Model datalist dynamically updates per agent + Git Worktree checkbox
+  // 1. Spawn Modal: Model datalist dynamically updates per agent + source labels + Git Worktree checkbox
   await cdp.waitForSelector("#runs-list .run-card");
   await cdp.click("#btn-spawn");
   await cdp.waitForSelector("#spawn-modal");
@@ -643,6 +647,11 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   const claudeDatalist = await cdp.evaluate(`({
     listAttr: document.querySelector('#spawn-model')?.getAttribute('list'),
     options: [...document.querySelectorAll('#spawn-model-list option')].map((o) => o.value),
+    optionMeta: [...document.querySelectorAll('#spawn-model-list option')].map((o) => ({
+      value: o.value,
+      label: o.getAttribute('label') || o.textContent.trim(),
+      source: o.dataset.source || '',
+    })),
     hasWorktreeCheckbox: Boolean(document.querySelector('#spawn-worktree')),
     worktreeCheckedInitially: Boolean(document.querySelector('#spawn-worktree')?.checked),
     fullAccessCheckedInitially: Boolean(document.querySelector('#spawn-full-access')?.checked),
@@ -654,6 +663,12 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
     claudeDatalist.options.includes("claude-datalist-model-1"),
     `Expected claude model in datalist: ${JSON.stringify(claudeDatalist.options)}`,
   );
+  const configuredClaudeOpt = claudeDatalist.optionMeta.find((o) => o.value === "claude-datalist-model-1");
+  assert.equal(configuredClaudeOpt?.source, "configured", "Configured model must be tagged source=configured");
+  assert.match(configuredClaudeOpt?.label || "", /\(configured\)/i);
+  const suggestedClaudeOpt = claudeDatalist.optionMeta.find((o) => o.source === "suggested");
+  assert.ok(suggestedClaudeOpt, "Fallback models must be tagged source=suggested");
+  assert.match(suggestedClaudeOpt.label, /\(suggested\)/i);
   assert.equal(claudeDatalist.hasWorktreeCheckbox, true);
   assert.equal(claudeDatalist.worktreeCheckedInitially, false);
   assert.equal(claudeDatalist.fullAccessCheckedInitially, true, "Full Access should default checked in Spawn Modal");
@@ -942,5 +957,675 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   assert.equal(xssVal, undefined, "XSS payload executed in v2.1 UI!");
 
   // 9. Verify zero console/page errors
+  cdp.assertNoRuntimeErrors();
+});
+
+function createVersionedCliStub(dir, name, { version = "2.5.3", ...stubOpts } = {}) {
+  const innerBin = createCliStub(dir, `${name}-inner`, stubOpts);
+  const implPath = path.join(dir, `${name}.ver.mjs`);
+  const wrapperCode = `import { spawnSync } from "node:child_process";
+import process from "node:process";
+const argv = process.argv.slice(2);
+if (argv.includes("--version") || argv.includes("-v")) {
+  console.log(${JSON.stringify(`${name} ${version}`)});
+  process.exit(0);
+}
+const r = spawnSync(${JSON.stringify(innerBin)}, argv, {
+  stdio: "inherit",
+  shell: process.platform === "win32",
+});
+process.exit(r.status ?? 1);
+`;
+  fs.writeFileSync(implPath, wrapperCode, "utf8");
+  if (process.platform === "win32") {
+    const cmdPath = path.join(dir, `${name}.cmd`);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${implPath}" %*\r\n`, "utf8");
+    return cmdPath;
+  }
+  const shPath = path.join(dir, name);
+  fs.writeFileSync(shPath, `#!${process.execPath}\n${wrapperCode}`, { mode: 0o755 });
+  fs.chmodSync(shPath, 0o755);
+  return shPath;
+}
+
+test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Unsync/Sync All, Check CLI/Live Test, DSH profiles, Diagnosis & Steer guard, Re-run & Spawn memory, and 320px/360px zero overflow", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createIsolatedConfigEnv("ext-swarm-v23-cdp-");
+  const onCleanup = withCleanup(t, sb);
+
+  // Seed DSH profiles inside isolated DSH_HOME so capabilities.agents[dsh].profiles populates
+  const dshHomeDir = path.join(sb.home, ".dsh");
+  fs.mkdirSync(path.join(dshHomeDir, "profiles", "work"), { recursive: true });
+  fs.mkdirSync(path.join(dshHomeDir, "profiles", "research"), { recursive: true });
+
+  const claudeBin = createVersionedCliStub(sb.binDir, "claude", { version: "2.1.281", agent: "claude", responseText: "OK" });
+  const codexBin = createVersionedCliStub(sb.binDir, "codex", { version: "0.174.0", agent: "codex", responseText: "OK" });
+  const agyBin = createVersionedCliStub(sb.binDir, "agy", { version: "1.5.26", agent: "claude", responseText: "OK" });
+  const dshBin = createVersionedCliStub(sb.binDir, "dsh", { version: "1.0.9", agent: "claude", responseText: "OK" });
+  const kimiBin = createVersionedCliStub(sb.binDir, "kimi", { version: "2.5.3", agent: "claude", responseText: "OK" });
+  const missingMinimaxBin = path.join(sb.binDir, "nonexistent-mcode.cmd");
+
+  // Seed runs covering all 6 providers, failed diagnosis run, and unreachable-steer active run
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_claude_root",
+    agent: "claude",
+    caller: "antigravity",
+    title: "Claude Root Architecture",
+    status: "done",
+    childRunIds: ["v23_codex_child", "v23_minimax_child"],
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_codex_child",
+    agent: "codex",
+    model: "gpt-5.4",
+    resolvedModel: "gpt-5.4",
+    effort: "xhigh",
+    serviceTier: "fast",
+    contextWindow: "666K",
+    mode: "write+full",
+    caller: "agy",
+    parentRunId: "v23_claude_root",
+    rootRunId: "v23_claude_root",
+    depth: 1,
+    cwd: sb.cwd,
+    title: "Codex API Core",
+    prompt: "Implement the core retry pipeline with clean error handling.",
+    status: "failed",
+    exitCode: 1,
+    lastEvent: "Failed: 429 rate limit exceeded",
+    errorDiagnosis: {
+      category: "quota",
+      summary: "Provider quota, rate limit, or capacity was exceeded.",
+      fix: "Check usage and billing limits, then retry after the limit resets.",
+      loginCommand: null,
+    },
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_agy_run",
+    agent: "agy",
+    caller: "antigravity",
+    title: "AGY CLI Automation",
+    status: "done",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_minimax_child",
+    agent: "minimax",
+    caller: "claude",
+    parentRunId: "v23_claude_root",
+    rootRunId: "v23_claude_root",
+    depth: 1,
+    title: "MiniMax Contract Probe",
+    status: "done",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_dsh_run",
+    agent: "dsh",
+    caller: "codex",
+    title: "DeepSeek Harness Analysis",
+    status: "done",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_kimi_run",
+    agent: "kimi",
+    caller: "antigravity",
+    title: "Kimi Code Review",
+    status: "failed",
+    exitCode: 1,
+    sessionId: "sess-v23-kimi",
+    lastEvent: "401 Unauthorized — login required",
+    errorDiagnosis: {
+      category: "auth",
+      summary: "Provider authentication or access was rejected.",
+      fix: "Run `kimi login` in a terminal (or configure API key in ~/.kimi-code/config.toml)",
+      loginCommand: "kimi login",
+    },
+  });
+  // Active kimi run with NO live steer channel, mcpInjected=false, and unregistered host MCP -> unreachable steer!
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_kimi_active",
+    agent: "kimi",
+    caller: "antigravity",
+    title: "Kimi Unreachable Steer Probe",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    mcpInjected: false,
+    steerChannel: { supported: false, protocol: null },
+    lastEvent: "Inspecting repository...",
+  });
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: {
+      CLAUDE_BIN: claudeBin,
+      CODEX_BIN: codexBin,
+      AGY_BIN: agyBin,
+      MINIMAX_BIN: missingMinimaxBin,
+      DSH_BIN: dshBin,
+      DSH_HOME: dshHomeDir,
+      KIMI_BIN: kimiBin,
+    },
+  });
+  onCleanup(() => sidecar.stop());
+
+  const cdp = await launchCdp({ url: sidecar.uiUrl(), width: 1000, height: 820 });
+  onCleanup(() => cdp.close());
+
+  await cdp.waitForSelector("#provider-strip .provider-pill");
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+
+  // 1. Verify SVG sprite & all 6 brand symbols + gradients + non-zero rendered <use> sizes
+  const iconCheck = await cdp.evaluate(`(() => {
+    const sprite = document.getElementById("sw-icon-sprite");
+    const spriteStyle = sprite ? getComputedStyle(sprite) : null;
+    const symbols = ["claude", "codex", "agy", "antigravity", "minimax", "dsh", "kimi"].map((id) =>
+      Boolean(document.getElementById("sw-ic-" + id)),
+    );
+    const grads = ["sw-grad-agy", "sw-grad-minimax"].map((id) => Boolean(document.getElementById(id)));
+    const stripIcons = ["claude", "codex", "agy", "minimax", "dsh", "kimi"].map((id) => {
+      const svg = document.querySelector('#provider-strip [data-provider-filter="' + id + '"] svg.agent-ico');
+      const use = svg?.querySelector("use");
+      const rect = svg ? svg.getBoundingClientRect() : null;
+      return {
+        id,
+        href: use?.getAttribute("href") || "",
+        w: rect ? Math.round(rect.width) : 0,
+        h: rect ? Math.round(rect.height) : 0,
+      };
+    });
+    const antigravityCaller = document.querySelector('#runs-list [data-run-id="v23_claude_root"] .badge-caller');
+    const agyCaller = document.querySelector('#runs-list [data-run-id="v23_codex_child"] .badge-caller');
+    return {
+      hasSprite: Boolean(sprite),
+      spriteNotDisplayNone: spriteStyle?.display !== "none",
+      symbols,
+      grads,
+      stripIcons,
+      antigravityCallerText: antigravityCaller?.textContent?.trim() || "",
+      antigravityCallerIcon: antigravityCaller?.querySelector("use")?.getAttribute("href") || "",
+      agyCallerText: agyCaller?.textContent?.trim() || "",
+      agyCallerIcon: agyCaller?.querySelector("use")?.getAttribute("href") || "",
+    };
+  })()`);
+
+  assert.equal(iconCheck.hasSprite, true, "SVG sprite #sw-icon-sprite must be injected");
+  assert.equal(iconCheck.spriteNotDisplayNone, true, "SVG sprite must NOT use display:none");
+  assert.deepEqual(iconCheck.symbols, [true, true, true, true, true, true, true], "All 7 brand SVG symbols must exist");
+  assert.deepEqual(iconCheck.grads, [true, true], "Brand linear gradients must exist");
+  for (const item of iconCheck.stripIcons) {
+    assert.equal(item.href, `#sw-ic-${item.id}`, `Provider strip icon href mismatch for ${item.id}`);
+    assert.ok(item.w > 0 && item.h > 0, `Provider strip icon for ${item.id} must have non-zero size (${item.w}x${item.h})`);
+  }
+  assert.equal(iconCheck.antigravityCallerText, "via Antigravity", "Historical antigravity caller must not be relabeled AGY");
+  assert.equal(iconCheck.antigravityCallerIcon, "#sw-ic-antigravity");
+  assert.equal(iconCheck.agyCallerText, "via AGY CLI");
+  assert.equal(iconCheck.agyCallerIcon, "#sw-ic-agy");
+
+  // 1b. Verify Graph SVG renders brand <use> icons and MINIMAX node cleanly with zero NaN
+  await cdp.click("#tabbtn-graph");
+  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 7);
+  const graphCheck = await cdp.evaluate(`(() => {
+    const html = document.querySelector("#graph-svg").outerHTML;
+    const uses = [...document.querySelectorAll("#graph-svg .graph-agent-ico use")].map((u) => u.getAttribute("href"));
+    const minimaxText = document.querySelector('#graph-svg [data-run-id="v23_minimax_child"] .node-agent')?.textContent?.trim();
+    return { hasNaN: /NaN/.test(html), uses, minimaxText };
+  })()`);
+  assert.equal(graphCheck.hasNaN, false, "Graph SVG must not contain NaN");
+  assert.equal(graphCheck.minimaxText, "MINIMAX");
+  for (const id of ["claude", "codex", "agy", "minimax", "dsh", "kimi"]) {
+    assert.ok(graphCheck.uses.includes(`#sw-ic-${id}`), `Graph SVG missing brand icon #sw-ic-${id}`);
+  }
+  await cdp.click("#tabbtn-overview");
+
+  // 2. #provider-strip Filter Mode (Scheme A): clicking a pill filters Overview/Tree/Graph and NEVER disables provider!
+  await cdp.click('[data-testid="provider-strip-codex"]');
+  await cdp.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="provider-strip-codex"]')?.getAttribute("aria-pressed") === "true" &&
+      document.querySelectorAll("#runs-list .run-card").length === 1,
+  );
+  const filterStateOverview = await cdp.evaluate(`({
+    isFilteredCls: document.querySelector('[data-testid="provider-strip-codex"]')?.classList.contains('is-filtered'),
+    visibleIds: [...document.querySelectorAll('#runs-list .run-card')].map((el) => el.dataset.runId),
+    hasFilterBar: Boolean(document.querySelector('[data-testid="provider-strip-filterbar"]')),
+    providersCount: document.querySelector('#providers-count-badge')?.textContent?.trim(),
+  })`);
+  assert.equal(filterStateOverview.isFilteredCls, true);
+  assert.deepEqual(filterStateOverview.visibleIds, ["v23_codex_child"]);
+  assert.equal(filterStateOverview.hasFilterBar, true);
+  assert.equal(filterStateOverview.providersCount, "6", "Clicking #provider-strip MUST NOT globally disable codex");
+
+  const settingsAfterStripClick = await sidecar.fetchJson("/api/settings");
+  assert.equal(settingsAfterStripClick.json?.settings?.enabledAgents?.codex, true, "codex must remain enabled in backend settings");
+
+  // Filter links across Tree tab (keeps lineage parent claude_root + matching codex_child, hides minimax_child & other roots)
+  await cdp.click("#tabbtn-tree");
+  await cdp.waitForSelector('[data-testid="agent-filter-banner"]');
+  const treeFilteredIds = await cdp.evaluate(
+    `[...document.querySelectorAll('#tree-list .tree-card')].map((el) => el.dataset.runId)`,
+  );
+  assert.deepEqual(treeFilteredIds, ["v23_claude_root", "v23_codex_child"]);
+
+  // Filter links across Graph tab (prunes non-matching roots/siblings, marks context ancestor)
+  await cdp.click("#tabbtn-graph");
+  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 2);
+  const graphFiltered = await cdp.evaluate(`({
+    nodeIds: [...document.querySelectorAll('#graph-svg [data-run-id]')].map((el) => el.dataset.runId),
+    rootContext: document.querySelector('#graph-svg [data-run-id="v23_claude_root"]')?.classList.contains('filter-context'),
+    childContext: document.querySelector('#graph-svg [data-run-id="v23_codex_child"]')?.classList.contains('filter-context'),
+  })`);
+  assert.deepEqual(graphFiltered.nodeIds.sort(), ["v23_claude_root", "v23_codex_child"]);
+  assert.equal(graphFiltered.rootContext, true);
+  assert.equal(graphFiltered.childContext, false);
+
+  // Clear filter from banner restores all 7 nodes across Graph & Overview
+  await cdp.click('[data-testid="agent-filter-banner-clear"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 7);
+  await cdp.click("#tabbtn-overview");
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+
+  // Clicking same pill twice toggles filter on then off
+  await cdp.click('[data-testid="provider-strip-kimi"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 2);
+  await cdp.click('[data-testid="provider-strip-kimi"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+
+  // 3. Overview Card Re-run button -> prefills Spawn Modal with normalized mode (write+full -> write) & all source fields
+  await cdp.click('[data-testid="card-rerun-v23_codex_child"]');
+  await cdp.waitForSelector("#spawn-modal");
+  const rerunModalState = await cdp.evaluate(`({
+    titleText: document.querySelector('#spawn-modal-title')?.textContent?.trim(),
+    agent: document.querySelector('#spawn-agent')?.value,
+    mode: document.querySelector('#spawn-mode')?.value,
+    model: document.querySelector('#spawn-model')?.value,
+    effort: document.querySelector('#spawn-effort')?.value,
+    serviceTier: document.querySelector('#spawn-service-tier')?.value,
+    contextWindow: document.querySelector('#spawn-context')?.value,
+    title: document.querySelector('#spawn-title')?.value,
+    prompt: document.querySelector('#spawn-prompt')?.value,
+    fullAccess: Boolean(document.querySelector('#spawn-full-access')?.checked),
+  })`);
+  assert.equal(rerunModalState.titleText, "Re-run Subagent");
+  assert.equal(rerunModalState.agent, "codex");
+  assert.equal(rerunModalState.mode, "write", "Re-run must strip +full suffix from mode");
+  assert.equal(rerunModalState.model, "gpt-5.4");
+  assert.equal(rerunModalState.effort, "xhigh");
+  assert.equal(rerunModalState.serviceTier, "fast");
+  assert.equal(rerunModalState.contextWindow, "666K");
+  assert.equal(rerunModalState.title, "Codex API Core");
+  assert.match(rerunModalState.prompt, /core retry pipeline/);
+  assert.equal(rerunModalState.fullAccess, true);
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 3b. Spawn Modal localStorage memory: submit via + Spawn -> next + Spawn restores agent/model/effort/mode/cwd/serviceTier
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  await cdp.click('[data-testid="spawn-card-codex"]');
+  await cdp.fill("#spawn-model", "gpt-5.3-codex");
+  await cdp.fill("#spawn-effort", "high");
+  await cdp.fill("#spawn-mode", "readonly");
+  await cdp.fill("#spawn-service-tier", "flex");
+  await cdp.fill("#spawn-cwd", sb.cwd);
+  await cdp.fill("#spawn-title", "Remembered Spawn Run");
+  await cdp.fill("#spawn-prompt", "Quick remember check");
+  await cdp.click("#btn-spawn-submit");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
+
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  const rememberedSpawn = await cdp.evaluate(`({
+    agent: document.querySelector('#spawn-agent')?.value,
+    model: document.querySelector('#spawn-model')?.value,
+    effort: document.querySelector('#spawn-effort')?.value,
+    mode: document.querySelector('#spawn-mode')?.value,
+    serviceTier: document.querySelector('#spawn-service-tier')?.value,
+    cwd: document.querySelector('#spawn-cwd')?.value,
+    prompt: document.querySelector('#spawn-prompt')?.value,
+  })`);
+  assert.equal(rememberedSpawn.agent, "codex");
+  assert.equal(rememberedSpawn.model, "gpt-5.3-codex");
+  assert.equal(rememberedSpawn.effort, "high");
+  assert.equal(rememberedSpawn.mode, "readonly");
+  assert.equal(rememberedSpawn.serviceTier, "flex");
+  assert.equal(rememberedSpawn.cwd, sb.cwd);
+  assert.equal(rememberedSpawn.prompt, "", "Prompt should remain fresh on new + Spawn");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 4. Detail View: Failure Diagnosis Card (auth + copy login command) + Detail Re-run button
+  await cdp.click('#runs-list .run-card[data-run-id="v23_kimi_run"]');
+  await cdp.waitForSelector("#detail-diagnosis-card");
+  const diagCheck = await cdp.evaluate(`({
+    cat: document.querySelector('[data-testid="diagnosis-category"]')?.textContent?.trim(),
+    text: document.querySelector('#detail-diagnosis-card')?.textContent?.trim(),
+    hasCopyBtn: Boolean(document.querySelector('[data-testid="diagnosis-copy-login"]')),
+    copyCmd: document.querySelector('[data-testid="diagnosis-copy-login"]')?.dataset?.copy,
+    rerunVisible: !document.querySelector('#btn-rerun')?.classList.contains('hidden'),
+  })`);
+  assert.equal(diagCheck.cat, "Auth Required");
+  assert.match(diagCheck.text || "", /authentication or access was rejected/i);
+  assert.equal(diagCheck.hasCopyBtn, true);
+  assert.equal(diagCheck.copyCmd, "kimi login");
+  assert.equal(diagCheck.rerunVisible, true);
+
+  // Detail Re-run prefills kimi without being polluted by remembered codex Spawn prefs
+  await cdp.click("#btn-rerun");
+  await cdp.waitForSelector("#spawn-modal");
+  const detailRerunAgent = await cdp.evaluate(`document.querySelector('#spawn-agent')?.value`);
+  assert.equal(detailRerunAgent, "kimi");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // 4b. Detail View: Honest Unreachable Steer protection for active kimi run (no live steer, mcpInjected=false, host MCP off)
+  await cdp.click('#runs-list .run-card[data-run-id="v23_kimi_active"]');
+  await cdp.waitForSelector('[data-testid="steer-unreachable-banner"]');
+  const unreachableCheck = await cdp.evaluate(`({
+    bannerText: document.querySelector('[data-testid="steer-unreachable-banner"]')?.textContent?.trim(),
+    reachableAttr: document.querySelector('#followup-form')?.getAttribute('data-steer-reachable'),
+    inputDisabled: Boolean(document.querySelector('#followup-prompt')?.disabled),
+    sendDisabled: Boolean(document.querySelector('#btn-followup-send')?.disabled),
+    interruptHidden: document.querySelector('#steer-interrupt-wrap')?.classList.contains('hidden'),
+    rerunHidden: document.querySelector('#btn-rerun')?.classList.contains('hidden'),
+  })`);
+  assert.match(unreachableCheck.bannerText || "", /No live steer or Harness MCP inbox attached/i);
+  assert.equal(unreachableCheck.reachableAttr, "false");
+  assert.equal(unreachableCheck.inputDisabled, true);
+  assert.equal(unreachableCheck.sendDisabled, true);
+  assert.equal(unreachableCheck.interruptHidden, true);
+  assert.equal(unreachableCheck.rerunHidden, true, "Active run should hide Re-run button");
+
+  // 360px & 320px zero-overflow check on unreachable steer detail view
+  async function assertNoOverflow(label) {
+    const m = await cdp.evaluate(`({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })`);
+    assert.ok(m.sw <= m.cw, `Horizontal overflow in ${label}: scrollWidth=${m.sw} > clientWidth=${m.cw}`);
+  }
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      await assertNoOverflow(`${vw}x${vh}/${theme}/detail-steer-unreachable`);
+    }
+  }
+  await cdp.resize(1000, 820);
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // 5. Providers Modal: role="switch" disable/enable + Undo Toast, Harness MCP On/Off, Unsync MCP, Sync All, Check CLI, DSH Profile datalist, resolvedHomeDir placeholder
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+  const modalInitial = await cdp.evaluate(`({
+    count: document.querySelectorAll('#providers-list .provider-row').length,
+    kimiChecked: document.querySelector('[data-testid="provider-switch-kimi"]')?.getAttribute("aria-checked"),
+    kimiMcpLabel: document.querySelector('[data-testid="provider-row-mcp-kimi"]')?.textContent?.trim(),
+    kimiMcpTitle: document.querySelector('[data-testid="provider-row-mcp-kimi"]')?.getAttribute("title") || "",
+    claudeMcpTitle: document.querySelector('[data-testid="provider-row-mcp-claude"]')?.getAttribute("title") || "",
+    minimaxHasExp: document.querySelector('[data-testid="provider-row-minimax"]')?.textContent?.includes("Experimental"),
+    minimaxNotFound: document.querySelector('[data-testid="provider-row-minimax"]')?.textContent?.includes("Not found"),
+    hasSyncAll: Boolean(document.querySelector('[data-testid="providers-sync-all"]')),
+  })`);
+  assert.equal(modalInitial.count, 6);
+  assert.equal(modalInitial.kimiChecked, "true");
+  assert.equal(modalInitial.kimiMcpLabel, "Harness MCP: Off");
+  assert.match(modalInitial.kimiMcpTitle, /Host-level Harness MCP/i);
+  assert.match(modalInitial.claudeMcpTitle, /auto-injects/i);
+  assert.equal(modalInitial.minimaxHasExp, true);
+  assert.equal(modalInitial.minimaxNotFound, true);
+  assert.equal(modalInitial.hasSyncAll, true);
+
+  // Disable kimi via role="switch" in Providers Modal -> persists + Undo Toast + Spawn hides kimi + disabled strip pill still filters history!
+  await cdp.click('[data-testid="provider-switch-kimi"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-switch-kimi"]')?.getAttribute("aria-checked") === "false",
+  );
+  await cdp.waitForSelector('[data-testid="swarm-toast-undo"]');
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.enabledAgents?.kimi === false ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "kimi disabled persisted in /api/settings" },
+  );
+  const badgeAfterDisable = await cdp.text("#providers-count-badge");
+  assert.equal(badgeAfterDisable?.trim(), "5");
+
+  // Close Providers Modal -> verify disabled kimi pill shows Off and STILL filters historical kimi runs!
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+  const disabledKimiPill = await cdp.evaluate(`({
+    isDisabled: document.querySelector('[data-testid="provider-strip-kimi"]')?.classList.contains('is-disabled'),
+    title: document.querySelector('[data-testid="provider-strip-kimi"]')?.getAttribute('title') || '',
+  })`);
+  assert.equal(disabledKimiPill.isDisabled, true);
+  assert.match(disabledKimiPill.title, /Disabled in AI Providers/i);
+  await cdp.click('[data-testid="provider-strip-kimi"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 2);
+  await cdp.click('[data-testid="provider-strip-clear"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
+
+  // Spawn Modal: kimi hidden, minimax disabled (not installed)
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  const spawnCheck = await cdp.evaluate(`(() => {
+    const opts = [...document.querySelectorAll("#spawn-agent option")].map((o) => ({
+      value: o.value,
+      disabled: o.disabled,
+      text: o.textContent.trim(),
+    }));
+    const cards = [...document.querySelectorAll("#spawn-agent-cards .spawn-agent-card")].map((c) => ({
+      agent: c.dataset.spawnAgent,
+      disabled: c.disabled,
+    }));
+    return { opts, cards };
+  })()`);
+  assert.equal(spawnCheck.opts.some((o) => o.value === "kimi"), false, "Disabled kimi must be hidden in #spawn-agent");
+  const minimaxOpt = spawnCheck.opts.find((o) => o.value === "minimax");
+  assert.ok(minimaxOpt, "Enabled unavailable minimax must appear in #spawn-agent");
+  assert.equal(minimaxOpt.disabled, true, "Unavailable minimax option must be disabled");
+  assert.match(minimaxOpt.text, /\(not installed\)/i);
+  assert.equal(spawnCheck.cards.some((c) => c.agent === "kimi"), false);
+
+  // Switch to agy in Spawn Modal -> hides Codex serviceTier & contextWindow
+  await cdp.click('[data-testid="spawn-card-agy"]');
+  const agySpawnState = await cdp.evaluate(`({
+    selected: document.querySelector("#spawn-agent").value,
+    ctxHidden: document.querySelector('[data-spawn-field="contextWindow"]').classList.contains("hidden"),
+    tierHidden: document.querySelector('[data-spawn-field="serviceTier"]').classList.contains("hidden"),
+    efforts: [...document.querySelectorAll("#spawn-effort option")].map((o) => o.value),
+  })`);
+  assert.equal(agySpawnState.selected, "agy");
+  assert.equal(agySpawnState.ctxHidden, true);
+  assert.equal(agySpawnState.tierHidden, true);
+  assert.ok(agySpawnState.efforts.includes("max"));
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // Detail view for disabled kimi run -> Follow-up disabled, + Child auto-picks first available enabled AI (ignoring remembered codex!)
+  await cdp.click('#runs-list .run-card[data-run-id="v23_kimi_run"]');
+  await cdp.waitForSelector("#view-detail");
+  const disabledDetail = await cdp.evaluate(`({
+    fuDisabled: Boolean(document.querySelector("#btn-followup-send")?.disabled),
+    fuTitle: document.querySelector("#btn-followup-send")?.getAttribute("title") || "",
+    fuHint: document.querySelector("#followup-hint")?.textContent?.trim() || "",
+  })`);
+  assert.equal(disabledDetail.fuDisabled, true, "Follow-up button must be disabled for disabled AI");
+  assert.match(disabledDetail.fuTitle, /disabled/i);
+  assert.match(disabledDetail.fuHint, /disabled/i);
+
+  await cdp.click("#btn-spawn-child");
+  await cdp.waitForSelector("#spawn-modal");
+  const childAgentVal = await cdp.evaluate(`document.querySelector("#spawn-agent").value`);
+  assert.equal(childAgentVal, "claude", "+ Child from disabled kimi run must auto-select first available enabled AI");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // Reload page -> disabled state of kimi persists
+  await cdp.navigate(sidecar.uiUrl());
+  await cdp.waitForSelector("#provider-strip .provider-pill");
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-strip-kimi"]')?.classList.contains("is-disabled"),
+  );
+
+  // Open Providers Modal: re-enable kimi, test Undo Toast on dsh switch, test Sync All, Unsync MCP, Check CLI, DSH Profile datalist, AGY confirm
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+  await cdp.click('[data-testid="provider-switch-kimi"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-switch-kimi"]')?.getAttribute("aria-checked") === "true",
+  );
+
+  // Undo Toast inside Providers Modal: disable dsh -> click Undo -> restored (without rolling back kimi)
+  await cdp.click('[data-testid="provider-switch-dsh"]');
+  await cdp.waitForSelector('[data-testid="swarm-toast-undo"][data-undo-agent="dsh"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-switch-dsh"]')?.getAttribute("aria-checked") === "false",
+  );
+  await cdp.click('[data-testid="swarm-toast-undo"][data-undo-agent="dsh"]');
+  await cdp.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="provider-switch-dsh"]')?.getAttribute("aria-checked") === "true" &&
+      document.querySelector('[data-testid="provider-switch-kimi"]')?.getAttribute("aria-checked") === "true",
+  );
+
+  // Expand DSH -> verify Profile datalist (#dsh-profiles-list) & resolvedHomeDir placeholder
+  await cdp.click('[data-testid="provider-expand-dsh"]');
+  await cdp.waitForSelector('[data-testid="provider-config-dsh"]');
+  const dshDrawer = await cdp.evaluate(`({
+    profileListAttr: document.querySelector('[data-testid="provider-config-dsh"] input[name="profile"]')?.getAttribute("list"),
+    profiles: [...document.querySelectorAll('#dsh-profiles-list option')].map((o) => o.value).sort(),
+    homePlaceholder: document.querySelector('[data-testid="provider-config-dsh"] input[name="homeDir"]')?.getAttribute("placeholder") || "",
+  })`);
+  assert.equal(dshDrawer.profileListAttr, "dsh-profiles-list");
+  assert.deepEqual(dshDrawer.profiles, ["research", "work"]);
+  assert.ok(dshDrawer.homePlaceholder.includes(".dsh"), `Expected resolvedHomeDir placeholder, got: ${dshDrawer.homePlaceholder}`);
+
+  // Expand Kimi -> Check CLI (detects v2.5.3 + displays version badge & green result strip) + Sync MCP -> Harness MCP: On -> Unsync MCP -> Harness MCP: Off
+  await cdp.click('[data-testid="provider-expand-kimi"]');
+  await cdp.waitForSelector('[data-testid="provider-config-kimi"]');
+  await cdp.click('[data-testid="provider-check-cli-kimi"]');
+  await cdp.waitForSelector('[data-testid="provider-test-result-kimi"]');
+  const kimiCheckRes = await cdp.evaluate(`({
+    isOk: document.querySelector('[data-testid="provider-test-result-kimi"]')?.classList.contains('is-ok'),
+    resultText: document.querySelector('[data-testid="provider-test-result-kimi"]')?.textContent?.trim(),
+    versionBadge: document.querySelector('[data-testid="provider-version-kimi"]')?.textContent?.trim(),
+  })`);
+  assert.equal(kimiCheckRes.isOk, true, `Expected Check CLI to pass: ${kimiCheckRes.resultText}`);
+  assert.equal(kimiCheckRes.versionBadge, "v2.5.3");
+  assert.match(kimiCheckRes.resultText || "", /v2\.5\.3/);
+
+  // Live Test on claude -> isolated probe succeeds without polluting Overview runs list!
+  const runsCountBeforeLiveTest = await cdp.evaluate(`document.querySelectorAll('#runs-list .run-card').length`);
+  await cdp.click('[data-testid="provider-expand-claude"]');
+  await cdp.waitForSelector('[data-testid="provider-live-test-claude"]');
+  await cdp.click('[data-testid="provider-live-test-claude"]');
+  await cdp.waitForSelector('[data-testid="provider-test-result-claude"]');
+  const claudeLiveRes = await cdp.evaluate(`({
+    isOk: document.querySelector('[data-testid="provider-test-result-claude"]')?.classList.contains('is-ok'),
+    text: document.querySelector('[data-testid="provider-test-result-claude"]')?.textContent?.trim(),
+    runsAfter: document.querySelectorAll('#runs-list .run-card').length,
+  })`);
+  assert.equal(claudeLiveRes.isOk, true, `Expected Live Test to succeed: ${claudeLiveRes.text}`);
+  assert.match(claudeLiveRes.text || "", /Live Test OK/i);
+  assert.equal(claudeLiveRes.runsAfter, runsCountBeforeLiveTest, "Live Test must NOT pollute Overview runs list");
+  await cdp.click('[data-testid="provider-expand-claude"]');
+
+  // Expand missing MiniMax -> Check CLI shows failure diagnosis card cleanly
+  await cdp.click('[data-testid="provider-expand-minimax"]');
+  await cdp.waitForSelector('[data-testid="provider-config-minimax"]');
+  await cdp.click('[data-testid="provider-check-cli-minimax"]');
+  await cdp.waitForSelector('[data-testid="provider-test-result-minimax"]');
+  const minimaxCheckRes = await cdp.evaluate(`({
+    isErr: document.querySelector('[data-testid="provider-test-result-minimax"]')?.classList.contains('is-err'),
+    text: document.querySelector('[data-testid="provider-test-result-minimax"]')?.textContent?.trim(),
+  })`);
+  assert.equal(minimaxCheckRes.isErr, true);
+  assert.match(minimaxCheckRes.text || "", /CLI Missing/i);
+
+  // Sync All button -> syncs active installed providers (skips agy & missing minimax) and shows summary toast
+  await cdp.click('[data-testid="providers-sync-all"]');
+  await cdp.waitForFunction(
+    () =>
+      document.querySelector('[data-testid="provider-row-mcp-kimi"]')?.textContent?.trim() === "Harness MCP: On" &&
+      document.querySelector('[data-testid="provider-row-mcp-agy"]')?.textContent?.trim() === "Harness MCP: Off",
+  );
+  const syncAllToast = await cdp.text('[data-testid="ext-swarm-undo-toast"]');
+  assert.match(syncAllToast || "", /Sync All:.*synced.*skipped/i);
+
+  // Unsync MCP on kimi -> removes registration back to Harness MCP: Off
+  await cdp.waitForSelector('[data-testid="provider-unsync-mcp-kimi"]');
+  await cdp.click('[data-testid="provider-unsync-mcp-kimi"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-row-mcp-kimi"]')?.textContent?.trim() === "Harness MCP: Off",
+  );
+
+  // Expand AGY -> verify Sync MCP triggers inline confirm, Confirm Sync sets Harness MCP: On, then Unsync MCP also triggers inline confirm!
+  await cdp.click('[data-testid="provider-expand-agy"]');
+  await cdp.waitForSelector('[data-testid="provider-config-agy"]');
+  await cdp.click('[data-testid="provider-sync-mcp-agy"]');
+  await cdp.waitForSelector('[data-testid="agy-mcp-confirm"][data-confirm-mode="sync"]');
+  await cdp.click('[data-testid="agy-mcp-confirm-btn"]');
+  await cdp.waitForFunction(
+    () => document.querySelector('[data-testid="provider-row-mcp-agy"]')?.textContent?.trim() === "Harness MCP: On",
+  );
+  await cdp.waitForSelector('[data-testid="provider-unsync-mcp-agy"]');
+  await cdp.click('[data-testid="provider-unsync-mcp-agy"]');
+  await cdp.waitForSelector('[data-testid="agy-mcp-confirm"][data-confirm-mode="unsync"]');
+
+  // 6. Strict zero horizontal overflow across 360x720 and 320x640 in both Dark & Light themes
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#14161a"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+
+      // Providers Modal open (with Kimi Check CLI result, DSH profiles, MiniMax error, AGY unsync confirm expanded!)
+      await assertNoOverflow(`${vw}x${vh}/${theme}/providers-modal-open`);
+
+      // Close Providers Modal -> check Overview with Provider Strip + active filter + failed Re-run card
+      await cdp.click("#btn-providers-close");
+      await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+      await cdp.click('[data-testid="provider-strip-codex"]');
+      await cdp.waitForSelector('[data-testid="provider-strip-filterbar"]');
+      await assertNoOverflow(`${vw}x${vh}/${theme}/overview-with-provider-filter`);
+      await cdp.click('[data-testid="provider-strip-clear"]');
+
+      // Spawn Modal open
+      await cdp.click("#btn-spawn");
+      await cdp.waitForSelector("#spawn-modal");
+      await assertNoOverflow(`${vw}x${vh}/${theme}/spawn-modal-open`);
+      await cdp.click("#btn-spawn-close");
+      await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+      // Detail view with Failure Diagnosis Card + Re-run
+      await cdp.click('#runs-list .run-card[data-run-id="v23_kimi_run"]');
+      await cdp.waitForSelector("#detail-diagnosis-card");
+      await assertNoOverflow(`${vw}x${vh}/${theme}/detail-diagnosis-card`);
+      await cdp.click("#btn-back");
+      await cdp.waitForSelector("#view-board");
+
+      // Re-open Providers Modal for next theme/size iteration
+      await cdp.click("#btn-providers");
+      await cdp.waitForSelector("#providers-modal");
+    }
+  }
+
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
   cdp.assertNoRuntimeErrors();
 });

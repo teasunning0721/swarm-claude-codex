@@ -68,6 +68,10 @@ function createTempSandbox(prefix = "ext-swarm-m3-") {
   };
   delete env.CLAUDE_BIN;
   delete env.CODEX_BIN;
+  // An isolated board must not inherit the invoking agent's run or conversation.
+  for (const key of ["EXTERNAL_SWARM_PARENT_RUN_ID", "EXTERNAL_SWARM_ROOT_RUN_ID",
+    "EXTERNAL_SWARM_CONVERSATION_ID", "EXTERNAL_SWARM_CALLER", "ANTIGRAVITY_CONVERSATION_ID",
+    "AGY_DELEGATION_DEPTH"]) delete env[key];
 
   function cleanup() {
     try {
@@ -370,6 +374,132 @@ async function startIsolatedSidecar({
   return { port, token, baseUrl, uiUrl: `${baseUrl}/?token=${encodeURIComponent(token)}`, fetchJson, stop };
 }
 
+test("provider backend syncs and unsyncs MCP with safe defaults and invalidates cached status", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const absent = path.join(sb.binDir, "absent.mjs");
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir, baseEnv: sb.env,
+    extraEnv: {
+      EXTERNAL_SWARM_ENABLED_AGENTS: "claude,agy,dsh",
+      CLAUDE_BIN: process.execPath, AGY_BIN: process.execPath, DSH_BIN: absent,
+      ANTIGRAVITY_CONFIG_DIR: path.join(sb.env.HOME, "antigravity"),
+      CLAUDE_CONFIG_PATH: path.join(sb.env.HOME, "claude.json"),
+    },
+  });
+  onCleanup(() => sidecar.stop());
+  const post = (route, body = {}) => sidecar.fetchJson("/api/providers/" + route,
+    { method: "POST", body: JSON.stringify(body) });
+  const read = async (id) => (await sidecar.fetchJson("/api/capabilities")).json.agents.find((agent) => agent.id === id).mcp;
+  assert.equal((await read("claude")).registered, false);
+  assert.equal((await post("sync-all-mcp", { includeAgy: "true" })).status, 400);
+  assert.equal((await post("claude/unsync-mcp", { dryRun: 1 })).status, 400);
+  assert.equal((await post("unknown/unsync-mcp")).status, 400);
+  const dryBatch = await post("sync-all-mcp", { dryRun: true });
+  assert.equal(dryBatch.status, 200);
+  assert.equal(dryBatch.json.results[0].changed, true);
+  assert.equal((await read("claude")).registered, false);
+  const batch = await post("sync-all-mcp");
+  assert.equal(batch.status, 200);
+  assert.deepEqual(
+    [batch.json.ok, batch.json.syncedCount, batch.json.skippedCount, batch.json.failedCount], [true, 1, 5, 0],
+  );
+  assert.deepEqual(batch.json.results.map((row) => [row.id, row.reason ?? "synced"]), [
+    ["claude", "synced"], ["codex", "disabled"], ["agy", "requires_confirm"],
+    ["minimax", "disabled"], ["dsh", "not_installed"], ["kimi", "disabled"],
+  ]);
+  assert.equal((await read("claude")).registered, true);
+  assert.equal((await post("claude/unsync-mcp", { dryRun: true })).json.changed, true);
+  assert.equal((await read("claude")).registered, true);
+  assert.equal((await post("claude/unsync-mcp")).status, 200);
+  assert.equal((await read("claude")).registered, false);
+  assert.equal((await post("sync-all-mcp", { includeAgy: true })).json.syncedCount, 2);
+  assert.equal((await read("agy")).registered, true);
+  const guard = await post("agy/unsync-mcp");
+  assert.equal(guard.status, 409);
+  assert.equal(guard.json.requiresConfirm, true);
+  assert.equal(guard.json.code, "CONFIRM_REQUIRED");
+  assert.equal(guard.json.command, "agy mcp remove external_swarm");
+  assert.match(guard.json.error, /Confirm removal/);
+  assert.equal((await post("agy/unsync-mcp", { dryRun: true })).json.changed, true);
+  assert.equal((await read("agy")).registered, true);
+  assert.equal((await post("agy/unsync-mcp", { confirm: true })).json.changed, true);
+  assert.equal((await read("agy")).registered, false);
+});
+
+test("provider probes update cached versions and AGY refresh never blocks capabilities", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const kimi = path.join(sb.binDir, "kimi.mjs");
+  const agy = path.join(sb.binDir, "agy.mjs");
+  const release = path.join(sb.root, "release-models");
+  const called = path.join(sb.root, "models-called");
+  const versionCalls = path.join(sb.root, "version-called");
+  fs.writeFileSync(kimi, `
+    import fs from "node:fs";
+    if (process.argv.includes("--version")) {
+      fs.appendFileSync(${JSON.stringify(versionCalls)}, "1");
+      console.log("kimi v4.5.6");
+    } else console.log('{"role":"assistant","content":"OK"}');
+  `);
+  fs.writeFileSync(agy, `
+    import fs from "node:fs";
+    if (process.argv[2] !== "models") process.exit(1);
+    fs.appendFileSync(${JSON.stringify(called)}, "1");
+    for (let i = 0; i < 80 && !fs.existsSync(${JSON.stringify(release)}); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!fs.existsSync(${JSON.stringify(release)})) process.exit(1);
+    console.log("local/agy-model\\tAgy Model");
+  `);
+  if (process.platform !== "win32") for (const bin of [agy, kimi]) fs.chmodSync(bin, 0o755);
+  const dshHome = path.join(sb.env.HOME, "dsh");
+  fs.mkdirSync(path.join(dshHome, "profiles", "demo"), { recursive: true });
+  const sidecar = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir, baseEnv: sb.env,
+    extraEnv: { KIMI_BIN: kimi, AGY_BIN: agy, DSH_HOME: dshHome, EXTERNAL_SWARM_ENABLED_AGENTS: "claude" },
+  });
+  onCleanup(() => sidecar.stop());
+  const capabilities = async (query = "") => (await sidecar.fetchJson("/api/capabilities" + query)).json.agents;
+  const initial = await capabilities();
+  for (const agent of initial) {
+    assert.deepEqual(agent.modelMeta.map(({ id }) => id), agent.models);
+    assert.equal(typeof agent.resolvedHomeDir, "string");
+    assert.equal(typeof agent.loginHint, "string");
+    assert.equal(agent.version, null);
+    assert.deepEqual(agent.profiles, agent.id === "dsh" ? ["demo"] : []);
+  }
+  assert.equal(fs.existsSync(called), false);
+  assert.equal(fs.existsSync(versionCalls), false);
+  const probe = (id, body) => sidecar.fetchJson("/api/providers/" + id + "/test",
+    { method: "POST", body: JSON.stringify(body) });
+  assert.equal((await probe("fake-provider", {})).status, 400);
+  assert.equal((await probe("kimi", { mode: null })).status, 400);
+  assert.equal((await probe("kimi", { mode: "invalid" })).status, 400);
+  assert.equal((await probe("kimi", {})).json.version, "4.5.6");
+  assert.equal((await capabilities()).find(({ id }) => id === "kimi").version, "4.5.6");
+  assert.equal(fs.readFileSync(versionCalls, "utf8"), "1");
+  const runsBefore = (await sidecar.fetchJson("/api/runs")).json.runs;
+  const live = await probe("kimi", { mode: "live" });
+  assert.equal(live.status, 200);
+  assert.equal(live.json.ok, true, live.json.error);
+  assert.equal(live.json.output, "OK");
+  assert.deepEqual((await sidecar.fetchJson("/api/runs")).json.runs, runsBefore);
+  const refreshing = await capabilities("?refresh=1");
+  assert.equal(refreshing.find(({ id }) => id === "agy").models.includes("local/agy-model"), false);
+  fs.writeFileSync(release, "");
+  for (let i = 0; i < 60; i += 1) {
+    const { modelMeta } = (await capabilities()).find(({ id }) => id === "agy");
+    if (modelMeta.some(({ id }) => id === "local/agy-model")) {
+      assert.ok(modelMeta.some(({ id, source }) => id === "local/agy-model" && source === "configured"));
+      assert.equal(fs.readFileSync(called, "utf8"), "1");
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.fail("Async AGY results did not invalidate capabilities after refresh.");
+});
+
 test("Static assets, preload, auth, capabilities, and error handling (400/401/404/409/413)", async (t) => {
   const sb = createTempSandbox();
   const onCleanup = withSandboxCleanup(t, sb);
@@ -440,7 +570,7 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
     404,
   );
 
-  // 409 follow-up on active run & 400 on missing sessionId
+  // 409 follow-up on active run & 409 NO_SESSION on missing sessionId
   seedRun(sb.runsDir, { runId: "active_run_01", status: "running", pid: process.pid });
   seedRun(sb.runsDir, { runId: "nosess_run_01", status: "done", sessionId: "" });
   const conflict = await sidecar.fetchJson("/api/runs/active_run_01/followup", {
@@ -453,7 +583,8 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
     method: "POST",
     body: JSON.stringify({ prompt: "hi" }),
   });
-  assert.equal(noSess.status, 400);
+  assert.equal(noSess.status, 409);
+  assert.equal(noSess.json?.code, "NO_SESSION");
 
   // Server still healthy
   assert.equal((await sidecar.fetchJson("/api/runs")).status, 200);

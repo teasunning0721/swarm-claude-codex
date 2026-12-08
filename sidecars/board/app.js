@@ -4,12 +4,21 @@
   const ACTIVE_STATUSES = new Set(["running", "starting"]);
   const STOPPED_STATUSES = new Set(["timeout", "killed", "interrupted"]);
   const VALID_TABS = new Set(["overview", "tree", "graph", "raw"]);
+  const PROVIDER_ORDER = window.SwarmIcons?.PROVIDER_ORDER || [
+    "claude",
+    "codex",
+    "agy",
+    "minimax",
+    "dsh",
+    "kimi",
+  ];
   const POLL_ACTIVE_MS = 700;
   const POLL_IDLE_MS = 1500;
   const POLL_STALE_MS = 6000;
   const MAX_DETAIL_EVENTS = 1500;
   const SHIMMER_CYCLE_MS = 1900;
   const HOT_RELOAD_STORAGE_KEY = "external_swarm_hot_reload_v1";
+  const LAST_SPAWN_STORAGE_KEY = "external_swarm_last_spawn_v1";
   const COLLAPSIBLE_WARN_LABELS = new Set(["CMD✓", "CMD▶", "CMD✕", "T-ERR", "M-ERR"]);
   const TOOL_RESULT_LABELS = new Set(["T-OK", "T-ERR", "M-OK", "M-ERR"]);
 
@@ -51,6 +60,7 @@
     runsDir: "",
     summary: { running: 0, done: 0, stopped: 0, failed: 0, needsInput: 0, total: 0 },
     statusFilter: "all", // "all" | "running" | "done" | "stopped" | "failed"
+    agentFilter: "all", // "all" | "claude" | "codex" | "agy" | "minimax" | "dsh" | "kimi"
     search: "",
     collapsedNodes: new Set(),
     selectedRunId: null,
@@ -77,6 +87,11 @@
     lastSig: "",
     lastOk: 0,
     capabilities: null,
+    agents: [],
+    agentMap: new Map(),
+    providerSettingsSig: "",
+    capabilitiesReqSeq: 0,
+    capabilitiesInFlight: false,
     settings: {
       autoTimeoutEnabled: true,
       defaultTimeoutSec: 3600,
@@ -87,10 +102,27 @@
       defaultFullAccess: true,
       claudeChromeEnabled: true,
       enableOfficialPlugins: true,
+      enabledAgents: {},
+      enabledAgentsSource: {},
+      agentOverrides: {},
       envOverrides: { autoTimeout: null, defaultTimeoutSec: null },
     },
     workspaceUris: [],
     spawnModalOpen: false,
+    spawnModalOrigin: "spawn", // "spawn" | "child" | "rerun"
+    providersModalOpen: false,
+    expandedProviderConfigs: new Set(),
+    pendingAgyMcpAction: null, // null | "sync" | "unsync"
+    syncAllBusy: false,
+    busyProviders: new Set(),
+    providerTestPending: new Map(), // agentId -> "version" | "live"
+    providerTestResults: new Map(), // agentId -> result object
+    providerVersions: new Map(), // agentId -> version string
+    providerOverrideErrors: new Map(),
+    settingsClientSeq: 0,
+    latestAgentSeq: new Map(),
+    inFlightAgentToggles: new Set(),
+    undoToastState: null,
     exportModalOpen: false,
     exportMarkdownText: "",
     exportRunId: "",
@@ -161,17 +193,32 @@
     const ac = typeof AbortController !== "undefined" && !options.signal ? new AbortController() : null;
     if (ac) activeControllers.add(ac);
     try {
-      const res = await fetcher(url, ac ? { ...options, signal: ac.signal } : options);
+      const reqOptions = { ...options };
+      if (reqOptions.body !== undefined && reqOptions.body !== null) {
+        const headers = new Headers(reqOptions.headers || {});
+        if (!headers.has("Content-Type")) {
+          headers.set("Content-Type", "application/json");
+        }
+        reqOptions.headers = headers;
+      }
+      if (ac) reqOptions.signal = ac.signal;
+      const res = await fetcher(url, reqOptions);
       if (!res.ok) {
         let msg = `${res.status}`;
+        let code = "";
+        let fix = "";
         try {
           const body = await res.json();
           if (body?.error || body?.reason) msg = body.error || body.reason;
+          if (body?.code) code = String(body.code);
+          if (body?.fix) fix = String(body.fix);
         } catch {
           // ignore
         }
         const err = new Error(msg);
         err.status = res.status;
+        if (code) err.code = code;
+        if (fix) err.fix = fix;
         throw err;
       }
       return res.json();
@@ -353,6 +400,118 @@
     return costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(3)}`;
   }
 
+  function fmtVersionBadge(ver) {
+    const raw = String(ver || "").trim();
+    if (!raw) return "";
+    return /^v/i.test(raw) ? raw : `v${raw}`;
+  }
+
+  function fmtTestElapsed(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n < 1000) return `${Math.round(n)}ms`;
+    return `${(n / 1000).toFixed(1)}s`;
+  }
+
+  const DIAGNOSIS_CATEGORY_META = {
+    auth: { label: "Auth Required", tone: "warn" },
+    quota: { label: "Quota / Limit", tone: "warn" },
+    timeout: { label: "Timed Out", tone: "warn" },
+    model: { label: "Model Error", tone: "err" },
+    network: { label: "Network Error", tone: "err" },
+    binary: { label: "CLI Missing", tone: "err" },
+    unknown: { label: "Failure", tone: "err" },
+  };
+
+  function escWithInlineCode(text) {
+    return esc(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  function diagnosisCategoryMeta(category) {
+    const key = String(category || "unknown").trim().toLowerCase();
+    return DIAGNOSIS_CATEGORY_META[key] || DIAGNOSIS_CATEGORY_META.unknown;
+  }
+
+  function normalizeSpawnMode(rawMode) {
+    const raw = String(rawMode || "").trim().toLowerCase();
+    const hasFull = raw.endsWith("+full");
+    const base = hasFull ? raw.slice(0, -5) : raw;
+    const mode = ["readonly", "write", "review"].includes(base) ? base : "readonly";
+    return { mode, hasFull };
+  }
+
+  function loadLastSpawnPrefs() {
+    try {
+      const raw = localStorage.getItem(LAST_SPAWN_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveLastSpawnPrefs(prefs) {
+    try {
+      localStorage.setItem(LAST_SPAWN_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // Sandboxed iframe or restricted storage — safe fallback
+    }
+  }
+
+  function getProviderMcpPresentation(agent) {
+    const mcp = agent?.mcp || {};
+    const label = mcp.stale
+      ? "Harness MCP: Stale"
+      : mcp.registered
+        ? "Harness MCP: On"
+        : "Harness MCP: Off";
+    const cls = mcp.stale ? "warn" : mcp.registered ? "ok" : "";
+    const statusWord = mcp.stale ? "Stale" : mcp.registered ? "On" : "Off";
+    const perRun = Boolean(agent?.capabilities?.supportsPerRunMcp);
+    const name = agent?.label || agent?.id || "Provider";
+    const tooltip = perRun
+      ? `Single-run dispatch auto-injects External Swarm MCP for ${name}.\nGlobal Harness MCP (${statusWord}) enables host-level mutual calls & inbox outside delegated runs.`
+      : `Host-level Harness MCP (${statusWord}): required for cross-harness mutual calls & run inbox.\n${name} relies on global config registration rather than per-run MCP injection.`;
+    const desc = perRun
+      ? "Auto-injected on delegated runs · Sync global config for standalone host mutual calls & inbox."
+      : "Global host registration · Required for cross-harness mutual calls & run inbox.";
+    const showSync = !mcp.registered || Boolean(mcp.stale);
+    const showUnsync = Boolean(mcp.registered) || Boolean(mcp.stale);
+    return { label, cls, tooltip, desc, showSync, showUnsync, perRun };
+  }
+
+  function buildModelDatalistOptionsHtml(agentObj, fallbackModels = []) {
+    const meta =
+      Array.isArray(agentObj?.modelMeta) && agentObj.modelMeta.length > 0
+        ? agentObj.modelMeta
+        : (Array.isArray(agentObj?.models) ? agentObj.models : fallbackModels).map((id) => ({
+            id,
+            source: "",
+          }));
+    return meta
+      .map((item) => {
+        const id = typeof item === "string" ? item : String(item?.id || "").trim();
+        const source = typeof item === "string" ? "" : String(item?.source || "").trim();
+        if (!id) return "";
+        if (source) {
+          const optLabel = `${id} (${source})`;
+          return `<option value="${esc(id)}" label="${esc(optLabel)}" data-source="${esc(source)}">${esc(optLabel)}</option>`;
+        }
+        return `<option value="${esc(id)}"></option>`;
+      })
+      .join("");
+  }
+
+  function isRunSteerUnreachable(run) {
+    if (!run || !ACTIVE_STATUSES.has(run.status)) return false;
+    if (run.steerChannel?.supported) return false;
+    if (run.mcpInjected) return false;
+    const provider = getAgentCapability(run.agent);
+    if (provider?.mcp?.registered && !provider?.mcp?.stale) return false;
+    return true;
+  }
+
   function statusCategory(status) {
     if (ACTIVE_STATUSES.has(status)) return "running";
     if (status === "done") return "done";
@@ -373,14 +532,89 @@
     return map[status] || status || "Unknown";
   }
 
+  function normalizeAgentKey(raw) {
+    if (window.SwarmIcons?.normalizeAgentKey) {
+      return window.SwarmIcons.normalizeAgentKey(raw);
+    }
+    return String(raw || "").trim().toLowerCase();
+  }
+
+  function getAgentCapability(agent) {
+    const key = normalizeAgentKey(agent);
+    return key ? state.agentMap.get(key) || null : null;
+  }
+
+  function isAgentDisabled(agent) {
+    const cap = getAgentCapability(agent);
+    return Boolean(cap && cap.enabled === false);
+  }
+
+  function agentIconHtml(agent, size = 14, opts) {
+    if (window.SwarmIcons?.renderAgentIcon) {
+      return window.SwarmIcons.renderAgentIcon(agent, size, opts);
+    }
+    return "";
+  }
+
+  function agentShortLabel(agent) {
+    const cap = getAgentCapability(agent);
+    if (cap?.shortLabel) return cap.shortLabel;
+    if (window.SwarmIcons?.getAgentMeta) {
+      return window.SwarmIcons.getAgentMeta(agent).shortLabel;
+    }
+    return String(agent || "CLI").toUpperCase();
+  }
+
+  function agentDisplayLabel(agent) {
+    const cap = getAgentCapability(agent);
+    if (cap?.label) return cap.label;
+    if (window.SwarmIcons?.getAgentMeta) {
+      return window.SwarmIcons.getAgentMeta(agent).label;
+    }
+    return String(agent || "CLI");
+  }
+
+  function agentBadgeHtml(agent, { text = "", size = 12 } = {}) {
+    const key = normalizeAgentKey(agent) || "cli";
+    const shown = text || agentShortLabel(agent);
+    return `<span class="badge badge-agent ${esc(key)}" data-agent="${esc(key)}">${agentIconHtml(agent, size)}<span class="badge-text">${esc(shown)}</span></span>`;
+  }
+
+  function callerDisplay(caller) {
+    if (window.SwarmIcons?.normalizeCallerDisplay) {
+      return window.SwarmIcons.normalizeCallerDisplay(caller);
+    }
+    const raw = String(caller || "cli").trim();
+    return { key: raw.toLowerCase() || "cli", label: raw || "CLI", iconId: null };
+  }
+
   function callerLabel(caller) {
-    const c = String(caller || "cli").trim().toLowerCase();
-    if (c === "antigravity") return "Antigravity";
-    if (c === "claude") return "Claude";
-    if (c === "codex") return "Codex";
-    if (c === "panel") return "Panel";
-    if (c === "mcp") return "MCP";
-    return caller || "CLI";
+    return callerDisplay(caller).label;
+  }
+
+  function callerBadgeHtml(caller) {
+    if (!caller) return "";
+    const info = callerDisplay(caller);
+    const iconHtml = info.iconId ? agentIconHtml(info.key, 11) : "";
+    return `<span class="badge badge-caller" data-caller="${esc(info.key)}" title="Called via ${esc(info.label)}">${iconHtml}<span class="badge-text">via ${esc(info.label)}</span></span>`;
+  }
+
+  function computeProviderSettingsSig(settings) {
+    if (!settings || typeof settings !== "object") return "";
+    const enabled = settings.enabledAgents || {};
+    const source = settings.enabledAgentsSource || {};
+    const overrides = settings.agentOverrides || {};
+    return JSON.stringify(
+      PROVIDER_ORDER.map((id) => [
+        id,
+        enabled[id] ?? null,
+        source[id] ?? null,
+        overrides[id]?.bin ?? "",
+        overrides[id]?.homeDir ?? "",
+        overrides[id]?.profile ?? "",
+        overrides[id]?.defaultModel ?? "",
+      ]),
+    );
   }
 
   function modelBadgeText(run) {
@@ -561,12 +795,57 @@
   // Toast & Clipboard (with sandboxed iframe textarea fallback)
   // -------------------------------------------------------------------------
   let toastTimer = null;
+  function hideUndoToast() {
+    if (state.undoToastState?.timer) {
+      clearTimeout(state.undoToastState.timer);
+    }
+    state.undoToastState = null;
+    const el = $("swarm-toast");
+    if (el) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+    }
+  }
+
   function toast(message) {
+    hideUndoToast();
     const el = $("toast");
+    if (!el) return;
     el.textContent = message;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  }
+
+  function showSwarmToast(message, { actionLabel = "", agentId = "", prevEnabled = null, durationMs = 3600 } = {}) {
+    clearTimeout(toastTimer);
+    $("toast")?.classList.add("hidden");
+    hideUndoToast();
+    const el = $("swarm-toast");
+    if (!el) {
+      toast(message);
+      return;
+    }
+    const actionHtml = actionLabel
+      ? `<button type="button" class="swarm-toast-undo" data-testid="swarm-toast-undo" data-undo-agent="${esc(agentId)}">${esc(actionLabel)}</button>`
+      : "";
+    el.innerHTML = `<span class="swarm-toast-msg">${esc(message)}</span>${actionHtml}`;
+    el.classList.remove("hidden");
+    const timer = setTimeout(() => {
+      hideUndoToast();
+    }, durationMs);
+    state.undoToastState = actionLabel
+      ? { agentId, prevEnabled, timer }
+      : { agentId: "", prevEnabled: null, timer };
+  }
+
+  function showUndoToast({ message, agentId, prevEnabled }) {
+    showSwarmToast(message, {
+      actionLabel: "Undo",
+      agentId,
+      prevEnabled,
+      durationMs: 4000,
+    });
   }
 
   async function copyText(text, label = "Copied", { silent = false } = {}) {
@@ -639,6 +918,7 @@
       stopReplayPlayback();
     }
 
+    renderAgentFilterBanner();
     renderActiveBoardTab({ force: true });
   }
 
@@ -663,6 +943,8 @@
     $("btn-toggle-all-tools")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
+    $("detail-diagnosis-card")?.classList.add("hidden");
+    $("steer-unreachable-banner")?.classList.add("hidden");
     closeExportModal();
     $("view-detail").classList.add("hidden");
     $("view-board").classList.remove("hidden");
@@ -692,6 +974,8 @@
     $("btn-toggle-all-tools")?.classList.add("hidden");
     $("timeline-empty")?.classList.add("hidden");
     $("timeline-cap-banner")?.classList.add("hidden");
+    $("detail-diagnosis-card")?.classList.add("hidden");
+    $("steer-unreachable-banner")?.classList.add("hidden");
     $("prompt-section").open = false;
     if ($("detail-changed-files")) $("detail-changed-files").open = false;
     $("followup-prompt").value = "";
@@ -728,7 +1012,62 @@
   // -------------------------------------------------------------------------
   // Filtering helpers
   // -------------------------------------------------------------------------
+  function setAgentFilter(nextAgent) {
+    const normalized = nextAgent && nextAgent !== "all" ? normalizeAgentKey(nextAgent) : "all";
+    const resolved =
+      normalized && normalized !== "all" && state.agentFilter === normalized
+        ? "all"
+        : normalized || "all";
+    if (state.agentFilter === resolved) return;
+    state.agentFilter = resolved;
+    state.boardKey = "";
+    state.treeKey = "";
+    renderProviderStrip();
+    renderAgentFilterBanner();
+    renderActiveBoardTab({ force: true });
+  }
+
+  function clearAllBoardFilters() {
+    state.agentFilter = "all";
+    state.statusFilter = "all";
+    state.search = "";
+    const searchEl = $("board-search");
+    if (searchEl) searchEl.value = "";
+    state.boardKey = "";
+    state.treeKey = "";
+    renderProviderStrip();
+    renderAgentFilterBanner();
+    renderActiveBoardTab({ force: true });
+  }
+
+  function renderAgentFilterBanner() {
+    const banner = $("agent-filter-banner");
+    if (!banner) return;
+    const show =
+      state.agentFilter !== "all" &&
+      (state.activeTab === "tree" || state.activeTab === "graph");
+    banner.classList.toggle("hidden", !show);
+    if (!show) {
+      banner.innerHTML = "";
+      delete banner.dataset.agent;
+      return;
+    }
+    const id = state.agentFilter;
+    const matchingCount = getFilteredRuns().length;
+    banner.dataset.agent = id;
+    banner.innerHTML = `
+      <span class="provider-filter-summary">
+        ${agentIconHtml(id, 13)}
+        <span>Filtering by <strong>${esc(agentDisplayLabel(id))}</strong> · ${matchingCount} matching ${matchingCount === 1 ? "run" : "runs"}</span>
+      </span>
+      <button type="button" class="provider-filter-clear" data-clear-agent-filter="1" data-testid="agent-filter-banner-clear" title="Clear AI filter">Clear ×</button>
+    `;
+  }
+
   function runMatchesFilter(run) {
+    if (state.agentFilter !== "all" && normalizeAgentKey(run.agent) !== state.agentFilter) {
+      return false;
+    }
     if (state.statusFilter !== "all" && statusCategory(run.status) !== state.statusFilter) {
       return false;
     }
@@ -752,6 +1091,39 @@
 
   function getFilteredRuns() {
     return state.runs.filter(runMatchesFilter);
+  }
+
+  function hasActiveBoardFilter() {
+    return state.agentFilter !== "all" || state.statusFilter !== "all" || Boolean(state.search.trim());
+  }
+
+  function filterTreeNodes(nodes) {
+    const out = [];
+    for (const node of nodes || []) {
+      const selfMatches = runMatchesFilter(node.run);
+      const filteredChildren = filterTreeNodes(node.children);
+      if (selfMatches || filteredChildren.length > 0) {
+        out.push({
+          ...node,
+          children: filteredChildren,
+          _filterContextOnly: !selfMatches,
+        });
+      }
+    }
+    return out;
+  }
+
+  function getFilteredTreeRoots() {
+    if (!hasActiveBoardFilter()) return state.tree;
+    return filterTreeNodes(state.tree);
+  }
+
+  function countTreeNodes(nodes) {
+    let count = 0;
+    for (const n of nodes || []) {
+      count += 1 + countTreeNodes(n.children);
+    }
+    return count;
   }
 
   // -------------------------------------------------------------------------
@@ -796,8 +1168,7 @@
     }
     el.classList.remove("hidden");
     const rows = activeRuns.map((run) => {
-      const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
-      const route = `${callerLabel(run.caller)} -> ${String(run.agent || "CLI").toUpperCase()}`;
+      const route = `${callerLabel(run.caller)} -> ${agentShortLabel(run.agent)}`;
       const needsInputBadge = run.needsInput
         ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>`
         : "";
@@ -806,7 +1177,7 @@
           <div class="active-row-main">
             <div class="active-row-top">
               <span class="st-indicator"><span class="st-spinner"></span></span>
-              <span class="badge badge-agent ${agentClass}">${esc(route)}</span>
+              ${agentBadgeHtml(run.agent, { text: route, size: 12 })}
               <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
               ${needsInputBadge}
               <span class="active-row-title">${esc(run.title || run.runId)}</span>
@@ -850,7 +1221,6 @@
       run.worktree?.branch && !run.worktree.cleaned
         ? `<span class="badge badge-worktree" title="Worktree: ${esc(run.worktree.branch)}">wt</span>`
         : "";
-    const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
     const modeClass = String(run.mode || "").includes("full")
       ? "danger"
       : String(run.mode || "").startsWith("write")
@@ -883,9 +1253,11 @@
       metrics.push(`<span class="metric-item" title="Started ${esc(fmtFull(run.startedAt))}">${esc(fmtStarted(run.startedAt))}</span>`);
     }
 
-    const killBtn = active
+    const footActionHtml = active
       ? `<button type="button" class="danger-btn xs card-kill" data-kill-id="${esc(run.runId)}" title="Kill running subagent">Kill</button>`
-      : "";
+      : cat === "failed" || cat === "stopped"
+        ? `<button type="button" class="ghost-btn xs card-rerun" data-rerun-id="${esc(run.runId)}" data-testid="card-rerun-${esc(run.runId)}" title="Re-run with the same settings and prompt">Re-run</button>`
+        : "";
 
     const shimmerCls = active ? "animate-shimmer-text" : "";
     const shimmerAttr = active ? shimmerStyle() : "";
@@ -895,7 +1267,7 @@
         <div class="card-top">
           <div class="card-badges">
             ${indicatorHtml}
-            <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
+            ${agentBadgeHtml(run.agent, { size: 12 })}
             <span class="badge badge-model" title="${esc(modelBadgeText(run))}">${esc(modelBadgeText(run))}</span>
             ${serviceTierBadgeHtml(run)}
             ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
@@ -903,7 +1275,7 @@
             ${needsInputPillHtml}
             ${worktreePillHtml}
             ${statusPillHtml}
-            ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
+            ${run.caller ? callerBadgeHtml(run.caller) : ""}
             ${finiteNumOrZero(run.depth) > 0 ? `<span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>` : ""}
           </div>
           <div class="card-right">
@@ -917,7 +1289,7 @@
         <div class="card-activity ${shimmerCls}" ${shimmerAttr} title="${esc(run.lastEvent || "")}">${esc(run.lastEvent || statusLabel(run.status))}</div>
         <div class="card-foot">
           <div class="card-metrics">${metrics.join("")}</div>
-          ${killBtn}
+          ${footActionHtml}
         </div>
       </article>
     `;
@@ -963,8 +1335,39 @@
     });
   }
 
-  function applySettings(settings) {
+  function syncAgentsFromSettings(settings) {
+    if (!settings || !Array.isArray(state.agents) || state.agents.length === 0) return;
+    const enabled = settings.enabledAgents || {};
+    const source = settings.enabledAgentsSource || {};
+    const overrides = settings.agentOverrides || {};
+    for (const agent of state.agents) {
+      if (state.inFlightAgentToggles.has(agent.id)) continue;
+      if (typeof enabled[agent.id] === "boolean") {
+        agent.enabled = enabled[agent.id];
+      }
+      if (typeof source[agent.id] === "string") {
+        agent.enabledSource = source[agent.id];
+      }
+      if (overrides && typeof overrides === "object") {
+        agent.override = overrides[agent.id] ? { ...overrides[agent.id] } : {};
+      }
+    }
+    state.agentMap = new Map(state.agents.map((a) => [a.id, a]));
+  }
+
+  function applySettings(settings, { fromCapabilities = false } = {}) {
     if (!settings || typeof settings !== "object") return;
+    const nextProvSig = computeProviderSettingsSig(settings);
+    const prevProvSig = state.providerSettingsSig;
+    const prevEnabledAgents = state.settings.enabledAgents || {};
+    const mergedEnabledAgents = settings.enabledAgents
+      ? { ...settings.enabledAgents }
+      : { ...prevEnabledAgents };
+    for (const id of state.inFlightAgentToggles) {
+      if (typeof prevEnabledAgents[id] === "boolean") {
+        mergedEnabledAgents[id] = prevEnabledAgents[id];
+      }
+    }
     state.settings = {
       autoTimeoutEnabled: settings.autoTimeoutEnabled !== false,
       defaultTimeoutSec:
@@ -987,10 +1390,23 @@
       defaultFullAccess: settings.defaultFullAccess !== false,
       claudeChromeEnabled: settings.claudeChromeEnabled !== false,
       enableOfficialPlugins: settings.enableOfficialPlugins !== false,
+      enabledAgents: mergedEnabledAgents,
+      enabledAgentsSource: settings.enabledAgentsSource
+        ? { ...settings.enabledAgentsSource }
+        : state.settings.enabledAgentsSource || {},
+      agentOverrides: settings.agentOverrides ? { ...settings.agentOverrides } : state.settings.agentOverrides || {},
       envOverrides: settings.envOverrides || { autoTimeout: null, defaultTimeoutSec: null },
     };
+    syncAgentsFromSettings(state.settings);
     renderTimeoutControl();
-    updateSpawnModelList();
+    renderProviderUiAll({ preserveInputs: true });
+
+    if (nextProvSig && nextProvSig !== prevProvSig) {
+      state.providerSettingsSig = nextProvSig;
+      if (!fromCapabilities && state.inFlightAgentToggles.size === 0) {
+        void fetchCapabilities({ refresh: true });
+      }
+    }
   }
 
   function renderTimeoutControl() {
@@ -1050,6 +1466,7 @@
   function renderHeaderCountsAndButtons() {
     renderScopeBar();
     renderTimeoutControl();
+    renderProvidersHeaderButton();
     const s = state.summary;
     $("count-total").textContent = String(s.total ?? 0);
     $("count-running").textContent = String(s.running ?? 0);
@@ -1077,7 +1494,7 @@
   function renderOverview({ force = false } = {}) {
     const visible = getFilteredRuns();
     const sig =
-      `${state.scope}|${state.otherRunsCount}|${state.statusFilter}|${state.search}|` +
+      `${state.scope}|${state.otherRunsCount}|${state.statusFilter}|${state.agentFilter}|${state.search}|${state.providerSettingsSig}|` +
       visible
         .map(
           (r) =>
@@ -1088,6 +1505,7 @@
     if (!force && sig === state.boardKey) return;
     state.boardKey = sig;
 
+    renderProviderStrip();
     renderOverviewMetrics();
     const showActiveStrip = renderActiveWorkstreams(visible);
     const listHeading = $("runs-list-heading");
@@ -1102,11 +1520,13 @@
     const listEl = $("runs-list");
     const emptyEl = $("empty-state");
     const viewAllBtn = $("btn-empty-view-all");
+    const clearFiltersBtn = $("btn-empty-clear-filters");
 
     if (visible.length === 0) {
       listEl.innerHTML = "";
       emptyEl.classList.remove("hidden");
       if (state.runs.length === 0) {
+        if (clearFiltersBtn) clearFiltersBtn.classList.add("hidden");
         if (activeConversationScope()) {
           $("empty-title").textContent = "No external subagents in this chat yet";
           $("empty-body").innerHTML =
@@ -1123,18 +1543,23 @@
         } else {
           $("empty-title").textContent = "No external subagents yet";
           $("empty-body").innerHTML =
-            "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude Code, Codex) appear here live with multi-level call trees and real-time timelines.";
+            "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude, Codex, AGY, MiniMax, DSH, Kimi) appear here live with multi-level call trees and real-time timelines.";
           if (viewAllBtn) viewAllBtn.classList.add("hidden");
         }
       } else {
         $("empty-title").textContent = "No matching subagents";
-        $("empty-body").textContent = "Try clearing the search query or switching status filter.";
+        $("empty-body").textContent =
+          state.agentFilter !== "all"
+            ? `No runs match the ${agentDisplayLabel(state.agentFilter)} filter and current criteria.`
+            : "Try clearing the search query or switching status filter.";
         if (viewAllBtn) viewAllBtn.classList.add("hidden");
+        if (clearFiltersBtn) clearFiltersBtn.classList.toggle("hidden", !hasActiveBoardFilter());
       }
       return;
     }
 
     if (viewAllBtn) viewAllBtn.classList.add("hidden");
+    if (clearFiltersBtn) clearFiltersBtn.classList.add("hidden");
     emptyEl.classList.add("hidden");
     listEl.innerHTML = visible.map(renderRunCardHtml).join("");
   }
@@ -1175,7 +1600,6 @@
       r.worktree?.branch && !r.worktree.cleaned
         ? `<span class="badge badge-worktree" title="Worktree: ${esc(r.worktree.branch)}">wt</span>`
         : "";
-    const agentClass = r.agent === "codex" ? "codex" : r.agent === "claude" ? "claude" : "";
     const hasChildren = Array.isArray(node.children) && node.children.length > 0;
     const isCollapsed = state.collapsedNodes.has(r.runId);
     const hasActiveSubtree = active || (node.activeDescendantCount || 0) > 0;
@@ -1206,7 +1630,13 @@
       `<button type="button" class="ghost-btn xs" data-spawn-parent="${esc(r.runId)}">+ Child</button>`,
     ];
     if (!active && r.sessionId) {
-      actions.push(`<button type="button" class="ghost-btn xs" data-followup-id="${esc(r.runId)}">Follow-up</button>`);
+      const disabledAgent = isAgentDisabled(r.agent);
+      const fuTitle = disabledAgent
+        ? `${agentDisplayLabel(r.agent)} is disabled. Re-enable in AI Providers to send follow-ups.`
+        : "Resume this session with a follow-up";
+      actions.push(
+        `<button type="button" class="ghost-btn xs" data-followup-id="${esc(r.runId)}"${disabledAgent ? " disabled" : ""} title="${esc(fuTitle)}">Follow-up</button>`,
+      );
     }
     if (active) {
       actions.push(`<button type="button" class="danger-btn xs" data-kill-id="${esc(r.runId)}">Kill</button>`);
@@ -1231,9 +1661,9 @@
               ${toggleHtml}
               ${indicatorHtml}
               <span class="badge badge-depth">D${esc(finiteNumOrZero(r.depth ?? depth))}</span>
-              <span class="badge badge-agent ${agentClass}">${esc(String(r.agent || "CLI").toUpperCase())}</span>
+              ${agentBadgeHtml(r.agent, { size: 12 })}
               ${serviceTierBadgeHtml(r)}
-              ${r.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(r.caller))}</span>` : ""}
+              ${r.caller ? callerBadgeHtml(r.caller) : ""}
               <span class="badge badge-mode">${esc(r.mode || "readonly")}</span>
               ${needsInputPillHtml}
               ${worktreePillHtml}
@@ -1257,7 +1687,7 @@
     const visibleRoots = state.tree.filter(nodeOrDescendantMatches);
     const collapsedSig = [...state.collapsedNodes].sort().join(",");
     const sig =
-      `${state.statusFilter}|${state.search}|${collapsedSig}|` +
+      `${state.statusFilter}|${state.agentFilter}|${state.search}|${collapsedSig}|${state.providerSettingsSig}|` +
       state.runs
         .map(
           (r) =>
@@ -1268,7 +1698,10 @@
     if (!force && sig === state.treeKey) return;
     state.treeKey = sig;
 
-    $("tree-summary-label").textContent = `${visibleRoots.length} call tree${visibleRoots.length === 1 ? "" : "s"} · ${state.runs.length} total run${state.runs.length === 1 ? "" : "s"}`;
+    const matchingRuns = getFilteredRuns().length;
+    $("tree-summary-label").textContent = hasActiveBoardFilter()
+      ? `${visibleRoots.length} call tree${visibleRoots.length === 1 ? "" : "s"} · ${matchingRuns}/${state.runs.length} matching`
+      : `${visibleRoots.length} call tree${visibleRoots.length === 1 ? "" : "s"} · ${state.runs.length} total run${state.runs.length === 1 ? "" : "s"}`;
 
     const listEl = $("tree-list");
     const emptyEl = $("tree-empty");
@@ -1286,18 +1719,19 @@
   // -------------------------------------------------------------------------
   // Graph & Replay Tab Rendering
   // -------------------------------------------------------------------------
-  function syncGraphRootOptions() {
+  function syncGraphRootOptions(treeRoots = getFilteredTreeRoots()) {
     const sel = $("graph-root-select");
     if (!sel) return;
     const prev = state.graph.selectedRootId || "all";
-    const opts = [`<option value="all">All call trees (${state.tree.length})</option>`];
-    for (const root of state.tree) {
+    const opts = [`<option value="all">All call trees (${treeRoots.length})</option>`];
+    for (const root of treeRoots) {
       const r = root.run;
-      const desc = root.descendantCount > 0 ? ` (${1 + root.descendantCount} nodes)` : "";
-      opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)}${esc(desc)}</option>`);
+      const desc = countTreeNodes(root.children);
+      const descLabel = desc > 0 ? ` (${1 + desc} nodes)` : "";
+      opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)}${esc(descLabel)}</option>`);
     }
     sel.innerHTML = opts.join("");
-    if (prev === "all" || state.tree.some((n) => n.runId === prev)) {
+    if (prev === "all" || treeRoots.some((n) => n.runId === prev)) {
       sel.value = prev;
       state.graph.selectedRootId = prev;
     } else {
@@ -1360,7 +1794,8 @@
   }
 
   function renderGraph() {
-    syncGraphRootOptions();
+    const filteredTree = getFilteredTreeRoots();
+    syncGraphRootOptions(filteredTree);
     const svgEl = $("graph-svg");
     const viewportEl = $("graph-viewport");
     const emptyEl = $("graph-empty");
@@ -1368,16 +1803,20 @@
 
     if (!window.ExternalSwarmGraph) return;
 
-    if (state.tree.length === 0) {
+    if (filteredTree.length === 0) {
       svgEl.innerHTML = "";
       viewportEl.classList.add("hidden");
       emptyEl.classList.remove("hidden");
+      emptyEl.textContent =
+        state.tree.length > 0 && hasActiveBoardFilter()
+          ? "No runs match the current filter."
+          : "No runs to visualize in call graph yet.";
       captionEl.classList.add("hidden");
       state.graph.steps = [];
       state.graph.replayIdx = null;
       state.graph.replayAnchor = null;
       stopReplayPlayback();
-      $("replay-label").textContent = "No runs";
+      $("replay-label").textContent = state.tree.length > 0 ? "No matching runs" : "No runs";
       updateReplayButtons();
       return;
     }
@@ -1386,8 +1825,8 @@
     emptyEl.classList.add("hidden");
 
     const targetRoots = window.ExternalSwarmGraph.selectRoots
-      ? window.ExternalSwarmGraph.selectRoots(state.tree, state.graph.selectedRootId)
-      : state.tree;
+      ? window.ExternalSwarmGraph.selectRoots(filteredTree, state.graph.selectedRootId)
+      : filteredTree;
     const nextSteps = window.ExternalSwarmGraph.buildTimelineSteps
       ? window.ExternalSwarmGraph.buildTimelineSteps(targetRoots)
       : [];
@@ -1422,7 +1861,7 @@
     const fitWidth = viewportEl.clientWidth ? viewportEl.clientWidth - 18 : 360;
     const res = window.ExternalSwarmGraph.renderSvgGraph({
       svgEl,
-      treeRoots: state.tree,
+      treeRoots: filteredTree,
       selectedRootId: state.graph.selectedRootId,
       replayIdx: state.graph.replayIdx,
       zoom: state.graph.zoom,
@@ -1449,7 +1888,8 @@
       captionEl.classList.remove("hidden");
       captionEl.innerHTML = `<strong>${esc(res.activeStep.run.title || res.activeStep.runId)}</strong> (${esc(res.activeStep.run.agent)}) — ${esc(verb)} at ${esc(fmtTs(res.activeStep.ts) || "—")}`;
     } else {
-      $("replay-label").innerHTML = `<b>Live</b> · ${state.runs.length} run${state.runs.length === 1 ? "" : "s"} across ${state.tree.length} tree${state.tree.length === 1 ? "" : "s"}`;
+      const shownNodes = countTreeNodes(filteredTree);
+      $("replay-label").innerHTML = `<b>Live</b> · ${shownNodes} run${shownNodes === 1 ? "" : "s"} across ${filteredTree.length} tree${filteredTree.length === 1 ? "" : "s"}`;
       captionEl.classList.add("hidden");
       captionEl.textContent = "";
     }
@@ -1538,6 +1978,7 @@
 
   function renderActiveBoardTab({ force = false } = {}) {
     renderHeaderCountsAndButtons();
+    renderAgentFilterBanner();
     if (state.activeTab === "overview") {
       renderOverview({ force });
     } else if (state.activeTab === "tree") {
@@ -1667,13 +2108,47 @@
     if (disableTimeoutBtn) {
       disableTimeoutBtn.classList.toggle("hidden", !canDisableTimeout);
     }
+    $("btn-rerun")?.classList.toggle("hidden", active);
     $("btn-kill").classList.toggle("hidden", !active);
     $("btn-kill-tree").classList.toggle("hidden", !showKillTree);
+
+    // Failure Diagnosis Card (shown for failed / timed-out runs with errorDiagnosis)
+    const diagCard = $("detail-diagnosis-card");
+    const diag = !active && run.errorDiagnosis && typeof run.errorDiagnosis === "object"
+      ? run.errorDiagnosis
+      : null;
+    if (diagCard) {
+      if (diag && (diag.summary || diag.fix || diag.category)) {
+        const catMeta = diagnosisCategoryMeta(diag.category);
+        diagCard.className = `diagnosis-card ${catMeta.tone === "warn" ? "tone-warn" : "tone-err"}`;
+        const loginCmdHtml = diag.loginCommand
+          ? `
+            <div class="diagnosis-cmd">
+              <code>${esc(diag.loginCommand)}</code>
+              <button type="button" class="ghost-btn xs" data-copy="${esc(diag.loginCommand)}" data-copy-label="Login command copied" data-testid="diagnosis-copy-login">Copy</button>
+            </div>
+          `
+          : "";
+        diagCard.innerHTML = `
+          <div class="diagnosis-head">
+            <span class="diagnosis-cat" data-testid="diagnosis-category">${esc(catMeta.label)}</span>
+            ${diag.summary ? `<span class="diagnosis-summary">${esc(diag.summary)}</span>` : ""}
+          </div>
+          ${diag.fix ? `<div class="diagnosis-fix">${escWithInlineCode(diag.fix)}</div>` : ""}
+          ${loginCmdHtml}
+        `;
+      } else {
+        diagCard.className = "diagnosis-card hidden";
+        diagCard.innerHTML = "";
+      }
+    }
 
     // Breadcrumbs
     const ancestors = collectAncestors(run);
     const rootOrigin = ancestors[0]?.caller || run.caller || "antigravity";
-    const crumbs = [`<span class="crumb-sep">${esc(callerLabel(rootOrigin))}</span>`];
+    const rootOriginInfo = callerDisplay(rootOrigin);
+    const rootOriginIcon = rootOriginInfo.iconId ? `${agentIconHtml(rootOriginInfo.key, 12)} ` : "";
+    const crumbs = [`<span class="crumb-sep">${rootOriginIcon}${esc(rootOriginInfo.label)}</span>`];
     for (let i = 0; i < ancestors.length; i += 1) {
       const anc = ancestors[i];
       const isDirectParent = i === ancestors.length - 1;
@@ -1688,14 +2163,13 @@
     $("detail-breadcrumbs").innerHTML = crumbs.join("");
 
     // Badges
-    const agentClass = run.agent === "codex" ? "codex" : run.agent === "claude" ? "claude" : "";
     const modeClass = String(run.mode || "").includes("full")
       ? "danger"
       : String(run.mode || "").startsWith("write")
         ? "write"
         : "";
     $("detail-badges").innerHTML = `
-      <span class="badge badge-agent ${agentClass}">${esc(String(run.agent || "CLI").toUpperCase())}</span>
+      ${agentBadgeHtml(run.agent, { size: 12 })}
       <span class="badge badge-model">${esc(modelBadgeText(run))}</span>
       ${serviceTierBadgeHtml(run)}
       ${run.contextWindow ? `<span class="badge badge-context" title="Context window: ${esc(run.contextWindow)}">${esc(run.contextWindow)} ctx</span>` : ""}
@@ -1703,7 +2177,7 @@
       <span class="badge badge-depth">D${esc(finiteNumOrZero(run.depth))}</span>
       ${run.needsInput ? `<span class="badge badge-needs-input" data-testid="badge-needs-input">Needs Input</span>` : ""}
       ${run.worktree?.branch ? `<span class="badge badge-worktree" data-testid="detail-worktree-badge" title="${esc(run.worktree.path || run.worktree.branch)}">wt: ${esc(run.worktree.branch)}${run.worktree.cleaned ? " (cleaned)" : ""}</span>` : ""}
-      ${run.caller ? `<span class="badge badge-caller">via ${esc(callerLabel(run.caller))}</span>` : ""}
+      ${run.caller ? callerBadgeHtml(run.caller) : ""}
       ${run.mcpInjected ? `<span class="badge">MCP Bridge</span>` : ""}
       ${run.exitCode !== null && run.exitCode !== undefined ? `<span class="badge">exit=${esc(run.exitCode)}</span>` : ""}
     `;
@@ -1835,11 +2309,10 @@
       childrenSec.classList.remove("hidden");
       const chips = children.map((child) => {
         const childActive = ACTIVE_STATUSES.has(child.status);
-        const agentCls = child.agent === "codex" ? "codex" : child.agent === "claude" ? "claude" : "";
         return `
           <button type="button" class="child-chip" data-run-id="${esc(child.runId)}">
             <span class="child-chip-left">
-              <span class="badge badge-agent ${agentCls}">${esc(String(child.agent || "CLI").toUpperCase())}</span>
+              ${agentBadgeHtml(child.agent, { size: 12 })}
               <span class="child-chip-title">${esc(child.title || child.runId)}</span>
             </span>
             <span class="status-badge ${esc(child.status)}">${childActive ? `<span class="st-spinner xs" aria-hidden="true"></span>` : ""}${esc(statusLabel(child.status))}${childActive ? "…" : ""}</span>
@@ -1883,40 +2356,84 @@
     const fuHint = $("followup-hint");
     const fuOpts = $("followup-opts");
     const steerIntWrap = $("steer-interrupt-wrap");
+    const steerUnreachBanner = $("steer-unreachable-banner");
     if (active) {
+      const unreachable = isRunSteerUnreachable(run);
       fuForm?.classList.add("is-steer-mode");
+      fuForm?.classList.toggle("is-steer-unreachable", unreachable);
       fuForm?.setAttribute("data-composer-mode", "steer");
+      fuForm?.setAttribute("data-steer-reachable", unreachable ? "false" : "true");
       if (fuLabel) fuLabel.textContent = "Live Steer";
-      fuInput.disabled = false;
-      fuBtn.disabled = pendingSteerRuns.has(run.runId);
-      fuInput.placeholder = "Steer or interject while running (Ctrl/Cmd+Enter)...";
-      fuBtn.textContent = "Send Steer";
       fuOpts?.classList.add("hidden");
-      steerIntWrap?.classList.remove("hidden");
-      const proto = run.steerChannel?.protocol || "";
-      if (run.steerChannel?.supported) {
-        const protoLabel =
-          proto === "claude-stream-json"
-            ? "Claude live stream"
-            : proto === "codex-app-server"
-              ? "Codex live steer"
-              : proto || "live channel";
-        fuHint.textContent = `Live channel · ${protoLabel}`;
+      if (unreachable) {
+        if (steerUnreachBanner) {
+          steerUnreachBanner.classList.remove("hidden");
+          steerUnreachBanner.innerHTML = `
+            <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M8 5.2v3.3M8 10.8h.01"/>
+            </svg>
+            <span class="steer-unreachable-copy">No live steer or Harness MCP inbox attached — wait for completion to Follow-up, or enable Harness MCP in AI Providers for future runs.</span>
+          `;
+        }
+        fuInput.disabled = true;
+        fuBtn.disabled = true;
+        fuBtn.textContent = "Send Steer";
+        fuBtn.title = "No live steer channel or Harness MCP inbox attached for this run";
+        fuInput.placeholder = "Live steer unavailable — wait for completion to Follow-up";
+        steerIntWrap?.classList.add("hidden");
+        fuHint.textContent = "Unreachable · no live channel or Harness MCP";
       } else {
-        fuHint.textContent = "Queued inbox · delivered on next check";
+        if (steerUnreachBanner) {
+          steerUnreachBanner.classList.add("hidden");
+          steerUnreachBanner.innerHTML = "";
+        }
+        fuInput.disabled = false;
+        fuBtn.disabled = pendingSteerRuns.has(run.runId);
+        fuBtn.title = "Send a live steering message";
+        fuInput.placeholder = "Steer or interject while running (Ctrl/Cmd+Enter)...";
+        fuBtn.textContent = "Send Steer";
+        steerIntWrap?.classList.remove("hidden");
+        const proto = run.steerChannel?.protocol || "";
+        if (run.steerChannel?.supported) {
+          const protoLabel =
+            proto === "claude-stream-json"
+              ? "Claude live stream"
+              : proto === "codex-app-server"
+                ? "Codex live steer"
+                : proto || "live channel";
+          fuHint.textContent = `Live channel · ${protoLabel}`;
+        } else {
+          fuHint.textContent = "Harness MCP inbox · delivered on next check";
+        }
       }
     } else {
-      const canFollowUp = Boolean(run.sessionId);
-      fuForm?.classList.remove("is-steer-mode");
+      const disabledAgent = isAgentDisabled(run.agent);
+      const canFollowUp = Boolean(run.sessionId) && !disabledAgent;
+      fuForm?.classList.remove("is-steer-mode", "is-steer-unreachable");
       fuForm?.setAttribute("data-composer-mode", "followup");
+      fuForm?.removeAttribute("data-steer-reachable");
+      if (steerUnreachBanner) {
+        steerUnreachBanner.classList.add("hidden");
+        steerUnreachBanner.innerHTML = "";
+      }
       if (fuLabel) fuLabel.textContent = "Send Follow-up";
       fuInput.disabled = !canFollowUp;
       fuBtn.disabled = !canFollowUp || pendingFollowUpRuns.has(run.runId);
-      fuInput.placeholder = "Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)...";
+      fuInput.placeholder = disabledAgent
+        ? `${agentDisplayLabel(run.agent)} is disabled. Re-enable it in AI Providers to resume this session.`
+        : "Send a follow-up instruction to resume this session (Ctrl/Cmd+Enter)...";
       fuBtn.textContent = "Send Follow-up";
+      fuBtn.title = disabledAgent
+        ? `${agentDisplayLabel(run.agent)} is disabled. Re-enable it in AI Providers to send follow-ups.`
+        : !run.sessionId
+          ? "No sessionId captured for resume"
+          : "Send follow-up to resume session";
       fuOpts?.classList.remove("hidden");
       steerIntWrap?.classList.add("hidden");
-      if (!run.sessionId) {
+      if (disabledAgent) {
+        fuHint.textContent = `${agentDisplayLabel(run.agent)} is disabled — re-enable in AI Providers to resume`;
+      } else if (!run.sessionId) {
         fuHint.textContent = "No sessionId captured for --resume";
       } else {
         fuHint.textContent = `Resumes session ${run.sessionId.slice(0, 14)}`;
@@ -2220,10 +2737,11 @@
     let bodyHtml = "";
     if (kind === "child_spawn") {
       const childId = ev.childRunId || "";
-      const childLabel = ev.childAgent ? `${String(ev.childAgent).toUpperCase()} (${childId})` : childId;
+      const childIcon = ev.childAgent ? agentIconHtml(ev.childAgent, 12) : "";
+      const childLabel = ev.childAgent ? `${agentShortLabel(ev.childAgent)} (${childId})` : childId;
       bodyHtml = `
         <div class="ev-body sys-body">${esc(text)}</div>
-        ${childId ? `<button type="button" class="ev-child-link" data-open-run="${esc(childId)}">Open child run: ${esc(childLabel)}</button>` : ""}
+        ${childId ? `<button type="button" class="ev-child-link" data-open-run="${esc(childId)}">${childIcon}<span>Open child run: ${esc(childLabel)}</span></button>` : ""}
       `;
     } else if (kind === "think") {
       const isLong = text.length > 420;
@@ -2403,25 +2921,930 @@
   }
 
   // -------------------------------------------------------------------------
-  // Spawn Modal
+  // AI Providers Strip, Header Count Badge & Providers Modal (cc-switch UI)
   // -------------------------------------------------------------------------
+  function ensureAgentsInitialized() {
+    if (Array.isArray(state.agents) && state.agents.length > 0) return state.agents;
+    state.agents = PROVIDER_ORDER.map((id) => {
+      const meta = window.SwarmIcons?.getAgentMeta
+        ? window.SwarmIcons.getAgentMeta(id)
+        : { id, label: id, shortLabel: id.toUpperCase() };
+      const enabled = state.settings?.enabledAgents?.[id] !== false;
+      const enabledSource = state.settings?.enabledAgentsSource?.[id] || "default";
+      return {
+        id,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        enabled,
+        enabledSource,
+        available: Boolean(state.capabilities?.[id]?.available),
+        bin: state.capabilities?.[id]?.bin || null,
+        binSource: state.capabilities?.[id]?.source || null,
+        experimental: id === "minimax",
+        readonlyEnforcement: id === "minimax" ? "prompt-only" : id === "kimi" ? "tool-filtered" : "native",
+        models: state.capabilities?.models?.[id] || [],
+        modelMeta: [],
+        resolvedHomeDir: null,
+        profiles: [],
+        version: state.providerVersions.get(id) || null,
+        loginHint: "",
+        defaultModel: state.capabilities?.models?.defaults?.[id] || null,
+        efforts: ["low", "medium", "high", "xhigh", ...(id === "claude" || id === "agy" || id === "kimi" ? ["max"] : [])],
+        modes: ["readonly", "write", "review"],
+        capabilities: {
+          supportsResume: true,
+          supportsReview: true,
+          supportsWorktree: true,
+          supportsEffort: true,
+          supportsContextWindow: id === "claude" || id === "codex",
+          supportsServiceTier: id === "codex",
+          supportsPerRunMcp: id === "claude" || id === "codex" || id === "dsh",
+          supportsChrome: id === "claude",
+          supportsOfficialPlugins: id === "claude" || id === "codex",
+        },
+        installHint: {},
+        override: state.settings?.agentOverrides?.[id] || {},
+        mcp: { registered: false, stale: false, path: null },
+      };
+    });
+    state.agentMap = new Map(state.agents.map((a) => [a.id, a]));
+    return state.agents;
+  }
+
+  function getAgentsList() {
+    return ensureAgentsInitialized();
+  }
+
+  function renderProvidersHeaderButton() {
+    const btn = $("btn-providers");
+    const badge = $("providers-count-badge");
+    if (!btn || !badge) return;
+    const agents = getAgentsList();
+    const enabledCount = agents.filter((a) => a.enabled).length;
+    const installedCount = agents.filter((a) => a.available).length;
+    badge.textContent = String(enabledCount);
+    btn.title = `AI Providers: ${enabledCount}/${agents.length} active · ${installedCount} installed`;
+  }
+
+  function renderProviderStrip() {
+    const strip = $("provider-strip");
+    if (!strip) return;
+    const agents = getAgentsList();
+    const runCounts = new Map();
+    for (const r of state.runs) {
+      const k = normalizeAgentKey(r.agent);
+      if (k) runCounts.set(k, (runCounts.get(k) || 0) + 1);
+    }
+    const isFiltering = state.agentFilter !== "all";
+    strip.classList.toggle("has-filter", isFiltering);
+
+    const lockSvg = `<span class="provider-pill-lock" aria-hidden="true"><svg class="icon" width="10" height="10" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg></span>`;
+    const pills = agents.map((a) => {
+      const isEnvLocked = a.enabledSource === "env";
+      const isFiltered = state.agentFilter === a.id;
+      const count = runCounts.get(a.id) || 0;
+      const cls = [
+        "provider-pill",
+        a.enabled ? "is-enabled" : "is-disabled",
+        a.available ? "is-available" : "is-missing",
+        isFiltered ? "is-filtered" : "",
+        isEnvLocked ? "is-locked" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
+      let tipStatus = "";
+      if (!a.enabled) {
+        tipStatus = `Disabled in AI Providers${isEnvLocked ? " (env)" : ""} · ${isFiltered ? "Filtering history (click to clear)" : "Click to filter history"}`;
+      } else if (!a.available) {
+        tipStatus = `Active (Not installed)${isEnvLocked ? " (env)" : ""} · ${isFiltered ? "Filtering runs (click to clear)" : "Click to filter runs"}`;
+      } else {
+        tipStatus = `Active${isEnvLocked ? " (env)" : ""} · ${isFiltered ? "Filtering runs (click to clear)" : "Click to filter runs"}`;
+      }
+
+      return `
+        <button type="button"
+          class="${cls}"
+          data-agent="${esc(a.id)}"
+          data-provider-filter="${esc(a.id)}"
+          data-testid="provider-strip-${esc(a.id)}"
+          aria-pressed="${isFiltered ? "true" : "false"}"
+          title="${esc(`${a.label} · ${tipStatus}`)}">
+          ${agentIconHtml(a.id, 13)}
+          <span class="provider-pill-label">${esc(a.shortLabel)}</span>
+          ${!a.enabled ? `<span class="provider-pill-off">Off</span>` : ""}
+          ${count > 0 ? `<span class="provider-pill-count">${count}</span>` : ""}
+          ${isEnvLocked ? lockSvg : `<span class="provider-pill-dot" aria-hidden="true"></span>`}
+        </button>
+      `;
+    });
+
+    let filterBarHtml = "";
+    if (isFiltering) {
+      const filteredCount = getFilteredRuns().length;
+      filterBarHtml = `
+        <div class="provider-strip-filterbar" data-agent="${esc(state.agentFilter)}" data-testid="provider-strip-filterbar">
+          <span class="provider-filter-summary">
+            ${agentIconHtml(state.agentFilter, 12)}
+            <span>Filtered: <strong>${esc(agentDisplayLabel(state.agentFilter))}</strong> · ${filteredCount} ${filteredCount === 1 ? "run" : "runs"}</span>
+          </span>
+          <button type="button" class="provider-filter-clear" data-clear-agent-filter="1" data-testid="provider-strip-clear" title="Clear AI filter">Clear ×</button>
+        </div>
+      `;
+    }
+
+    strip.innerHTML = `
+      <div class="provider-strip-top">
+        <div class="provider-strip-pills">${pills.join("")}</div>
+        <button type="button" class="icon-btn provider-strip-gear" data-open-providers="1" data-testid="provider-strip-settings" aria-label="Manage AI Providers" title="Manage AI Providers, toggles, paths & Harness MCP">
+          <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.3"/>
+            <path d="M8 2.2v1.4M8 12.4v1.4M2.2 8h1.4M12.4 8h1.4M3.9 3.9l1 1M11.1 11.1l1 1M12.1 3.9l-1 1M4.9 11.1l-1 1"/>
+          </svg>
+        </button>
+      </div>
+      ${filterBarHtml}
+    `;
+  }
+
+  function isEditingInsideProvidersModal() {
+    if (!state.providersModalOpen) return false;
+    const active = document.activeElement;
+    if (!active) return false;
+    const modal = $("providers-modal");
+    return Boolean(modal?.contains(active) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA"));
+  }
+
+  function providerInstallCommand(agent) {
+    const hints = agent?.installHint || {};
+    const platform = state.capabilities?.platform || (navigator.platform?.toLowerCase().includes("win") ? "win32" : "posix");
+    if (platform === "win32") return hints.win32 || hints.posix || "";
+    return hints.posix || hints.win32 || "";
+  }
+
+  function renderProviderTestResultHtml(agentId, result) {
+    if (!result) return "";
+    const elapsed = fmtTestElapsed(result.elapsedMs);
+    if (result.ok) {
+      const modeTitle = result.mode === "live" ? "Live Test OK" : "CLI Ready";
+      const metaParts = [];
+      if (result.version) metaParts.push(fmtVersionBadge(result.version));
+      if (result.model) metaParts.push(result.model);
+      if (elapsed) metaParts.push(elapsed);
+      const outSnippet = result.mode === "live" && result.output
+        ? `<div class="provider-test-output" title="${esc(result.output)}">Reply: ${esc(result.output)}</div>`
+        : "";
+      return `
+        <div class="provider-test-result is-ok" data-testid="provider-test-result-${esc(agentId)}">
+          <div class="provider-test-result-head">
+            <svg class="icon provider-test-ok-icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3.2 8.4 6.4 11.5 12.8 4.8"/>
+            </svg>
+            <span class="provider-test-status">${esc(modeTitle)}</span>
+            ${metaParts.length ? `<span class="provider-test-meta">${esc(metaParts.join(" · "))}</span>` : ""}
+          </div>
+          ${outSnippet}
+        </div>
+      `;
+    }
+
+    const diag = result.diagnosis && typeof result.diagnosis === "object" ? result.diagnosis : null;
+    const catMeta = diagnosisCategoryMeta(diag?.category);
+    const toneCls = catMeta.tone === "warn" ? "is-warn" : "is-err";
+    const summary = diag?.summary || result.error || "Check failed";
+    const fix = diag?.fix || "";
+    const loginCmd = diag?.loginCommand || "";
+    return `
+      <div class="provider-test-result ${toneCls}" data-testid="provider-test-result-${esc(agentId)}">
+        <div class="provider-test-result-head">
+          <span class="provider-test-cat">${esc(catMeta.label)}</span>
+          <span class="provider-test-status">${esc(summary)}</span>
+          ${elapsed ? `<span class="provider-test-meta">${esc(elapsed)}</span>` : ""}
+        </div>
+        ${fix ? `<div class="provider-test-fix">${escWithInlineCode(fix)}</div>` : ""}
+        ${
+          loginCmd
+            ? `
+          <div class="diagnosis-cmd">
+            <code>${esc(loginCmd)}</code>
+            <button type="button" class="ghost-btn xs" data-copy="${esc(loginCmd)}" data-copy-label="Login command copied" data-testid="provider-test-copy-login-${esc(agentId)}">Copy</button>
+          </div>
+        `
+            : ""
+        }
+      </div>
+    `;
+  }
+
+  function renderProvidersModal({ preserveInputs = false } = {}) {
+    if (!state.providersModalOpen) return;
+    const listEl = $("providers-list");
+    const summaryEl = $("providers-modal-summary");
+    const envBanner = $("providers-env-banner");
+    const syncAllBtn = $("btn-providers-sync-all");
+    if (!listEl) return;
+
+    if (syncAllBtn) {
+      syncAllBtn.disabled = state.syncAllBusy;
+      syncAllBtn.textContent = state.syncAllBusy ? "Syncing…" : "Sync All";
+    }
+
+    const agents = getAgentsList();
+    const enabledCount = agents.filter((a) => a.enabled).length;
+    const installedCount = agents.filter((a) => a.available).length;
+    if (summaryEl) {
+      summaryEl.textContent = `${enabledCount}/${agents.length} active · ${installedCount} installed`;
+    }
+
+    const hasEnvOverride = agents.some((a) => a.enabledSource === "env");
+    if (envBanner) {
+      envBanner.classList.toggle("hidden", !hasEnvOverride);
+      if (hasEnvOverride) {
+        envBanner.textContent =
+          "Overridden by env: EXTERNAL_SWARM_ENABLED_AGENTS controls active providers. Clear that environment variable to toggle switches in UI.";
+      }
+    }
+
+    if (preserveInputs && isEditingInsideProvidersModal()) {
+      return;
+    }
+
+    const rows = agents.map((a) => {
+      const isExpanded = state.expandedProviderConfigs.has(a.id);
+      const isEnvLocked = a.enabledSource === "env";
+      const isLastEnabled = a.enabled && enabledCount <= 1;
+      const isBusy = state.busyProviders.has(a.id) || state.syncAllBusy;
+      const testPending = state.providerTestPending.get(a.id) || null;
+      const testResult = state.providerTestResults.get(a.id) || null;
+      const versionText = fmtVersionBadge(a.version || state.providerVersions.get(a.id) || "");
+      const overrideErr = state.providerOverrideErrors.get(a.id) || "";
+      const mcp = a.mcp || {};
+      const mcpInfo = getProviderMcpPresentation(a);
+      const installCmd = providerInstallCommand(a);
+      const ov = a.override || {};
+      const hasOverride = Boolean(ov.bin || ov.homeDir || ov.profile || ov.defaultModel);
+      const modelOptions = buildModelDatalistOptionsHtml(a);
+      const profiles = Array.isArray(a.profiles) ? a.profiles : [];
+      const hasProfileList = a.id === "dsh" || profiles.length > 0;
+      const profileListId = a.id === "dsh" ? "dsh-profiles-list" : `provider-profiles-${a.id}`;
+      const profileOptions = profiles.map((p) => `<option value="${esc(p)}"></option>`).join("");
+      const homePlaceholder = a.resolvedHomeDir || "Default CLI home dir";
+
+      let agyConfirmHtml = "";
+      if (a.id === "agy" && state.pendingAgyMcpAction === "sync") {
+        agyConfirmHtml = `
+          <div class="provider-mcp-confirm" data-testid="agy-mcp-confirm" data-confirm-mode="sync">
+            <div><strong>Confirm shared Antigravity config:</strong> AGY shares <code>~/.gemini/config/mcp_config.json</code> with Antigravity App/IDE. Register <code>external_swarm</code> MCP server there?</div>
+            <div class="provider-mcp-confirm-actions">
+              <button type="button" class="ghost-btn xs" data-provider-mcp-cancel="agy">Cancel</button>
+              <button type="button" class="primary-btn xs" data-provider-sync-confirm="agy" data-testid="agy-mcp-confirm-btn"${isBusy ? " disabled" : ""}>Confirm Sync</button>
+            </div>
+          </div>
+        `;
+      } else if (a.id === "agy" && state.pendingAgyMcpAction === "unsync") {
+        agyConfirmHtml = `
+          <div class="provider-mcp-confirm" data-testid="agy-mcp-confirm" data-confirm-mode="unsync">
+            <div><strong>Confirm shared Antigravity config:</strong> AGY shares <code>~/.gemini/config/mcp_config.json</code> with Antigravity App/IDE. Remove <code>external_swarm</code> MCP server from that file?</div>
+            <div class="provider-mcp-confirm-actions">
+              <button type="button" class="ghost-btn xs" data-provider-mcp-cancel="agy">Cancel</button>
+              <button type="button" class="danger-btn xs" data-provider-unsync-confirm="agy" data-testid="agy-mcp-unsync-confirm-btn"${isBusy ? " disabled" : ""}>Confirm Unsync</button>
+            </div>
+          </div>
+        `;
+      }
+
+      const mcpButtons = [];
+      if (mcpInfo.showSync) {
+        mcpButtons.push(
+          `<button type="button" class="ghost-btn xs" data-provider-sync-mcp="${esc(a.id)}" data-testid="provider-sync-mcp-${esc(a.id)}"${isBusy ? " disabled" : ""}>${isBusy ? "Syncing…" : "Sync MCP"}</button>`,
+        );
+      }
+      if (mcpInfo.showUnsync) {
+        mcpButtons.push(
+          `<button type="button" class="ghost-btn xs provider-unsync-btn" data-provider-unsync-mcp="${esc(a.id)}" data-testid="provider-unsync-mcp-${esc(a.id)}"${isBusy ? " disabled" : ""}>${isBusy ? "Working…" : "Unsync MCP"}</button>`,
+        );
+      }
+
+      const drawerHtml = isExpanded
+        ? `
+          <div class="provider-config-drawer" data-testid="provider-config-${esc(a.id)}">
+            <div class="provider-config-detected">
+              ${a.available ? `Detected: ${esc(a.bin || "(ok)")} (${esc(a.binSource || "path")})` : "Binary not detected automatically. Set an executable path below or install the CLI."}
+            </div>
+            <form class="provider-override-form" data-provider-override-form="${esc(a.id)}">
+              <div class="provider-config-grid">
+                <label class="field">
+                  <span class="field-label">Executable Path (bin)</span>
+                  <input type="text" name="bin" value="${esc(ov.bin || "")}" placeholder="${esc(a.bin || "Auto-detect")}" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span class="field-label">Home / Config Dir (homeDir)</span>
+                  <input type="text" name="homeDir" value="${esc(ov.homeDir || "")}" placeholder="${esc(homePlaceholder)}" title="${esc(a.resolvedHomeDir ? `Effective dir: ${a.resolvedHomeDir}` : "Default CLI home dir")}" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span class="field-label">Profile</span>
+                  <input type="text" name="profile"${hasProfileList ? ` list="${esc(profileListId)}"` : ""} value="${esc(ov.profile || "")}" placeholder="${esc(profiles.length > 0 ? `Select or type (${profiles.length} found)` : "Optional profile")}" autocomplete="off">
+                  ${hasProfileList ? `<datalist id="${esc(profileListId)}">${profileOptions}</datalist>` : ""}
+                </label>
+                <label class="field">
+                  <span class="field-label">Default Model</span>
+                  <input type="text" name="defaultModel" list="provider-models-${esc(a.id)}" value="${esc(ov.defaultModel || "")}" placeholder="${esc(a.defaultModel || "CLI default")}" autocomplete="off">
+                  <datalist id="provider-models-${esc(a.id)}">${modelOptions}</datalist>
+                </label>
+              </div>
+              ${overrideErr ? `<div class="form-error" role="alert" style="margin-top:7px">${esc(overrideErr)}</div>` : ""}
+              <div class="provider-config-actions" style="margin-top:8px">
+                <div class="provider-config-btn-group">
+                  <button type="submit" class="primary-btn xs" data-testid="provider-save-${esc(a.id)}"${isBusy ? " disabled" : ""}>Save Overrides</button>
+                  <button type="button" class="ghost-btn xs" data-provider-clear-override="${esc(a.id)}"${!hasOverride || isBusy ? " disabled" : ""}>Clear Overrides</button>
+                </div>
+              </div>
+            </form>
+            <div class="provider-doctor-box" data-testid="provider-doctor-${esc(a.id)}">
+              <div class="provider-sub-head">
+                <span class="provider-sub-label">Connectivity &amp; Health</span>
+                <div class="provider-config-btn-group">
+                  <button type="button" class="ghost-btn xs" data-provider-test-cli="${esc(a.id)}" data-testid="provider-check-cli-${esc(a.id)}" title="Verify CLI executable and detect version (3s)"${isBusy || Boolean(testPending) ? " disabled" : ""}>
+                    ${testPending === "version" ? `<span class="st-spinner xs" aria-hidden="true"></span><span>Checking…</span>` : "Check CLI"}
+                  </button>
+                  <button type="button" class="ghost-btn xs" data-provider-test-live="${esc(a.id)}" data-testid="provider-live-test-${esc(a.id)}" title="Run isolated 'Reply OK' connectivity probe (does not pollute runs)"${isBusy || Boolean(testPending) ? " disabled" : ""}>
+                    ${testPending === "live" ? `<span class="st-spinner xs" aria-hidden="true"></span><span>Testing…</span>` : "Live Test"}
+                  </button>
+                </div>
+              </div>
+              ${renderProviderTestResultHtml(a.id, testResult)}
+            </div>
+            ${
+              installCmd
+                ? `
+              <div class="provider-install-box">
+                <div class="provider-sub-head">
+                  <span class="provider-sub-label">Official Install Command</span>
+                </div>
+                <div class="provider-install-cmd">
+                  <code>${esc(installCmd)}</code>
+                  <button type="button" class="ghost-btn xs" data-copy="${esc(installCmd)}" data-copy-label="Install command copied">Copy</button>
+                </div>
+              </div>
+            `
+                : ""
+            }
+            <div class="provider-mcp-box">
+              <div class="provider-sub-head">
+                <span class="provider-sub-label">Harness MCP Registration</span>
+                <span class="provider-pill-tag ${mcpInfo.cls}" data-testid="provider-mcp-pill-${esc(a.id)}" title="${esc(mcpInfo.tooltip)}">${esc(mcpInfo.label)}</span>
+              </div>
+              <div class="provider-mcp-desc">${esc(mcpInfo.desc)}</div>
+              ${mcp.path ? `<div class="provider-mcp-path">${esc(mcp.path)}</div>` : ""}
+              ${mcp.reason ? `<div class="field-hint">${esc(mcp.reason)}</div>` : ""}
+              ${agyConfirmHtml}
+              <div class="provider-config-actions">
+                <div class="provider-config-btn-group">${mcpButtons.join("")}</div>
+              </div>
+            </div>
+          </div>
+        `
+        : "";
+
+      return `
+        <article class="provider-row ${a.enabled ? "is-enabled" : "is-disabled"}" data-agent="${esc(a.id)}" data-testid="provider-row-${esc(a.id)}">
+          <div class="provider-row-head">
+            <div class="provider-row-left">
+              <div class="provider-ico-box" data-agent="${esc(a.id)}">${agentIconHtml(a.id, 20)}</div>
+              <div class="provider-row-info">
+                <div class="provider-row-name-line">
+                  <span class="provider-row-name">${esc(a.label)}</span>
+                  <span class="provider-row-id">${esc(a.id)}</span>
+                  ${versionText ? `<span class="provider-version-badge mono" data-testid="provider-version-${esc(a.id)}" title="Detected CLI version">${esc(versionText)}</span>` : ""}
+                </div>
+                <div class="provider-row-pills">
+                  <span class="provider-pill-tag ${a.available ? "ok" : "missing"}" title="${esc(a.bin || "Not found")}">${a.available ? "Installed" : "Not found"}</span>
+                  ${a.experimental ? `<span class="provider-pill-tag warn" title="Experimental adapter based on upstream CLI contract">Experimental</span>` : ""}
+                  <span class="provider-pill-tag ${mcpInfo.cls}" data-testid="provider-row-mcp-${esc(a.id)}" title="${esc(mcpInfo.tooltip)}">${esc(mcpInfo.label)}</span>
+                  ${isEnvLocked ? `<span class="provider-pill-tag env" title="Controlled by EXTERNAL_SWARM_ENABLED_AGENTS">Overridden by env</span>` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="provider-row-right">
+              <button type="button" class="provider-expand-btn" data-provider-expand="${esc(a.id)}" data-testid="provider-expand-${esc(a.id)}" aria-expanded="${isExpanded ? "true" : "false"}">
+                <svg class="icon chevron" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                <span>Config</span>
+              </button>
+              <button type="button"
+                class="sw-switch"
+                role="switch"
+                data-agent="${esc(a.id)}"
+                data-provider-toggle="${esc(a.id)}"
+                data-testid="provider-switch-${esc(a.id)}"
+                data-last-enabled="${isLastEnabled ? "true" : "false"}"
+                aria-checked="${a.enabled ? "true" : "false"}"
+                aria-label="Toggle ${esc(a.label)}"
+                title="${esc(isEnvLocked ? "Overridden by env (EXTERNAL_SWARM_ENABLED_AGENTS)" : isLastEnabled ? "At least one AI provider must remain active" : `${a.enabled ? "Disable" : "Enable"} ${a.label}`)}"
+                ${isEnvLocked ? " disabled" : ""}></button>
+            </div>
+          </div>
+          ${drawerHtml}
+        </article>
+      `;
+    });
+
+    listEl.innerHTML = rows.join("");
+  }
+
+  function renderProviderUiAll({ preserveInputs = false } = {}) {
+    renderProvidersHeaderButton();
+    renderProviderStrip();
+    if (state.providersModalOpen) {
+      renderProvidersModal({ preserveInputs });
+    }
+    if (state.spawnModalOpen) {
+      syncSpawnAgentOptions({ allowKeepCurrent: true });
+      updateSpawnCapabilityHint();
+      updateSpawnModelList();
+    } else {
+      syncSpawnAgentOptions({ allowKeepCurrent: true });
+    }
+    if (state.view === "detail" && state.detailRun) {
+      renderDetailView(state.detailRun);
+    }
+  }
+
+  function openProvidersModal() {
+    state.providersModalOpen = true;
+    state.pendingAgyMcpAction = null;
+    renderProvidersModal();
+    $("providers-modal")?.classList.remove("hidden");
+    void fetchCapabilities({ refresh: true });
+  }
+
+  function closeProvidersModal() {
+    state.providersModalOpen = false;
+    state.pendingAgyMcpAction = null;
+    $("providers-modal")?.classList.add("hidden");
+    maybeFlushPendingReload();
+  }
+
+  async function toggleProviderEnabled(agentId, nextEnabled, { isUndo = false } = {}) {
+    const id = normalizeAgentKey(agentId);
+    const agent = state.agentMap.get(id) || getAgentsList().find((a) => a.id === id);
+    if (!agent) return;
+
+    if (agent.enabledSource === "env") {
+      toast("Overridden by env (EXTERNAL_SWARM_ENABLED_AGENTS)");
+      return;
+    }
+
+    const agents = getAgentsList();
+    const enabledCount = agents.filter((a) => a.enabled).length;
+    if (!nextEnabled && agent.enabled && enabledCount <= 1) {
+      toast("At least one AI provider must remain active");
+      return;
+    }
+
+    const prevEnabled = Boolean(agent.enabled);
+    const prevSource = agent.enabledSource || "default";
+    if (prevEnabled === nextEnabled) return;
+
+    const seq = ++state.settingsClientSeq;
+    state.latestAgentSeq.set(id, seq);
+    state.inFlightAgentToggles.add(id);
+    hideUndoToast();
+
+    // Optimistic update
+    agent.enabled = nextEnabled;
+    agent.enabledSource = "persisted";
+    if (!state.settings.enabledAgents) state.settings.enabledAgents = {};
+    state.settings.enabledAgents[id] = nextEnabled;
+    state.agentMap.set(id, agent);
+    renderProviderUiAll({ preserveInputs: true });
+    if (state.view === "board" && state.activeTab === "tree") {
+      renderTree({ force: true });
+    }
+
+    try {
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          enabledAgents: { [id]: nextEnabled },
+          clientSeq: seq,
+        }),
+      });
+      if (state.latestAgentSeq.get(id) !== seq) {
+        return; // Discard stale out-of-order response
+      }
+      state.inFlightAgentToggles.delete(id);
+      if (seq === state.settingsClientSeq) {
+        if (res?.settings) {
+          applySettings(res.settings, { fromCapabilities: true });
+          state.providerSettingsSig = computeProviderSettingsSig(res.settings);
+        }
+        if (isUndo) {
+          hideUndoToast();
+          toast(`Restored ${agent.label}`);
+        } else {
+          showUndoToast({
+            message: `${agent.label} ${nextEnabled ? "enabled" : "disabled"}`,
+            agentId: id,
+            prevEnabled,
+          });
+        }
+      }
+      void fetchCapabilities({ refresh: true });
+    } catch (err) {
+      if (state.latestAgentSeq.get(id) !== seq) return;
+      state.inFlightAgentToggles.delete(id);
+      // Rollback optimistic change
+      agent.enabled = prevEnabled;
+      agent.enabledSource = prevSource;
+      state.settings.enabledAgents[id] = prevEnabled;
+      state.agentMap.set(id, agent);
+      renderProviderUiAll({ preserveInputs: true });
+      toast(err.message || `Failed to update ${agent.label}`);
+    }
+  }
+
+  async function handleSaveProviderOverrides(agentId, formEl) {
+    const id = normalizeAgentKey(agentId);
+    if (!id || !formEl) return;
+    const fields = {
+      bin: String(formEl.querySelector('input[name="bin"]')?.value || "").trim(),
+      homeDir: String(formEl.querySelector('input[name="homeDir"]')?.value || "").trim(),
+      profile: String(formEl.querySelector('input[name="profile"]')?.value || "").trim(),
+      defaultModel: String(formEl.querySelector('input[name="defaultModel"]')?.value || "").trim(),
+    };
+    state.busyProviders.add(id);
+    state.providerOverrideErrors.delete(id);
+    renderProvidersModal();
+    try {
+      const seq = ++state.settingsClientSeq;
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          agentOverrides: { [id]: fields },
+          clientSeq: seq,
+        }),
+      });
+      if (res?.settings) {
+        applySettings(res.settings, { fromCapabilities: true });
+        state.providerSettingsSig = computeProviderSettingsSig(res.settings);
+      }
+      await fetchCapabilities({ refresh: true });
+      toast(`Saved overrides for ${agentDisplayLabel(id)}`);
+    } catch (err) {
+      state.providerOverrideErrors.set(id, err.message || "Failed to save overrides");
+    } finally {
+      state.busyProviders.delete(id);
+      renderProvidersModal();
+    }
+  }
+
+  async function handleClearProviderOverrides(agentId) {
+    const id = normalizeAgentKey(agentId);
+    if (!id) return;
+    state.busyProviders.add(id);
+    state.providerOverrideErrors.delete(id);
+    renderProvidersModal();
+    try {
+      const seq = ++state.settingsClientSeq;
+      const res = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          agentOverrides: { [id]: { bin: "", homeDir: "", profile: "", defaultModel: "" } },
+          clientSeq: seq,
+        }),
+      });
+      if (res?.settings) {
+        applySettings(res.settings, { fromCapabilities: true });
+        state.providerSettingsSig = computeProviderSettingsSig(res.settings);
+      }
+      await fetchCapabilities({ refresh: true });
+      toast(`Cleared overrides for ${agentDisplayLabel(id)}`);
+    } catch (err) {
+      state.providerOverrideErrors.set(id, err.message || "Failed to clear overrides");
+    } finally {
+      state.busyProviders.delete(id);
+      renderProvidersModal();
+    }
+  }
+
+  async function handleSyncProviderMcp(agentId, { confirm = false } = {}) {
+    const id = normalizeAgentKey(agentId);
+    if (!id) return;
+    if (id === "agy" && !confirm) {
+      state.pendingAgyMcpAction = "sync";
+      renderProvidersModal();
+      return;
+    }
+    state.pendingAgyMcpAction = null;
+    state.busyProviders.add(id);
+    renderProvidersModal();
+    try {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}/sync-mcp`, {
+        method: "POST",
+        body: JSON.stringify({ confirm }),
+      });
+      await fetchCapabilities({ refresh: true });
+      showSwarmToast(
+        res?.changed
+          ? `Harness MCP synced for ${agentDisplayLabel(id)}`
+          : `Harness MCP already on for ${agentDisplayLabel(id)}`,
+      );
+    } catch (err) {
+      if (id === "agy" && err?.code === "CONFIRM_REQUIRED") {
+        state.pendingAgyMcpAction = "sync";
+      } else {
+        toast(`Harness MCP sync failed: ${err.message || "error"}`);
+      }
+    } finally {
+      state.busyProviders.delete(id);
+      renderProvidersModal();
+    }
+  }
+
+  async function handleUnsyncProviderMcp(agentId, { confirm = false } = {}) {
+    const id = normalizeAgentKey(agentId);
+    if (!id) return;
+    if (id === "agy" && !confirm) {
+      state.pendingAgyMcpAction = "unsync";
+      renderProvidersModal();
+      return;
+    }
+    state.pendingAgyMcpAction = null;
+    state.busyProviders.add(id);
+    renderProvidersModal();
+    try {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}/unsync-mcp`, {
+        method: "POST",
+        body: JSON.stringify({ confirm }),
+      });
+      await fetchCapabilities({ refresh: true });
+      showSwarmToast(
+        res?.changed
+          ? `Harness MCP removed for ${agentDisplayLabel(id)}`
+          : `Harness MCP already off for ${agentDisplayLabel(id)}`,
+      );
+    } catch (err) {
+      if (id === "agy" && err?.code === "CONFIRM_REQUIRED") {
+        state.pendingAgyMcpAction = "unsync";
+      } else {
+        toast(`Harness MCP unsync failed: ${err.message || "error"}`);
+      }
+    } finally {
+      state.busyProviders.delete(id);
+      renderProvidersModal();
+    }
+  }
+
+  async function handleSyncAllProvidersMcp() {
+    if (state.syncAllBusy) return;
+    state.syncAllBusy = true;
+    renderProvidersModal();
+    try {
+      const res = await apiFetch("/api/providers/sync-all-mcp", {
+        method: "POST",
+        body: JSON.stringify({ includeAgy: false }),
+      });
+      await fetchCapabilities({ refresh: true });
+      const synced = Number(res?.syncedCount || 0);
+      const skipped = Number(res?.skippedCount || 0);
+      const failed = Number(res?.failedCount || 0);
+      const agySkipped = Array.isArray(res?.results)
+        && res.results.some((r) => r.id === "agy" && r.skipped && r.reason === "requires_confirm");
+      const parts = [`${synced} synced`, `${skipped} skipped`];
+      if (failed > 0) parts.push(`${failed} failed`);
+      const suffix = agySkipped ? " (AGY requires confirm)" : "";
+      showSwarmToast(`Sync All: ${parts.join(" · ")}${suffix}`, { durationMs: 4200 });
+    } catch (err) {
+      toast(`Sync All failed: ${err.message || "error"}`);
+    } finally {
+      state.syncAllBusy = false;
+      renderProvidersModal();
+    }
+  }
+
+  async function handleTestProvider(agentId, mode = "version") {
+    const id = normalizeAgentKey(agentId);
+    if (!id || state.providerTestPending.has(id)) return;
+    const normMode = mode === "live" ? "live" : "version";
+    state.providerTestPending.set(id, normMode);
+    renderProvidersModal();
+    try {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(id)}/test`, {
+        method: "POST",
+        body: JSON.stringify({ mode: normMode }),
+      });
+      state.providerTestResults.set(id, { ...res, mode: res?.mode || normMode, testedAt: Date.now() });
+      if (res?.version) {
+        state.providerVersions.set(id, String(res.version));
+        const agent = state.agentMap.get(id);
+        if (agent) agent.version = String(res.version);
+      }
+      if (normMode === "version" && res?.version) {
+        void fetchCapabilities({ refresh: false });
+      }
+    } catch (err) {
+      state.providerTestResults.set(id, {
+        ok: false,
+        mode: normMode,
+        agent: id,
+        error: err.message || "Test request failed",
+        diagnosis: {
+          category: "unknown",
+          summary: err.message || "Provider check failed",
+          fix: err.fix || "Verify the provider CLI configuration and retry.",
+          loginCommand: null,
+        },
+        testedAt: Date.now(),
+      });
+    } finally {
+      state.providerTestPending.delete(id);
+      renderProvidersModal();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Spawn Modal (fully data-driven via capabilities.agents[])
+  // -------------------------------------------------------------------------
+  function syncSpawnAgentCardsSelection() {
+    const sel = $("spawn-agent");
+    const cardsEl = $("spawn-agent-cards");
+    if (!sel || !cardsEl) return;
+    const current = sel.value;
+    cardsEl.querySelectorAll(".spawn-agent-card[data-spawn-agent]").forEach((btn) => {
+      const on = btn.dataset.spawnAgent === current;
+      btn.classList.toggle("is-selected", on);
+      btn.setAttribute("aria-checked", String(on));
+    });
+  }
+
+  function syncSpawnAgentOptions({ preferredAgent = "", allowKeepCurrent = true } = {}) {
+    const sel = $("spawn-agent");
+    const cardsEl = $("spawn-agent-cards");
+    if (!sel) return;
+
+    const agents = getAgentsList();
+    const enabledAgents = agents.filter((a) => a.enabled);
+    const list = enabledAgents.length > 0 ? enabledAgents : agents;
+    const prevVal = sel.value;
+
+    sel.innerHTML = list
+      .map((a) => {
+        const suffix = a.available ? "" : " (not installed)";
+        return `<option value="${esc(a.id)}"${a.available ? "" : " disabled"}>${esc(a.label)} (${esc(a.id)})${suffix}</option>`;
+      })
+      .join("");
+
+    const prefKey = normalizeAgentKey(preferredAgent);
+    const prefObj = prefKey ? list.find((a) => a.id === prefKey) : null;
+    const prevObj = allowKeepCurrent && prevVal ? list.find((a) => a.id === prevVal) : null;
+    const firstAvailable = list.find((a) => a.available) || null;
+    const chosen =
+      (prefObj && prefObj.available ? prefObj : null) ||
+      (prevObj && prevObj.available ? prevObj : null) ||
+      firstAvailable ||
+      (prevObj || list[0] || null);
+
+    if (chosen) {
+      sel.value = chosen.id;
+    }
+
+    if (cardsEl) {
+      cardsEl.innerHTML = list
+        .map((a) => {
+          const selected = chosen && a.id === chosen.id;
+          const unavail = !a.available;
+          const cls = [
+            "spawn-agent-card",
+            selected ? "is-selected" : "",
+            unavail ? "is-unavailable" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return `
+            <button type="button"
+              class="${cls}"
+              role="radio"
+              aria-checked="${selected ? "true" : "false"}"
+              data-agent="${esc(a.id)}"
+              data-spawn-agent="${esc(a.id)}"
+              data-testid="spawn-card-${esc(a.id)}"
+              title="${esc(unavail ? `${a.label} is not installed` : `Select ${a.label}`)}"
+              ${unavail ? " disabled" : ""}>
+              ${agentIconHtml(a.id, 14)}
+              <span>${esc(a.shortLabel)}</span>
+            </button>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  function updateSpawnAgentNotices() {
+    const noticesEl = $("spawn-agent-notices");
+    if (!noticesEl) return;
+    const agentId = $("spawn-agent")?.value || "";
+    const mode = $("spawn-mode")?.value || "readonly";
+    const agentObj = getAgentCapability(agentId);
+    if (!agentObj) {
+      noticesEl.classList.add("hidden");
+      noticesEl.innerHTML = "";
+      return;
+    }
+
+    const notices = [];
+    if (!agentObj.available) {
+      notices.push({
+        tone: "err",
+        text: `${agentObj.label} CLI was not detected. Open AI Providers to configure a custom executable path or copy the install command.`,
+      });
+    }
+    if (agentObj.experimental) {
+      notices.push({
+        tone: "warn",
+        text: `Experimental provider: ${agentObj.label} adapter is built from upstream CLI contract and may require verifying local CLI version.`,
+      });
+    }
+    if (mode === "readonly" && agentObj.readonlyEnforcement === "prompt-only") {
+      notices.push({
+        tone: "warn",
+        text: `Readonly note: ${agentObj.label} lacks a native read-only sandbox; readonly mode enforces prompt-only guardrails.`,
+      });
+    } else if (mode === "readonly" && agentObj.readonlyEnforcement === "tool-filtered") {
+      notices.push({
+        tone: "info",
+        text: `Readonly note: ${agentObj.label} restricts tools via a read-only agent profile on fresh runs (prompt-only on resume).`,
+      });
+    }
+
+    if (notices.length === 0) {
+      noticesEl.classList.add("hidden");
+      noticesEl.innerHTML = "";
+      return;
+    }
+    noticesEl.classList.remove("hidden");
+    noticesEl.innerHTML = notices
+      .map((n) => `<div class="spawn-notice ${esc(n.tone)}">${esc(n.text)}</div>`)
+      .join("");
+  }
+
   function updateSpawnModelList() {
     const datalist = $("spawn-model-list");
     const modelInput = $("spawn-model");
     if (!datalist) return;
-    const agent = $("spawn-agent")?.value || "claude";
-    const models = state.capabilities?.models?.[agent];
-    const defaultModel = state.capabilities?.models?.defaults?.[agent];
+    const agentId = $("spawn-agent")?.value || "claude";
+    const agentObj = getAgentCapability(agentId);
+    const caps = agentObj?.capabilities || {};
+    const models = agentObj?.models || state.capabilities?.models?.[agentId];
+    const defaultModel = agentObj?.defaultModel ?? state.capabilities?.models?.defaults?.[agentId];
     const list = Array.isArray(models) ? models : [];
-    datalist.innerHTML = list
-      .map((m) => `<option value="${esc(m)}"></option>`)
-      .join("");
+    datalist.innerHTML = buildModelDatalistOptionsHtml(agentObj, list);
     if (modelInput) {
       modelInput.placeholder = defaultModel ? `default (${defaultModel})` : "default";
     }
+
+    // Modes
+    const modeSel = $("spawn-mode");
+    if (modeSel && Array.isArray(agentObj?.modes) && agentObj.modes.length > 0) {
+      const prevMode = modeSel.value;
+      const desired = agentObj.modes;
+      const existingVals = [...modeSel.options].map((o) => o.value);
+      if (existingVals.join(",") !== desired.join(",")) {
+        modeSel.innerHTML = desired.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      }
+      if (desired.includes(prevMode)) {
+        modeSel.value = prevMode;
+      }
+    }
+
+    // Efforts
+    const effortSel = $("spawn-effort");
+    const effortField = effortSel?.closest('[data-spawn-field="effort"]');
+    if (effortSel) {
+      const supportsEffort = caps.supportsEffort !== false;
+      const efforts = Array.isArray(agentObj?.efforts) && agentObj.efforts.length > 0
+        ? agentObj.efforts
+        : ["low", "medium", "high", "xhigh"];
+      const prevEffort = effortSel.value;
+      effortSel.innerHTML = [
+        `<option value="">default</option>`,
+        ...efforts.map((ef) => `<option value="${esc(ef)}">${esc(ef)}</option>`),
+      ].join("");
+      effortSel.value = efforts.includes(prevEffort) ? prevEffort : "";
+      effortSel.disabled = !supportsEffort;
+      effortField?.classList.toggle("is-disabled", !supportsEffort);
+    }
+
+    // Context Window
     const ctxInput = $("spawn-context");
+    const ctxField = ctxInput?.closest('[data-spawn-field="contextWindow"]');
     if (ctxInput) {
-      if (agent === "claude") {
+      const supportsCtx = caps.supportsContextWindow ?? (agentId === "claude" || agentId === "codex");
+      ctxInput.disabled = !supportsCtx;
+      ctxField?.classList.toggle("hidden", !supportsCtx);
+      if (!supportsCtx) {
+        ctxInput.value = "";
+        ctxInput.placeholder = "Managed by CLI";
+      } else if (agentId === "claude") {
         const cCtx = String(state.settings?.claudeContextWindow || "1m").toUpperCase();
         ctxInput.placeholder = cCtx === "DEFAULT" ? "Default (CLI)" : `Default (${cCtx})`;
       } else {
@@ -2430,30 +3853,72 @@
         ctxInput.placeholder = `Default (${label})`;
       }
     }
+
+    // Service Tier
     const tierSel = $("spawn-service-tier");
+    const tierField = tierSel?.closest('[data-spawn-field="serviceTier"]');
     if (tierSel) {
-      const isCodex = agent === "codex";
-      tierSel.disabled = !isCodex;
-      if (!isCodex) tierSel.value = "";
+      const supportsTier = caps.supportsServiceTier ?? (agentId === "codex");
+      tierSel.disabled = !supportsTier;
+      tierField?.classList.toggle("hidden", !supportsTier);
+      if (!supportsTier) tierSel.value = "";
     }
+
+    // Official Plugins / Chrome
+    const pluginsCb = $("spawn-official-plugins");
+    const pluginsField = pluginsCb?.closest('[data-spawn-field="officialPlugins"]');
+    if (pluginsCb) {
+      const supportsPlugins = caps.supportsOfficialPlugins ?? (agentId === "claude" || agentId === "codex");
+      pluginsCb.disabled = !supportsPlugins;
+      pluginsField?.classList.toggle("hidden", !supportsPlugins);
+    }
+
+    syncSpawnAgentCardsSelection();
+    updateSpawnAgentNotices();
   }
 
   function updateSpawnCapabilityHint() {
     const hintEl = $("spawn-cap-hint");
     if (!hintEl) return;
-    const agent = $("spawn-agent").value;
-    const cap = state.capabilities?.[agent];
-    if (!cap) {
+    const agentId = $("spawn-agent")?.value || "";
+    const agentObj = getAgentCapability(agentId);
+    const legacyCap = state.capabilities?.[agentId];
+    if (agentObj) {
+      hintEl.textContent = agentObj.available
+        ? `Detected (${agentObj.binSource || "ok"})`
+        : `${agentObj.label} binary not found (configure in AI Providers)`;
+      return;
+    }
+    if (!legacyCap) {
       hintEl.textContent = "";
       return;
     }
-    hintEl.textContent = cap.available
-      ? `Detected (${cap.source || "ok"})`
-      : `${agent} binary not found (override via env or install CLI)`;
+    hintEl.textContent = legacyCap.available
+      ? `Detected (${legacyCap.source || "ok"})`
+      : `${agentId} binary not found (override via env or install CLI)`;
   }
 
-  function openSpawnModal({ parentRunId = "", cwd = "" } = {}) {
+  function selectOptionIfPresent(selectEl, val) {
+    if (!selectEl || !val) return false;
+    const str = String(val);
+    if ([...selectEl.options].some((o) => o.value === str && !o.disabled)) {
+      selectEl.value = str;
+      return true;
+    }
+    return false;
+  }
+
+  function openSpawnModal({ parentRunId = "", cwd = "", rerunFrom = null } = {}) {
     state.spawnModalOpen = true;
+    state.spawnModalOrigin = rerunFrom ? "rerun" : parentRunId ? "child" : "spawn";
+    const modalTitle = $("spawn-modal-title");
+    if (modalTitle) {
+      modalTitle.textContent = rerunFrom
+        ? "Re-run Subagent"
+        : parentRunId
+          ? "Spawn Child Subagent"
+          : "Spawn External Subagent";
+    }
     $("spawn-error").classList.add("hidden");
     $("spawn-error").textContent = "";
     $("spawn-title").value = "";
@@ -2488,10 +3953,59 @@
       opts.push(`<option value="${esc(r.runId)}">${esc(r.title || r.runId)} (${esc(r.agent)}, D${esc(finiteNumOrZero(r.depth))})</option>`);
     }
     parentSel.innerHTML = opts.join("");
-    parentSel.value = parentRunId || "";
+    parentSel.value = rerunFrom ? "" : parentRunId || "";
+
+    const lastPrefs = !rerunFrom && !parentRunId ? loadLastSpawnPrefs() : null;
+    const parentRun = parentRunId
+      ? state.runsById.get(parentRunId) || (state.detailRun?.runId === parentRunId ? state.detailRun : null)
+      : null;
+    const preferredAgent = rerunFrom
+      ? rerunFrom.agent || ""
+      : parentRun
+        ? parentRun.agent || ""
+        : lastPrefs?.agent || "";
+    syncSpawnAgentOptions({ preferredAgent, allowKeepCurrent: false });
 
     updateSpawnCapabilityHint();
     updateSpawnModelList();
+
+    const selectedAgent = $("spawn-agent")?.value || "";
+    if (rerunFrom) {
+      const sameAgent = !rerunFrom.agent || normalizeAgentKey(rerunFrom.agent) === selectedAgent;
+      const { mode: normMode, hasFull } = normalizeSpawnMode(rerunFrom.mode);
+      selectOptionIfPresent($("spawn-mode"), normMode);
+      const srcModel = rerunFrom.model || rerunFrom.resolvedModel || "";
+      if (sameAgent && srcModel) $("spawn-model").value = srcModel;
+      if (rerunFrom.effort) selectOptionIfPresent($("spawn-effort"), rerunFrom.effort);
+      const srcTier = rerunFrom.serviceTier || rerunFrom.resolvedServiceTier || "";
+      if (sameAgent && srcTier && $("spawn-service-tier") && !$("spawn-service-tier").disabled) {
+        selectOptionIfPresent($("spawn-service-tier"), srcTier);
+      }
+      if (sameAgent && rerunFrom.contextWindow && $("spawn-context") && !$("spawn-context").disabled) {
+        $("spawn-context").value = String(rerunFrom.contextWindow);
+      }
+      $("spawn-cwd").value = rerunFrom.cwd || resolveDefaultCwd();
+      $("spawn-title").value = rerunFrom.title || "";
+      $("spawn-prompt").value = rerunFrom.prompt || "";
+      if ($("spawn-full-access")) {
+        $("spawn-full-access").checked = hasFull || rerunFrom.dangerFullAccess === true;
+      }
+      updateSpawnAgentNotices();
+    } else if (!parentRunId && lastPrefs) {
+      if (lastPrefs.mode) selectOptionIfPresent($("spawn-mode"), lastPrefs.mode);
+      if (typeof lastPrefs.cwd === "string" && lastPrefs.cwd.trim()) {
+        $("spawn-cwd").value = lastPrefs.cwd.trim();
+      }
+      if (selectedAgent && normalizeAgentKey(lastPrefs.agent) === selectedAgent) {
+        if (typeof lastPrefs.model === "string") $("spawn-model").value = lastPrefs.model;
+        if (lastPrefs.effort) selectOptionIfPresent($("spawn-effort"), lastPrefs.effort);
+        if (lastPrefs.serviceTier && $("spawn-service-tier") && !$("spawn-service-tier").disabled) {
+          selectOptionIfPresent($("spawn-service-tier"), lastPrefs.serviceTier);
+        }
+      }
+      updateSpawnAgentNotices();
+    }
+
     $("spawn-modal").classList.remove("hidden");
     $("spawn-prompt").focus();
   }
@@ -2509,6 +4023,8 @@
     errEl.textContent = "";
 
     const agent = $("spawn-agent").value;
+    const agentObj = getAgentCapability(agent);
+    const caps = agentObj?.capabilities || {};
     const mode = $("spawn-mode").value;
     const model = $("spawn-model").value.trim();
     const effort = $("spawn-effort").value.trim();
@@ -2527,26 +4043,37 @@
     const worktree = Boolean($("spawn-worktree")?.checked);
     const prompt = $("spawn-prompt").value;
 
+    if (!agent) {
+      errEl.textContent = "No active AI provider selected.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+
     if (!prompt.trim() && mode !== "review") {
       errEl.textContent = "Prompt is required unless mode is review.";
       errEl.classList.remove("hidden");
       return;
     }
 
+    const supportsTier = caps.supportsServiceTier ?? (agent === "codex");
+    const supportsCtx = caps.supportsContextWindow ?? (agent === "claude" || agent === "codex");
+    const supportsPlugins = caps.supportsOfficialPlugins ?? (agent === "claude" || agent === "codex");
+    const supportsChrome = caps.supportsChrome ?? (agent === "claude");
+
     const spawnPayload = {
       agent,
       mode,
       model: model || undefined,
       effort: effort || undefined,
-      serviceTier: agent === "codex" && serviceTier ? serviceTier : undefined,
+      serviceTier: supportsTier && serviceTier ? serviceTier : undefined,
       title: title || undefined,
       cwd: cwd || undefined,
       parentRunId: parentRunId || undefined,
       conversationId: state.conversationId || undefined,
-      contextWindow: contextWindow || undefined,
+      contextWindow: supportsCtx && contextWindow ? contextWindow : undefined,
       dangerFullAccess,
-      enableOfficialPlugins,
-      enableChrome: agent === "claude" ? enableOfficialPlugins && state.settings.claudeChromeEnabled !== false : undefined,
+      enableOfficialPlugins: supportsPlugins ? enableOfficialPlugins : undefined,
+      enableChrome: supportsChrome ? enableOfficialPlugins && state.settings.claudeChromeEnabled !== false : undefined,
       worktree,
       prompt,
       caller: "panel",
@@ -2566,8 +4093,18 @@
         method: "POST",
         body: JSON.stringify(spawnPayload),
       });
+      if (state.spawnModalOrigin === "spawn") {
+        saveLastSpawnPrefs({
+          agent,
+          model,
+          effort,
+          mode,
+          cwd,
+          serviceTier: supportsTier ? serviceTier : "",
+        });
+      }
       closeSpawnModal();
-      toast(`Spawned ${agent}: ${res.run?.title || res.run?.runId || "started"}`);
+      toast(`Spawned ${agentShortLabel(agent)}: ${res.run?.title || res.run?.runId || "started"}`);
       await fetchRuns({ force: true });
       scheduleNextPoll();
       if (state.view === "detail" && state.selectedRunId) {
@@ -2585,7 +4122,7 @@
   // Data fetching & conditional live polling
   // -------------------------------------------------------------------------
   function isUiBusyForReload() {
-    if (state.spawnModalOpen || state.exportModalOpen) return true;
+    if (state.spawnModalOpen || state.providersModalOpen || state.exportModalOpen) return true;
     const fu = $("followup-prompt")?.value?.trim();
     const qa = $("question-answer-input")?.value?.trim();
     return Boolean(fu || qa);
@@ -2649,19 +4186,56 @@
     }
   }
 
-  async function fetchCapabilities() {
+  function applyCapabilities(cap) {
+    if (!cap || typeof cap !== "object") return;
+    state.capabilities = cap;
+    if (Array.isArray(cap.agents) && cap.agents.length > 0) {
+      const nextAgents = cap.agents.map((a) => {
+        const copy = { ...a };
+        const prev = state.agentMap.get(copy.id);
+        if (copy.version) {
+          state.providerVersions.set(copy.id, String(copy.version));
+        } else if (prev && prev.bin === copy.bin && state.providerVersions.has(copy.id)) {
+          copy.version = state.providerVersions.get(copy.id);
+        }
+        if (state.inFlightAgentToggles.has(copy.id)) {
+          if (prev) {
+            copy.enabled = prev.enabled;
+            copy.enabledSource = prev.enabledSource;
+          }
+        }
+        return copy;
+      });
+      state.agents = nextAgents;
+      state.agentMap = new Map(nextAgents.map((a) => [a.id, a]));
+    }
+    if (cap.uiVersion) {
+      checkUiHotReload(cap.uiVersion);
+    }
+    if (cap.settings) {
+      applySettings(cap.settings, { fromCapabilities: true });
+    } else {
+      renderProviderUiAll({ preserveInputs: true });
+    }
+    updateSpawnCapabilityHint();
+    updateSpawnModelList();
+  }
+
+  async function fetchCapabilities({ refresh = false } = {}) {
+    if (state.capabilitiesInFlight && !refresh) return;
+    const reqSeq = ++state.capabilitiesReqSeq;
+    state.capabilitiesInFlight = true;
     try {
-      state.capabilities = await apiFetch("/api/capabilities", { method: "GET" });
-      if (state.capabilities?.uiVersion) {
-        checkUiHotReload(state.capabilities.uiVersion);
-      }
-      if (state.capabilities?.settings) {
-        applySettings(state.capabilities.settings);
-      }
-      updateSpawnCapabilityHint();
-      updateSpawnModelList();
+      const url = refresh ? "/api/capabilities?refresh=1" : "/api/capabilities";
+      const cap = await apiFetch(url, { method: "GET" });
+      if (reqSeq !== state.capabilitiesReqSeq) return;
+      applyCapabilities(cap);
     } catch {
       // Ignore transient capabilities errors
+    } finally {
+      if (reqSeq === state.capabilitiesReqSeq) {
+        state.capabilitiesInFlight = false;
+      }
     }
   }
 
@@ -2670,6 +4244,7 @@
     if (runsInFlightCount > 0 && !force) return;
     const reqSeq = ++state.runsReqSeq;
     const reqScope = activeConversationScope();
+    const startSettingsSeq = state.settingsClientSeq;
     runsInFlightCount += 1;
     try {
       const params = new URLSearchParams();
@@ -2694,7 +4269,7 @@
         updateLiveIndicator();
         return;
       }
-      applyRunsSnapshot(data);
+      applyRunsSnapshot(data, { skipSettings: startSettingsSeq !== state.settingsClientSeq });
     } catch {
       updateLiveIndicator();
     } finally {
@@ -2702,7 +4277,7 @@
     }
   }
 
-  function applyRunsSnapshot(data) {
+  function applyRunsSnapshot(data, { skipSettings = false } = {}) {
     if (!data || !Array.isArray(data.runs)) return;
     state.lastOk = Date.now();
     state.lastSig = typeof data.sig === "string" ? data.sig : "";
@@ -2712,7 +4287,7 @@
     state.tree = Array.isArray(data.tree) ? data.tree : [];
     state.roots = Array.isArray(data.roots) ? data.roots : [];
     if (data.runsDir) state.runsDir = data.runsDir;
-    if (data.settings) applySettings(data.settings);
+    if (data.settings && !skipSettings) applySettings(data.settings);
     state.summary = data.summary || { running: 0, done: 0, stopped: 0, failed: 0, total: data.runs.length };
     updateLiveIndicator();
     renderHeaderCountsAndButtons();
@@ -2735,7 +4310,7 @@
         void fetchRunDetail(state.selectedRunId);
         return;
       }
-      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${data.epoch ?? ""}`;
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${found.errorDiagnosis?.category || ""}:${found.mcpInjected ? 1 : 0}:${data.epoch ?? ""}`;
       if (nextKey !== state.detailKey) {
         void fetchRunDetail(state.selectedRunId);
       }
@@ -2761,7 +4336,7 @@
       const prevLen = state.detailEvents.length;
       state.detailEvents = Array.isArray(data.events) ? data.events : [];
       state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
-      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}`;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}:${data.run.errorDiagnosis?.category || ""}:${data.run.mcpInjected ? 1 : 0}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
     } catch (err) {
@@ -2921,7 +4496,7 @@
         const stillActive = ACTIVE_STATUSES.has(state.detailRun.status);
         btn.disabled = stillActive
           ? pendingSteerRuns.has(targetRunId)
-          : !state.detailRun.sessionId;
+          : !state.detailRun.sessionId || isAgentDisabled(state.detailRun.agent);
       }
     }
   }
@@ -2929,6 +4504,10 @@
   async function handleSteerSubmit() {
     const targetRunId = state.selectedRunId;
     if (!targetRunId) return;
+    if (isRunSteerUnreachable(state.detailRun)) {
+      toast("Live steer unavailable — no live channel or Harness MCP inbox attached");
+      return;
+    }
     if (pendingSteerRuns.has(targetRunId)) return;
     const inputEl = $("followup-prompt");
     const btn = $("btn-followup-send");
@@ -2962,11 +4541,15 @@
         state.runsReqSeq += 1;
         applyRunsSnapshot(res);
       }
-      toast(
-        res.delivered
-          ? `Steer delivered live (${res.deliveryMethod || "live"})`
-          : "Steer queued in run inbox",
-      );
+      if (res.deliveryMode === "unreachable") {
+        toast(res.warning || "Steer inbox unreachable — wait for completion to Follow-up");
+      } else {
+        toast(
+          res.delivered
+            ? `Steer delivered live (${res.deliveryMethod || "live"})`
+            : "Steer queued in Harness MCP inbox",
+        );
+      }
       if (state.view === "detail" && state.selectedRunId === targetRunId) {
         await fetchRunDetail(targetRunId, { forceRender: true });
       }
@@ -2977,8 +4560,8 @@
       if (state.view === "detail" && state.selectedRunId === targetRunId && state.detailRun) {
         const stillActive = ACTIVE_STATUSES.has(state.detailRun.status);
         btn.disabled = stillActive
-          ? false
-          : !state.detailRun.sessionId || pendingFollowUpRuns.has(targetRunId);
+          ? isRunSteerUnreachable(state.detailRun)
+          : !state.detailRun.sessionId || isAgentDisabled(state.detailRun.agent) || pendingFollowUpRuns.has(targetRunId);
       }
     }
   }
@@ -3231,6 +4814,17 @@
     switchScope("all");
   });
 
+  $("btn-empty-clear-filters")?.addEventListener("click", () => {
+    clearAllBoardFilters();
+  });
+
+  $("agent-filter-banner")?.addEventListener("click", (e) => {
+    const clearBtn = e.target.closest("[data-clear-agent-filter]");
+    if (clearBtn) {
+      setAgentFilter("all");
+    }
+  });
+
   $("toggle-auto-timeout")?.addEventListener("change", (e) => {
     void handleUpdateSettings({ autoTimeoutEnabled: Boolean(e.target.checked) });
   });
@@ -3254,6 +4848,134 @@
     renderActiveBoardTab({ force: true });
   });
 
+  $("btn-providers")?.addEventListener("click", openProvidersModal);
+  $("btn-providers-close")?.addEventListener("click", closeProvidersModal);
+  $("btn-providers-done")?.addEventListener("click", closeProvidersModal);
+  $("btn-providers-sync-all")?.addEventListener("click", () => {
+    void handleSyncAllProvidersMcp();
+  });
+  $("btn-providers-refresh")?.addEventListener("click", () => {
+    void fetchCapabilities({ refresh: true }).then(() => {
+      renderProvidersModal();
+      toast("Refreshed AI providers");
+    });
+  });
+  $("providers-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("providers-modal")) closeProvidersModal();
+  });
+
+  $("provider-strip")?.addEventListener("click", (e) => {
+    const gearBtn = e.target.closest("[data-open-providers]");
+    if (gearBtn) {
+      openProvidersModal();
+      return;
+    }
+    const clearBtn = e.target.closest("[data-clear-agent-filter]");
+    if (clearBtn) {
+      setAgentFilter("all");
+      return;
+    }
+    const pill = e.target.closest("[data-provider-filter]");
+    if (!pill) return;
+    const id = pill.dataset.providerFilter;
+    if (!id) return;
+    setAgentFilter(id);
+  });
+
+  $("providers-list")?.addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy]");
+    if (copyBtn) {
+      e.stopPropagation();
+      void copyText(copyBtn.dataset.copy, copyBtn.dataset.copyLabel || "Copied");
+      return;
+    }
+    const toggleBtn = e.target.closest("[data-provider-toggle]");
+    if (toggleBtn) {
+      e.stopPropagation();
+      const id = toggleBtn.dataset.providerToggle;
+      const agent = getAgentCapability(id);
+      if (!agent) return;
+      void toggleProviderEnabled(id, !agent.enabled);
+      return;
+    }
+    const expandBtn = e.target.closest("[data-provider-expand]");
+    if (expandBtn) {
+      e.stopPropagation();
+      const id = expandBtn.dataset.providerExpand;
+      if (state.expandedProviderConfigs.has(id)) {
+        state.expandedProviderConfigs.delete(id);
+        if (id === "agy") state.pendingAgyMcpAction = null;
+      } else {
+        state.expandedProviderConfigs.add(id);
+      }
+      renderProvidersModal();
+      return;
+    }
+    const clearOvBtn = e.target.closest("[data-provider-clear-override]");
+    if (clearOvBtn) {
+      e.stopPropagation();
+      void handleClearProviderOverrides(clearOvBtn.dataset.providerClearOverride);
+      return;
+    }
+    const testCliBtn = e.target.closest("[data-provider-test-cli]");
+    if (testCliBtn) {
+      e.stopPropagation();
+      void handleTestProvider(testCliBtn.dataset.providerTestCli, "version");
+      return;
+    }
+    const testLiveBtn = e.target.closest("[data-provider-test-live]");
+    if (testLiveBtn) {
+      e.stopPropagation();
+      void handleTestProvider(testLiveBtn.dataset.providerTestLive, "live");
+      return;
+    }
+    const syncConfirmBtn = e.target.closest("[data-provider-sync-confirm]");
+    if (syncConfirmBtn) {
+      e.stopPropagation();
+      void handleSyncProviderMcp(syncConfirmBtn.dataset.providerSyncConfirm, { confirm: true });
+      return;
+    }
+    const unsyncConfirmBtn = e.target.closest("[data-provider-unsync-confirm]");
+    if (unsyncConfirmBtn) {
+      e.stopPropagation();
+      void handleUnsyncProviderMcp(unsyncConfirmBtn.dataset.providerUnsyncConfirm, { confirm: true });
+      return;
+    }
+    const mcpCancelBtn = e.target.closest("[data-provider-mcp-cancel]");
+    if (mcpCancelBtn) {
+      e.stopPropagation();
+      state.pendingAgyMcpAction = null;
+      renderProvidersModal();
+      return;
+    }
+    const unsyncBtn = e.target.closest("[data-provider-unsync-mcp]");
+    if (unsyncBtn) {
+      e.stopPropagation();
+      void handleUnsyncProviderMcp(unsyncBtn.dataset.providerUnsyncMcp, { confirm: false });
+      return;
+    }
+    const syncBtn = e.target.closest("[data-provider-sync-mcp]");
+    if (syncBtn) {
+      e.stopPropagation();
+      void handleSyncProviderMcp(syncBtn.dataset.providerSyncMcp, { confirm: false });
+    }
+  });
+
+  $("providers-list")?.addEventListener("submit", (e) => {
+    const form = e.target.closest("[data-provider-override-form]");
+    if (!form) return;
+    e.preventDefault();
+    void handleSaveProviderOverrides(form.dataset.providerOverrideForm, form);
+  });
+
+  $("swarm-toast")?.addEventListener("click", (e) => {
+    const undoBtn = e.target.closest("[data-undo-agent]");
+    if (!undoBtn || !state.undoToastState?.agentId) return;
+    const { agentId, prevEnabled } = state.undoToastState;
+    hideUndoToast();
+    void toggleProviderEnabled(agentId, prevEnabled, { isUndo: true });
+  });
+
   $("btn-spawn").addEventListener("click", () => openSpawnModal());
   $("btn-empty-spawn").addEventListener("click", () => openSpawnModal());
   $("btn-spawn-close").addEventListener("click", closeSpawnModal);
@@ -3261,6 +4983,19 @@
   $("spawn-agent").addEventListener("change", () => {
     updateSpawnCapabilityHint();
     updateSpawnModelList();
+  });
+  $("spawn-mode")?.addEventListener("change", () => {
+    updateSpawnAgentNotices();
+  });
+  $("spawn-agent-cards")?.addEventListener("click", (e) => {
+    const card = e.target.closest(".spawn-agent-card[data-spawn-agent]");
+    if (!card || card.disabled) return;
+    const id = card.dataset.spawnAgent;
+    const sel = $("spawn-agent");
+    if (sel && id) {
+      sel.value = id;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
   });
 
   $("spawn-modal").addEventListener("click", (e) => {
@@ -3309,6 +5044,13 @@
     if (killBtn) {
       e.stopPropagation();
       void handleKillRun(killBtn.dataset.killId);
+      return;
+    }
+    const rerunBtn = e.target.closest("[data-rerun-id]");
+    if (rerunBtn) {
+      e.stopPropagation();
+      const src = state.runsById.get(rerunBtn.dataset.rerunId);
+      if (src) openSpawnModal({ rerunFrom: src });
       return;
     }
     const card = e.target.closest(".run-card[data-run-id]");
@@ -3526,6 +5268,17 @@
     if (state.selectedRunId) void handleDisableRunTimeout(state.selectedRunId);
   });
 
+  $("btn-rerun")?.addEventListener("click", () => {
+    if (state.detailRun) openSpawnModal({ rerunFrom: state.detailRun });
+  });
+
+  $("detail-diagnosis-card")?.addEventListener("click", (e) => {
+    const copyBtn = e.target.closest("[data-copy]");
+    if (copyBtn) {
+      void copyText(copyBtn.dataset.copy, copyBtn.dataset.copyLabel || "Copied");
+    }
+  });
+
   $("btn-export-md")?.addEventListener("click", () => {
     if (state.selectedRunId) void handleExportMarkdown(state.selectedRunId);
   });
@@ -3739,6 +5492,10 @@
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (state.providersModalOpen) {
+        closeProvidersModal();
+        return;
+      }
       if (state.exportModalOpen) {
         closeExportModal();
         return;
@@ -3760,6 +5517,7 @@
       state.view === "board" &&
       state.activeTab === "graph" &&
       !state.spawnModalOpen &&
+      !state.providersModalOpen &&
       !e.target.matches("input, select, textarea, button, [role='tab']")
     ) {
       if (e.key === " ") {
@@ -3797,7 +5555,10 @@
       state.activeTab = restored.activeTab;
     }
   }
+  ensureAgentsInitialized();
   renderScopeBar();
+  renderProvidersHeaderButton();
+  renderProviderStrip();
   switchTab(state.activeTab);
   void fetchCapabilities();
   void fetchRuns({ force: true }).finally(() => {

@@ -9,6 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import * as store from "../../lib/store.mjs";
+import { PROVIDER_ORDER } from "../../lib/providers.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..", "..");
@@ -32,6 +33,10 @@ function makeSandbox(t, prefix = "ext-swarm-v21-") {
     ...process.env,
     AGY_SWARM_CONSOLE_DIR: swarmRoot,
   };
+  for (const key of [
+    "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
+    "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",
+  ]) delete env[key];
   delete env.EXTERNAL_SWARM_PARENT_RUN_ID;
   delete env.EXTERNAL_SWARM_ROOT_RUN_ID;
   delete env.EXTERNAL_SWARM_CALLER;
@@ -211,6 +216,77 @@ function callTool(mcp, name, args = {}) {
     return { isError: Boolean(res.result.isError), payload };
   });
 }
+
+test("MCP settings reads and updates the provider matrix and steer reports reachability", async (t) => {
+  const sb = makeSandbox(t);
+  const home = path.join(sb.root, "home");
+  fs.mkdirSync(home);
+  Object.assign(sb.env, { HOME: home, USERPROFILE: home, CLAUDE_BIN: process.execPath,
+    ANTIGRAVITY_CONFIG_DIR: path.join(home, "antigravity"), CLAUDE_CONFIG_PATH: path.join(home, "claude.json") });
+  const mcp = createMcpClient({ env: sb.env });
+  t.after(() => mcp.forceKill());
+  await mcp.initialize();
+  try {
+    for (const args of [{}, { enabledAgents: { claude: false } }]) {
+      const { isError, payload } = await callTool(mcp, "external_swarm_settings", args);
+      assert.equal(isError, false);
+      assert.deepEqual(payload.agents.map(({ id }) => id), PROVIDER_ORDER);
+      for (const row of payload.agents) {
+        assert.deepEqual(Object.keys(row).sort(), [
+          "available", "defaultModel", "enabled", "id", "label", "liveSteer", "mcpRegistered", "readonlyEnforcement",
+        ]);
+        assert.equal(row.enabled, payload.settings.enabledAgents[row.id]);
+        assert.equal(typeof row.mcpRegistered, "boolean");
+        assert.equal(row.liveSteer, ["claude", "codex"].includes(row.id));
+      }
+      assert.equal(payload.agents[0].available, true);
+      assert.equal(payload.agents[0].enabled, args.enabledAgents === undefined);
+    }
+    for (const [agent, mcpInjected, mode] of [["claude", true, "inbox"], ["agy", false, "unreachable"]]) {
+      const { runId } = store.createRun({ agent, mcpInjected, cwd: sb.workDir, runsDir: sb.runsDir });
+      const { isError, payload } = await callTool(mcp, "external_swarm_steer", { runId, message: "Continue" });
+      assert.equal(isError, false);
+      assert.equal(payload.delivered, false);
+      assert.equal(payload.deliveryMethod, "inbox-only");
+      assert.equal(payload.deliveryMode, mode);
+      assert.equal(Boolean(payload.warning), mode === "unreachable");
+    }
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("CLI doctor supports default, named and live probes with JSON and failure status", (t) => {
+  const sb = makeSandbox(t);
+  const kimi = createMockCli(sb.binDir, "kimi",
+    'if (process.argv.includes("--version")) console.log("Kimi v7.8.9"); else console.log(\'{"role":"assistant","content":"OK"}\');');
+  const env = { ...sb.env, HOME: sb.root, USERPROFILE: sb.root, KIMI_CODE_HOME: path.join(sb.root, "kimi-home"),
+    EXTERNAL_SWARM_ENABLED_AGENTS: "kimi", KIMI_BIN: kimi };
+  const run = (...args) => spawnSync(process.execPath, [DELEGATE_SCRIPT, "--doctor", ...args],
+    { env, cwd: PLUGIN_ROOT, encoding: "utf8", windowsHide: true });
+  for (const [flags, mode] of [
+    [["--json"], "version"], [["kimi", "--json"], "version"], [["kimi", "--live", "--json"], "live"],
+    [["--live", "--json"], "live"],
+  ]) {
+    const result = run(...flags);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.mode, mode);
+    assert.deepEqual(payload.results.map(({ agent }) => agent), ["kimi"]);
+    const [row] = payload.results;
+    assert.equal(row.enabled, true);
+    assert.equal(row.mcp.registered, false);
+    assert.equal(mode === "version" ? row.version : row.output, mode === "version" ? "7.8.9" : "OK");
+  }
+  assert.match(run().stdout, /Agent\s+Status\s+Version\/Model\s+Latency\s+MCP\s+Notes\/Fix/);
+  env.KIMI_BIN = path.join(sb.binDir, "missing");
+  const failed = run("kimi", "--json");
+  assert.equal(failed.status, 1);
+  assert.equal(JSON.parse(failed.stdout).results[0].diagnosis.category, "binary");
+  assert.equal(run("not-a-provider", "--json").status, 1);
+  assert.equal(fs.existsSync(sb.runsDir), false);
+});
 
 // ---------------------------------------------------------------------------
 // 1. hooks.json schema & swarm-hook.mjs lifecycle invariants

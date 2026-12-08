@@ -3,15 +3,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
+import { findProviderBin, getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
+import { discoverProviderModels } from "../lib/models.mjs";
+import { getProviderMcpStatus } from "../lib/host-mcp.mjs";
+import { isSwarmError, listProviders, normalizeAgentId, PROVIDER_ORDER, SwarmError } from "../lib/providers.mjs";
 import {
-  VALID_AGENTS,
   VALID_EFFORTS,
   VALID_MODES,
   VALID_SERVICE_TIERS,
   archiveExternalSwarmCodexThreads,
   spawnRun,
   steerRun,
+  testProvider,
 } from "../lib/runner.mjs";
 import {
   answerRunQuestion,
@@ -53,10 +56,24 @@ const CLI_ENABLE_TIMEOUT_WORDS = new Set([
   "enable",
 ]);
 
+const AGENT_OVERRIDE_FLAGS = new Map([
+  ["--set-agent-bin", "bin"], ["--set-agent-home", "homeDir"],
+  ["--set-agent-profile", "profile"], ["--set-agent-model", "defaultModel"],
+]);
+
+function requireAgent(raw) {
+  const id = normalizeAgentId(raw);
+  if (!id) throw new SwarmError("UNKNOWN_AGENT",
+    "Unsupported agent " + JSON.stringify(raw) + ". Expected one of: " + PROVIDER_ORDER.join(", ") + ".");
+  return id;
+}
+
 function printUsage() {
   const usage = [
     "Usage:",
-    "  node delegate.mjs <claude|codex> [options] -- <prompt>",
+    "  node delegate.mjs <claude|codex|agy|minimax|dsh|kimi> [options] -- <prompt>",
+    "  node delegate.mjs --agents [--json]",
+    "  node delegate.mjs --doctor [agent] [--live] [--json]",
     "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
     "  node delegate.mjs --status <runId> [--json]",
     "  node delegate.mjs --wait <runId[,runId2]> [--wait-mode any|all] [--timeout <sec>] [--json]",
@@ -76,7 +93,7 @@ function printUsage() {
     "  --cwd <dir>               Target working directory (default: current directory)",
     "  --mode <mode>             readonly (default) | write | review",
     "  --model <model>           Optional model override",
-    "  --effort <level>          Optional effort: low | medium | high | xhigh",
+    "  --effort <level>          Optional effort: low | medium | high | xhigh | max (provider-dependent)",
     "  --service-tier <tier>     Optional Codex speed tier: fast | priority | flex | default",
     "  --fast / --no-fast        Shortcut for --service-tier fast / default (Codex)",
     "  --title <text>            Short task title displayed in External Swarm panel",
@@ -85,7 +102,7 @@ function printUsage() {
     "  --parent-run-id <id>      Parent runId for task-tree lineage",
     "  --conversation-id <id>    Host conversation ID (auto-detected from ANTIGRAVITY_CONVERSATION_ID)",
     "  --this-chat               Scope --list / --clear-finished to current host conversation",
-    "  --caller <name>           Caller label (antigravity | claude | codex | cli | panel)",
+    "  --caller <name>           Caller label (provider ID, antigravity, cli, mcp, or panel)",
     "  --base <branch>           Base branch/ref for review mode",
     "  --uncommitted             Review uncommitted changes (review mode)",
     "  --timeout <sec|off>       Timeout in seconds (default: 3600, or 'off'/'infinite' for no timeout)",
@@ -101,6 +118,12 @@ function printUsage() {
     "  --official-plugins <on|off> Persistently enable/disable browser & official plugin bridging (default: on)",
     "  --auto-archive <on|off>   Persistently enable/disable auto-archiving completed Codex sessions (default: on)",
     "  --reset-config            Reset persistent settings back to built-in defaults",
+    "  --enable-agent <id>       Enable a provider (repeatable; aliases accepted)",
+    "  --disable-agent <id>      Disable a provider (repeatable; aliases accepted)",
+    "  --set-agent-bin <id>=<path>      Override binary; empty value clears",
+    "  --set-agent-home <id>=<path>     Override data directory; empty value clears",
+    "  --set-agent-profile <id>=<name>  Override profile; empty value clears",
+    "  --set-agent-model <id>=<model>   Override default model; empty value clears",
     "  --disable-timeout <runId> Disable auto-timeout for an active running subagent",
     "  --prompt <text>           Prompt text (use '-' to read from stdin)",
     "  --context <size>          Per-run context window override (Claude: 1m/200k/default; Codex: 666k/666000/default)",
@@ -210,6 +233,10 @@ function parseCliArgs(argv) {
     configEnableOfficialPlugins: undefined,
     configAutoArchiveSessions: undefined,
     configReset: false,
+    showAgents: false,
+    doctorLive: false,
+    enabledAgents: {},
+    agentOverrides: {},
     disableTimeoutRunId: "",
     prompt: "",
     promptFromStdin: false,
@@ -337,6 +364,19 @@ function parseCliArgs(argv) {
       opts.noTimeout = true;
       continue;
     }
+    if (arg === "--agents") {
+      opts.showAgents = true;
+      opts.action = "config";
+      continue;
+    }
+    if (arg === "--doctor") {
+      opts.action = "doctor";
+      continue;
+    }
+    if (arg === "--live") {
+      opts.doctorLive = true;
+      continue;
+    }
     if (arg === "--config" || arg === "--settings") {
       opts.action = "config";
       continue;
@@ -354,6 +394,22 @@ function parseCliArgs(argv) {
       }
       i += 1;
       switch (arg) {
+        case "--enable-agent":
+        case "--disable-agent":
+          opts.enabledAgents[requireAgent(value)] = arg === "--enable-agent";
+          opts.action = "config";
+          break;
+        case "--set-agent-bin":
+        case "--set-agent-home":
+        case "--set-agent-profile":
+        case "--set-agent-model": {
+          const eq = value.indexOf("=");
+          if (eq < 1) throw new SwarmError("INVALID_OVERRIDE", "Expected " + arg + " <id>=<value>.");
+          const id = requireAgent(value.slice(0, eq));
+          (opts.agentOverrides[id] ??= {})[AGENT_OVERRIDE_FLAGS.get(arg)] = value.slice(eq + 1);
+          opts.action = "config";
+          break;
+        }
         case "--cwd":
           opts.cwd = value;
           break;
@@ -585,6 +641,13 @@ function parseCliArgs(argv) {
     positionals.push(arg);
   }
 
+  if (opts.action === "doctor") {
+    if (positionals.length > 1) throw new Error("--doctor accepts at most one agent.");
+    opts.agent = positionals.length ? requireAgent(positionals[0]) : "";
+    return opts;
+  }
+  if (opts.doctorLive) throw new Error("--live requires --doctor.");
+
   if (opts.action === "answer" || opts.action === "steer") {
     if (!opts.answerText && !opts.answerFromStdin && positionals.length > 0) {
       opts.answerText = positionals.join(" ").trim();
@@ -597,25 +660,22 @@ function parseCliArgs(argv) {
   }
 
   if (positionals.length === 0) {
-    throw new Error("Missing target agent (<claude|codex>).");
+    throw new SwarmError("UNKNOWN_AGENT", "Missing target agent. Expected one of: " + PROVIDER_ORDER.join(", ") + ".");
   }
-  opts.agent = positionals[0].toLowerCase();
-  if (!VALID_AGENTS.has(opts.agent)) {
-    throw new Error(`Unsupported agent "${positionals[0]}". Expected "claude" or "codex".`);
-  }
+  opts.agent = requireAgent(positionals[0]);
   if (!opts.modeExplicit && (opts.uncommitted || opts.base)) {
     opts.mode = "review";
   }
   opts.mode = String(opts.mode).trim().toLowerCase();
   if (!VALID_MODES.has(opts.mode)) {
-    throw new Error(`Invalid --mode "${opts.mode}". Expected readonly, write, or review.`);
+    throw new SwarmError("MODE_UNSUPPORTED", `Invalid --mode "${opts.mode}". Expected readonly, write, or review.`, { agent: opts.agent });
   }
   if (opts.base && opts.uncommitted) {
     throw new Error("Cannot specify both --base and --uncommitted in review mode.");
   }
   opts.effort = String(opts.effort || "").trim().toLowerCase();
   if (opts.effort && !VALID_EFFORTS.has(opts.effort)) {
-    throw new Error(`Invalid --effort "${opts.effort}". Expected low, medium, high, or xhigh.`);
+    throw new SwarmError("MODE_UNSUPPORTED", `Invalid --effort "${opts.effort}". Expected low, medium, high, xhigh, or max.`, { agent: opts.agent });
   }
 
   if (!opts.prompt && !opts.promptFromStdin && positionals.length > 1) {
@@ -648,6 +708,58 @@ function formatTreeNodes(nodes, indent = 0, out = []) {
   return out;
 }
 
+async function printAgents(settings, json) {
+  const opts = { overrides: settings.agentOverrides };
+  const discovered = discoverProviderModels(opts);
+  const agents = listProviders().map((provider) => {
+    const { id, label, experimental, readonlyEnforcement } = provider;
+    const { available, bin, source } = findProviderBin(id, opts);
+    return {
+      id, label, enabled: settings.enabledAgents[id], enabledSource: settings.enabledAgentsSource[id],
+      available, bin, binSource: source, experimental, readonlyEnforcement,
+      override: settings.agentOverrides[id] ?? null, defaultModel: discovered.defaults[id],
+      models: discovered[id], mcp: getProviderMcpStatus(id, opts),
+    };
+  });
+  if (json) return writeOut(JSON.stringify({ ok: true, agents }, null, 2));
+  const header = "Agent     Enabled     Installed   MCP             Binary";
+  const lines = agents.map(({ id, enabled, available, mcp, bin }) =>
+    id.padEnd(10) + (enabled ? "yes" : "no").padEnd(12) + (available ? "yes" : "no").padEnd(12) +
+    (mcp.stale ? "stale" : mcp.registered ? "registered" : "not registered").padEnd(16) + (bin || "-"));
+  return writeOut([header, ...lines].join("\n"));
+}
+
+async function runDoctor(opts) {
+  const settings = readSettings();
+  const mode = opts.doctorLive ? "live" : "version";
+  const agents = opts.agent ? [opts.agent] : PROVIDER_ORDER.filter((id) => settings.enabledAgents[id]);
+  const results = [];
+  for (const id of agents) {
+    const res = await testProvider(id, { mode, agentOverrides: settings.agentOverrides });
+    results.push({
+      ...res, enabled: Boolean(settings.enabledAgents[id]),
+      mcp: getProviderMcpStatus(id, { overrides: settings.agentOverrides }),
+    });
+  }
+  const ok = results.every((result) => result.ok);
+  if (opts.json) {
+    await writeOut(JSON.stringify({ ok, mode, results }, null, 2));
+  } else {
+    const rows = [
+      ["Agent", "Status", "Version/Model", "Latency", "MCP", "Notes/Fix"],
+      ...results.map(({ agent, ok, version, model, elapsedMs, mcp, diagnosis, enabled, output }) => [
+        agent, ok ? "OK" : "Failed", version || model || "-", elapsedMs + " ms",
+        mcp.stale ? "stale" : mcp.registered ? "registered" : "not registered",
+        [!enabled ? "Disabled" : "", diagnosis?.fix || output].filter(Boolean).join("; ") || "-",
+      ]),
+    ];
+    const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
+    await writeOut(rows.map((row) => row.map((cell, column) =>
+      column === row.length - 1 ? cell : cell.padEnd(widths[column])).join("  ")).join("\n"));
+  }
+  process.exitCode = ok ? 0 : 1;
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
 
@@ -656,8 +768,12 @@ async function main() {
     process.exit(0);
   }
 
+  if (opts.action === "doctor") return runDoctor(opts);
+
   if (opts.action === "config") {
-    const hasUpdate =
+    const hasActivation = Object.keys(opts.enabledAgents).length > 0;
+    const hasOverrides = Object.keys(opts.agentOverrides).length > 0;
+    const hasUpdate = hasActivation || hasOverrides ||
       opts.configAutoTimeout !== undefined ||
       opts.configDefaultTimeoutSec !== undefined ||
       opts.configClaudeContextWindow !== undefined ||
@@ -680,8 +796,14 @@ async function main() {
           enableOfficialPlugins: opts.configEnableOfficialPlugins,
           autoArchiveSessions: opts.configAutoArchiveSessions,
           reset: opts.configReset,
+          ...(hasActivation ? { enabledAgents: opts.enabledAgents } : {}),
+          ...(hasOverrides ? { agentOverrides: opts.agentOverrides } : {}),
         })
       : readSettings();
+    if (opts.showAgents) {
+      await printAgents(settings, opts.json);
+      return;
+    }
     if (opts.json) {
       await writeOut(JSON.stringify({ ok: true, settings }, null, 2));
     } else {
@@ -981,9 +1103,9 @@ async function main() {
       const stateText = res.delivered
         ? `delivered live via ${res.deliveryMethod || "live-channel"}`
         : `queued (${res.deliveryMethod || "inbox-only"})`;
-      await writeOut(`Steered ${opts.steerRunId}: ${stateText}.`);
+      await writeOut(`Steered ${opts.steerRunId}: ${stateText}. Delivery mode: ${res.deliveryMode}.${res.warning ? "\nWarning: " + res.warning : ""}`);
     } else {
-      await writeErr(`Failed to steer ${opts.steerRunId}: ${res?.reason || "unknown error"}`);
+      await writeErr(`Failed to steer ${opts.steerRunId}: ${res?.reason || "unknown error"}. Delivery mode: ${res.deliveryMode}.${res.warning ? "\nWarning: " + res.warning : ""}`);
     }
     process.exit(res?.ok ? 0 : 1);
   }
@@ -1178,6 +1300,8 @@ async function main() {
     sessionId: result.sessionId,
     sessionArchived: Boolean(result.sessionArchived ?? result.meta?.sessionArchived),
     exitCode: result.exitCode,
+    status: result.status ?? result.meta?.status,
+    needsInput: Boolean(result.needsInput),
     timedOut: result.timedOut,
     timeoutSec: result.timeoutSec ?? result.meta?.timeoutSec ?? null,
     noTimeout: Boolean(result.noTimeout ?? result.meta?.noTimeout),
@@ -1226,7 +1350,18 @@ async function main() {
 }
 
 main().catch(async (err) => {
+  const args = process.argv.slice(2);
+  const delimiter = args.indexOf("--");
+  const json = (delimiter === -1 ? args : args.slice(0, delimiter)).includes("--json");
   const message = err instanceof Error ? err.message : String(err);
-  await writeErr(`delegate.mjs error: ${message}`);
+  if (isSwarmError(err)) {
+    if (json) {
+      await writeOut(JSON.stringify(err.toJSON(), null, 2));
+    } else {
+      await writeErr("delegate.mjs error [" + err.code + "]: " + message + (err.fix ? "\nFix: " + err.fix : ""));
+    }
+  } else {
+    await writeErr("delegate.mjs error: " + message);
+  }
   process.exit(1);
 });

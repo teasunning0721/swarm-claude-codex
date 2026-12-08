@@ -75,6 +75,10 @@ function makeSandboxEnv(t, prefix = "ext-swarm-sandbox-") {
   };
   delete env.ANTIGRAVITY_CONFIG_DIR;
   delete env.CLAUDE_CONFIG_PATH;
+  for (const key of [
+    "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN", "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME",
+    "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME", "EXTERNAL_SWARM_ENABLED_AGENTS", "CLAUDE_CONFIG_DIR",
+  ]) delete env[key];
   delete env.EXTERNAL_SWARM_PARENT_RUN_ID;
   delete env.EXTERNAL_SWARM_ROOT_RUN_ID;
   delete env.EXTERNAL_SWARM_CALLER;
