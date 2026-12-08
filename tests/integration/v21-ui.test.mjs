@@ -1839,6 +1839,11 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
   assert.equal(hcInit.sessionChecked, true);
 
   await cdp.click('[data-testid="host-context-src-sessionHistory"]');
+  await cdp.waitForFunction(() => {
+    const cb = document.querySelector('[data-testid="host-context-src-sessionHistory"]');
+    const sw = document.querySelector('[data-testid="host-context-master-switch"]');
+    return Boolean(cb && !cb.checked && !cb.disabled && sw && !sw.disabled);
+  });
   await waitForCondition(
     async () => {
       const s = await sidecar.fetchJson("/api/settings");
@@ -1848,9 +1853,10 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
   );
 
   await cdp.click('[data-testid="host-context-master-switch"]');
-  await cdp.waitForFunction(
-    () => document.querySelector('[data-testid="host-context-master-switch"]')?.getAttribute("aria-checked") === "false",
-  );
+  await cdp.waitForFunction(() => {
+    const sw = document.querySelector('[data-testid="host-context-master-switch"]');
+    return Boolean(sw && sw.getAttribute("aria-checked") === "false" && !sw.disabled);
+  });
   await waitForCondition(
     async () => {
       const s = await sidecar.fetchJson("/api/settings");
@@ -1861,9 +1867,10 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
 
   // Re-enable master switch for Spawn test
   await cdp.click('[data-testid="host-context-master-switch"]');
-  await cdp.waitForFunction(
-    () => document.querySelector('[data-testid="host-context-master-switch"]')?.getAttribute("aria-checked") === "true",
-  );
+  await cdp.waitForFunction(() => {
+    const sw = document.querySelector('[data-testid="host-context-master-switch"]');
+    return Boolean(sw && sw.getAttribute("aria-checked") === "true" && !sw.disabled);
+  });
 
   await cdp.click("#btn-providers-close");
   await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
