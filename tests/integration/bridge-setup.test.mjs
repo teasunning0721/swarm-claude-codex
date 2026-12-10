@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { findCodexBin, needsShellForBin } from "../../lib/paths.mjs";
 import { buildMcpInjectionArgs, followUpRun, spawnRun } from "../../lib/runner.mjs";
+import { getProviderMcpStatus, removeProviderMcp, resolveProviderMcpPaths, resolveProviderMcpTarget, syncProviderMcp } from "../../lib/host-mcp.mjs";
 import * as store from "../../lib/store.mjs";
 import {
   extractTomlSection,
@@ -817,11 +818,14 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
   const initRes = await mcp.initialize("2025-11-25", "claude-code");
   assert.equal(initRes.result.protocolVersion, "2025-11-25");
   assert.equal(initRes.result.serverInfo.name, "external-swarm");
+  assert.equal(initRes.result.serverInfo.version, "2.5.0");
 
   const pingRes = await mcp.request("ping", {});
   assert.deepEqual(pingRes.result, {});
 
   const listToolsRes = await mcp.request("tools/list", {});
+  assert.deepEqual(listToolsRes.result.tools.find((tool) => tool.name === "external_swarm_spawn").inputSchema.properties.agent.enum,
+    ["claude", "codex", "agy", "minimax", "dsh", "kimi", "grok"]);
   const toolNames = listToolsRes.result.tools.map((tool) => tool.name);
   assert.deepEqual(toolNames, [
     "external_swarm_spawn",
@@ -946,7 +950,7 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
     arguments: { agent: "codex", prompt: "SLEEP_30S", cwd: sb.workDir, wait: false },
   });
   const asyncSleepPayload = JSON.parse(asyncSleepRes.result.content[0].text);
-  assert.equal(asyncSleepPayload.ok, true);
+  assert.equal(asyncSleepPayload.ok, true, JSON.stringify(asyncSleepPayload));
   assert.equal(asyncSleepPayload.async, true);
   assert.ok(asyncSleepPayload.runId);
 
@@ -1212,4 +1216,116 @@ test("F6 extension: bundled rules/AGENTS.md packaging & --install-clis cross-pla
   );
   assert.equal(failReport.ok, false);
   assert.equal(failReport.steps.find((s) => s.target === "cli:codex")?.action, "install-failed");
+});
+
+test("Codex and Grok Build MCP timeout values round-trip and preserve valid TOML numbers", (t) => {
+  const sb = makeSandboxEnv(t);
+  const opts = { env: sb.env, homeDir: sb.home, pluginRoot: PLUGIN_ROOT };
+  for (const id of ["codex", "grok"]) {
+    const config = resolveProviderMcpTarget(id, { ...opts, flavor: "grok-build" }).path;
+    const options = { ...opts, flavor: "grok-build" };
+    const first = syncProviderMcp(id, options);
+    assert.equal(first.ok, true, first.error);
+    const initial = fs.readFileSync(config, "utf8");
+    assert.match(initial, /^tool_timeout_sec = 86400$/m);
+    if (id === "grok") {
+      assert.match(initial, /^startup_timeout_sec = 30$/m);
+      fs.writeFileSync(config, initial.replace("enabled = true", "enabled = false"));
+      assert.equal(getProviderMcpStatus(id, options).stale, true);
+      fs.writeFileSync(config, initial);
+    }
+    assert.equal(syncProviderMcp(id, options).changed, false);
+    for (const literal of ["6_000", "+6e2", "0x258", "0o1130", "0b1001011000", "600.5"]) {
+      const modified = initial.replace("= 86400", "= " + literal).replace("startup_timeout_sec = 30", "startup_timeout_sec = +4.5e1");
+      fs.writeFileSync(config, modified);
+      assert.equal(syncProviderMcp(id, options).changed, false, literal);
+      assert.equal(fs.readFileSync(config, "utf8"), modified);
+      assert.equal(getProviderMcpStatus(id, options).stale, false);
+    }
+    fs.writeFileSync(config, initial.replace("= 86400", "= 12").replace("startup_timeout_sec = 30", "startup_timeout_sec = 0"));
+    assert.equal(syncProviderMcp(id, options).changed, true);
+    assert.match(fs.readFileSync(config, "utf8"), /^tool_timeout_sec = 86400$/m);
+    assert.equal(removeProviderMcp(id, options).changed, true);
+    assert.equal(getProviderMcpStatus(id, options).registered, false);
+  }
+});
+
+test("Grok CLI MCP JSON changes only its entry and refuses ambiguous or corrupt config", (t) => {
+  const sb = makeSandboxEnv(t);
+  const opts = { env: { ...sb.env, GROK_HOME: path.join(sb.root, "grok-build") },
+    homeDir: sb.home, pluginRoot: PLUGIN_ROOT, flavor: "grok-cli" };
+  const [toml, json] = resolveProviderMcpPaths("grok", opts);
+  const source = '{"defaultModel":"grok-4.3","future":90071992547409931234,"mcp":{"custom":90071992547409931235,"servers":[{"id":"other","custom":90071992547409931236}]}}';
+  fs.mkdirSync(path.dirname(json), { recursive: true });
+  fs.writeFileSync(json, source);
+  const result = syncProviderMcp("grok", opts);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.path, json);
+  assert.ok(!fs.existsSync(toml));
+  assert.equal(fs.readFileSync(json + ".bak", "utf8"), source);
+  const next = fs.readFileSync(json, "utf8");
+  assert.ok(next.startsWith(source.slice(0, -3)));
+  assert.deepEqual(JSON.parse(next).mcp.servers[1], {
+    id: "external_swarm", label: "External Swarm", enabled: true, transport: "stdio",
+    command: process.execPath, args: [MCP_SERVER_SCRIPT], env: {},
+  });
+  assert.equal(syncProviderMcp("grok", opts).changed, false);
+  assert.equal(getProviderMcpStatus("grok", opts).registered, true);
+  fs.writeFileSync(json, next.replace(JSON.stringify(process.execPath), '""'));
+  assert.equal(getProviderMcpStatus("grok", opts).stale, true);
+  fs.writeFileSync(json, next);
+  assert.equal(getProviderMcpStatus("grok", { ...opts, flavor: "grok-build" }).registered, false);
+  assert.equal(removeProviderMcp("grok", { ...opts, flavor: "grok-build" }).path, json);
+  assert.equal(fs.readFileSync(json, "utf8"), source);
+  for (const invalid of ['{"mcp":', '{"mcp":4}', '{"mcp":{"servers":{}}}',
+    '{"mcp":{"servers":[{"id":"external_swarm"},{"id":"external_swarm"}]}}']) {
+    fs.writeFileSync(json, invalid);
+    for (const action of [syncProviderMcp, removeProviderMcp]) {
+      assert.equal(action("grok", opts).code, "MCP_CONFIG_CONFLICT");
+      assert.equal(fs.readFileSync(json, "utf8"), invalid);
+    }
+  }
+});
+
+test("Grok cold status never spawns, switching uses known flavor, and uninstall removes both targets", (t) => {
+  const sb = makeSandboxEnv(t);
+  const env = { ...sb.env };
+  const opts = { env, homeDir: sb.home, pluginRoot: PLUGIN_ROOT };
+  const calls = path.join(sb.root, "help-called");
+  const bin = path.join(sb.binDir, "grok.mjs");
+  fs.writeFileSync(bin, 'import fs from "node:fs"; fs.appendFileSync(' + JSON.stringify(calls) + ', "1"); console.log("OpenTUI");');
+  env.GROK_BIN = bin;
+  assert.ok(syncProviderMcp("grok", { ...opts, flavor: "grok-build" }).ok);
+  assert.equal(getProviderMcpStatus("grok", opts).flavor, "grok-build");
+  assert.ok(!fs.existsSync(calls));
+  assert.equal(syncProviderMcp("grok", opts).flavor, "grok-cli");
+  assert.equal(fs.readFileSync(calls, "utf8"), "1");
+  assert.equal(getProviderMcpStatus("grok", opts).flavor, "grok-cli");
+  assert.equal(getProviderMcpStatus("grok", { ...opts, env: { ...env, EXTERNAL_SWARM_GROK_FLAVOR: "grok-build" } }).flavor, "grok-build");
+  assert.equal(fs.readFileSync(calls, "utf8"), "1");
+  const removed = removeProviderMcp("grok", { ...opts, allTargets: true });
+  assert.equal(removed.ok, true, removed.error);
+  assert.deepEqual(new Set(removed.paths), new Set(resolveProviderMcpPaths("grok", opts)));
+  for (const flavor of ["grok-build", "grok-cli"]) {
+    assert.equal(getProviderMcpStatus("grok", { ...opts, flavor }).registered, false);
+    assert.ok(syncProviderMcp("grok", { ...opts, flavor }).ok);
+  }
+  delete env.GROK_BIN;
+  const uninstall = runSetup({ uninstall: true, yes: true, skipAntigravity: true, skipSkills: true,
+    skipClaude: true, skipCodex: true }, { ...opts, sourcePluginDir: PLUGIN_ROOT });
+  assert.equal(uninstall.ok, true);
+  for (const flavor of ["grok-build", "grok-cli"]) assert.equal(getProviderMcpStatus("grok", { ...opts, flavor }).registered, false);
+});
+
+test("Codex MCP default lifetime is independent of the run timer and forwards only Grok routing hints", (t) => {
+  const sb = makeSandboxEnv(t);
+  const env = { ...sb.env, GROK_BIN: "grok", GROK_HOME: "grok-home", EXTERNAL_SWARM_GROK_FLAVOR: "grok-cli",
+    GROK_API_KEY: "secret", XAI_API_KEY: "secret", GROK_MODEL: "other-model", GROK_BASE_URL: "proxy" };
+  for (const [source, expectedTimeout] of [["default", 86400], ["explicit", 760]]) {
+    const args = buildMcpInjectionArgs("codex", { env, timeoutSource: source, timeoutSec: 700, mcpServerPath: MCP_SERVER_SCRIPT });
+    const config = args.join("\n");
+    assert.ok(args.includes("mcp_servers.external_swarm.tool_timeout_sec=" + expectedTimeout));
+    for (const k of ["GROK_BIN", "GROK_HOME", "EXTERNAL_SWARM_GROK_FLAVOR"]) assert.ok(config.includes(k));
+    assert.doesNotMatch(config, /GROK_BASE_URL|GROK_API_KEY|XAI_API_KEY|GROK_MODEL|secret/);
+  }
 });

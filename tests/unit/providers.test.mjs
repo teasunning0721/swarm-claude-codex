@@ -12,8 +12,8 @@ import * as providers from "../../lib/providers.mjs";
 import * as models from "../../lib/models.mjs";
 import { PROVIDER_ORDER, SwarmError } from "../../lib/providers.mjs";
 import { getProviderConfigPaths, getRunsDir, getSwarmRoot } from "../../lib/paths.mjs";
-import { createRun, readRun, runDir, readSettings, updateRun, updateSettings } from "../../lib/store.mjs";
-import { getProviderMcpStatus, syncProviderMcp } from "../../lib/host-mcp.mjs";
+import { createRun, readRun, readRunEvents, runDir, readSettings, updateRun, updateSettings } from "../../lib/store.mjs";
+import { detectGrokFlavor, getCachedGrokFlavor, getProviderMcpStatus, syncProviderMcp } from "../../lib/host-mcp.mjs";
 import { getCliInstallPlan, runSetup } from "../../scripts/setup.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -126,7 +126,7 @@ test("Kimi real NDJSON: tool-bearing assistant text is not final and unreported 
   assert.ok(state.events.some((event) => event.label === "T-OK" && event.text.includes("Read")));
 });
 
-test("All six builders use their own protocol flags; long prompts use UTF-8 byte limits", (t) => {
+test("All seven builders use their own protocol flags; long prompts use UTF-8 byte limits", (t) => {
   const opts = { bin: process.execPath, prompt: "汉".repeat(7000), tempDir: sandbox(t).home, injectMcp: false };
   const agy = runner.buildProviderInvocation("agy", { ...opts, model: "gemini-4-carbon-low", effort: "high" });
   assert.deepEqual(agy.args, ["--output-format", "stream-json", "--print-timeout", "0s", "--mode", "plan", "--model", "gemini-4-carbon-low", "--input-format", "stream-json"]);
@@ -146,6 +146,7 @@ test("All six builders use their own protocol flags; long prompts use UTF-8 byte
   assert.ok(kimi.args.includes("--agent-file"));
   assert.equal(runner.buildProviderInvocation("cc", opts).args.includes("--verbose"), true);
   assert.equal(runner.buildProviderInvocation("gpt", opts).args.includes("exec"), true);
+  assert.ok(runner.buildProviderInvocation("grok", { ...opts, grokFlavor: "grok-build" }).args.includes("--prompt-file"));
 });
 
 test("MCP matches a parent PID directly or through up to six hops", () => {
@@ -167,7 +168,7 @@ test("MCP caller inference preserves Antigravity App and recognizes each CLI", (
     ["Antigravity", "antigravity"], ["antigravity-cli", "agy"], ["agy", "agy"],
     ["Claude Code", "claude"], ["Codex", "codex"], ["mcode", "minimax"],
     ["MiniMax Code", "minimax"], ["DeepSeek Harness", "dsh"], ["dsh", "dsh"],
-    ["Kimi Code", "kimi"], ["unknown", ""],
+    ["Kimi Code", "kimi"], ["Grok Build", "grok"], ["unknown", ""],
   ]) assert.equal(mcp.inferCallerFromClientInfo({ name }), expected);
 });
 
@@ -185,7 +186,7 @@ function sandbox(t) {
   return { home, env, runsDir: path.join(env.AGY_SWARM_CONSOLE_DIR, "runs") };
 }
 
-test("setup supports six install plans and verifies optional providers", (t) => {
+test("setup supports seven install plans and verifies optional providers", (t) => {
   for (const id of PROVIDER_ORDER) assert.equal(getCliInstallPlan(id).agent, id);
   assert.throws(() => getCliInstallPlan("unknown"), /Unsupported CLI agent/);
   const { home, env } = sandbox(t);
@@ -713,11 +714,11 @@ test("setup only auto-syncs detected optional CLIs and requires explicit AGY con
   const sb = sandbox(t);
   const ctx = { env: sb.env, homeDir: sb.home, sourcePluginDir: root };
   const opts = { yes: true, skipAntigravity: true, skipSkills: true };
-  for (const key of ["MINIMAX_BIN", "DSH_BIN", "KIMI_BIN"]) sb.env[key] = path.join(sb.home, "not-installed");
+  for (const key of ["MINIMAX_BIN", "DSH_BIN", "KIMI_BIN", "GROK_BIN"]) sb.env[key] = path.join(sb.home, "not-installed");
   const paths = getProviderConfigPaths(ctx);
   assert.equal(runSetup(opts, ctx).ok, true);
-  for (const id of ["agy", "minimax", "dsh", "kimi"]) assert.ok(!fs.existsSync(path.dirname(paths[id].mcpConfig)));
-  for (const [id, key] of [["minimax", "MINIMAX_BIN"], ["dsh", "DSH_BIN"], ["kimi", "KIMI_BIN"]]) {
+  for (const id of ["agy", "minimax", "dsh", "kimi", "grok"]) assert.ok(!fs.existsSync(path.dirname(paths[id].mcpConfig)));
+  for (const [id, key] of [["minimax", "MINIMAX_BIN"], ["dsh", "DSH_BIN"], ["kimi", "KIMI_BIN"], ["grok", "GROK_BIN"]]) {
     sb.env[key] = fakeBin(sb, id, { nativeEntry: true });
   }
   assert.equal(runSetup({ ...opts, skipKimi: true }, ctx).ok, true);
@@ -733,7 +734,7 @@ test("setup only auto-syncs detected optional CLIs and requires explicit AGY con
   assert.equal(getProviderMcpStatus("agy", ctx).registered, false);
 });
 
-test("delegate lists all six, runs four CLI aliases, and handles config overrides and structured errors", (t) => {
+test("delegate lists all seven, runs five CLI aliases, and handles config overrides and structured errors", (t) => {
   const sb = sandbox(t);
   const delegate = (args) => {
     const res = spawnSync(process.execPath, [path.join(root, "scripts", "delegate.mjs"), ...args], {
@@ -745,9 +746,10 @@ test("delegate lists all six, runs four CLI aliases, and handles config override
   const cases = [
     ["agy", "antigravity-cli", "AGY_BIN"], ["minimax", "mcode", "MINIMAX_BIN"],
     ["dsh", "deepseek-harness", "DSH_BIN"], ["kimi", "kimi-cli", "KIMI_BIN"],
+    ["grok", "xai", "GROK_BIN"],
   ];
   for (const [id, alias, envKey] of cases) {
-    sb.env[envKey] = fakeBin(sb, id);
+    sb.env[envKey] = fakeBin(sb, id, id === "grok" ? { nativeEntry: true, data: '{"type":"text","data":"OK"}\n{"type":"end"}' } : {});
     const { status, payload, stderr } = delegate([alias, "--json", "--", "Small prompt"]);
     assert.equal(status, 0, stderr || JSON.stringify(payload));
     assert.equal(payload.agent, id);
@@ -885,7 +887,7 @@ test("setup uses a persisted optional-provider binary and home override", (t) =>
 
 test("classifies provider failures with precise login and install hints", () => {
   assert.equal(providers.PROVIDERS.agy.capabilities.liveSteerProtocol, null);
-  const commands = ["claude", "codex login", "agy login", "mcode login", null, "kimi login"];
+  const commands = ["claude", "codex login", "agy login", "mcode login", null, "kimi login", "grok login"];
   for (const [i, id] of PROVIDER_ORDER.entries()) {
     const provider = providers.PROVIDERS[id];
     const diagnosis = providers.classifyProviderError(provider.aliases.at(-1), "HTTP 401\ninvalid API key");
@@ -1167,4 +1169,252 @@ test("steer reachability distinguishes live, injected, registered, and unreachab
   assert.equal(getProviderMcpStatus("kimi", configOpts).stale, true);
   const { runId } = createRun({ agent: "kimi", cwd: sb.home, runsDir: sb.runsDir });
   assert.equal((await runner.steerRun(runId, { message: "Continue" }, opts)).deliveryMode, "unreachable");
+});
+
+test("Grok CLI golden NDJSON captures sessionID and step usage; errors are terminal", () => {
+  const state = parse("grok-cli", `{"type":"step_start","stepNumber":0,"timestamp":1796878656241,"sessionID":"0dfb5bea2fb2"}
+{"type":"text","stepNumber":0,"text":"OK","timestamp":1796878657822,"sessionID":"0dfb5bea2fb2"}
+{"type":"step_finish","stepNumber":0,"timestamp":1796878657822,"finishReason":"stop","usage":{"inputTokens":8984,"outputTokens":49,"totalTokens":9033},"sessionID":"0dfb5bea2fb2"}`);
+  assert.equal(state.sessionId, "0dfb5bea2fb2");
+  assert.equal(state.finalText, "OK");
+  assert.equal(state.hasTerminalResult, true);
+  assert.equal(state.usage.inputTokens, 8984);
+  assert.equal(state.usage.totalTokens, 9033);
+  const err = parse("grok", `{"type":"step_start","stepNumber":0,"timestamp":1796878679309,"sessionID":"d8ccbe87f95e"}
+{"type":"error","message":"Cannot connect to API: Unable to connect. Is the computer able to access the url?","timestamp":1796878679324,"sessionID":"d8ccbe87f95e"}`);
+  assert.equal(err.isError, true);
+  assert.equal(err.terminalStatus, "failed");
+  assert.equal(providers.classifyProviderError("grok", err.protocolError).category, "network");
+});
+
+test("Grok registry and readonly/review/write invocation contracts", (t) => {
+  const sb = sandbox(t);
+  assert.equal(PROVIDER_ORDER.length, 7);
+  for (const alias of ["grok-cli", "grok-build", "grokbuild", "xai"]) {
+    assert.equal(providers.normalizeAgentId(alias), "grok", alias);
+    if (alias !== "xai") assert.equal(providers.normalizeCaller(alias), "grok");
+  }
+  assert.equal(providers.getProvider("xai").installHint.npm, "@xai-official/grok");
+  for (const error of ["XAI_API_KEY", "GROK_API_KEY", "accounts.x.ai/oauth2/device", "Incorrect API key"]) {
+    const diagnosis = providers.classifyProviderError("grok", error);
+    assert.equal(diagnosis.category, "auth");
+    assert.equal(diagnosis.loginCommand, "grok login");
+  }
+  const cwd = sb.home;
+  const runDir = path.join(cwd, "run");
+  fs.mkdirSync(runDir);
+  const opts = { bin: process.execPath, tempDir: cwd, cwd, prompt: "inspect", model: "grok-4.7", effort: "high", resume: "sess" };
+  const build = (grokFlavor, extra = {}) => runner.buildGrokInvocation({ ...opts, ...extra, grokFlavor });
+  const native = build("grok-build");
+  assert.deepEqual(native.args, ["--output-format", "streaming-json", "--cwd", cwd,
+    "--permission-mode", "dontAsk", "--tools", "read_file,grep,list_dir,web_fetch,web_search",
+    "--allow", "MCPTool(external_swarm*)", "-m", "grok-4.7", "--effort", "high", "-r", "sess", "-p", "inspect"]);
+  assert.equal(native.extraEnv.GROK_DISABLE_AUTOUPDATER, "1");
+  const review = build("grok-build", { mode: "review", base: "main" });
+  assert.ok(review.args.includes("Bash(git *)") && review.args.includes("MCPTool"));
+  assert.equal(review.args[review.args.indexOf("--disallowed-tools") + 1], "search_replace");
+  assert.ok(!review.args.includes("--always-approve"));
+  assert.match(review.args.at(-1), /against base ref "main"/);
+  assert.ok(build("grok-build", { mode: "write" }).args.includes("--always-approve"));
+  assert.ok(build("grok-build", { mode: "write", dangerFullAccess: false }).args.includes("acceptEdits"));
+
+  const community = build("grok-cli");
+  assert.deepEqual(community.args.slice(0, -1), ["--format", "json", "-d", cwd, "--no-sandbox", "-s", "sess", "-p"]);
+  assert.deepEqual(community.extraEnv, { GROK_TRUST_WORKSPACE: "1", GROK_MODEL: "grok-4.7" });
+  assert.equal(community.readonlyEnforcement, "prompt-only");
+  assert.match(community.args.at(-1), /read.only/i);
+  const communityReview = build("grok-cli", { mode: "review", uncommitted: true });
+  assert.equal(communityReview.readonlyEnforcement, "prompt-only");
+  assert.match(communityReview.args.at(-1), /uncommitted/);
+
+  for (const [flavor, suffix, length] of [["grok-build", ".txt", 1334], ["grok-cli", ".md", 6667]]) {
+    const long = "汉".repeat(length);
+    const result = build(flavor, { mode: "write", prompt: long });
+    const [file] = result.tempFiles;
+    assert.equal(path.extname(file), suffix);
+    assert.equal(fs.readFileSync(file, "utf8"), long);
+    for (const mode of ["readonly", "review", "write"]) {
+      const marker = "INJECTED_HOST_CONTEXT";
+      const priv = build(flavor, { mode, runDir, hostContextInjected: true, prompt: marker });
+      const [file] = priv.tempFiles;
+      assert.ok(file && path.dirname(file) === cwd);
+      assert.equal(path.extname(file), suffix);
+      assert.match(fs.readFileSync(file, "utf8"), new RegExp(marker));
+      assert.ok(priv.args.every((arg) => !arg.includes(marker)));
+      assert.ok(!priv.args.includes("--no-auto-update"));
+      if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(runDir), []);
+});
+
+test("Grok Build wire-format fixtures: thought, tool completion, and authoritative end usage", () => {
+  const input = { path: "sample.txt" };
+  const usage = { input_tokens: 7210, cache_read_input_tokens: 41000,
+    cache_creation_input_tokens: 0, output_tokens: 1893, reasoning_tokens: 412, total_tokens: 50103 };
+  const fixture = [
+    { type: "thought", data: "Inspecting" },
+    { type: "tool_call", toolCallId: "call_1", title: "Read", kind: "read", status: "in_progress",
+      toolName: "read_file", rawInput: input, content: [], locations: [] },
+    { type: "tool_call_update", toolCallId: "call_1", status: "in_progress" },
+    { type: "tool_call_update", toolCallId: "call_1", status: "completed", rawOutput: "OK", content: [], locations: [] },
+    { type: "text", data: "OK" },
+    { type: "usage", messageId: "resp_1", stopReason: "end_turn", usage },
+    { type: "end", stopReason: "end_turn", sessionId: "abc123", requestId: "xyz789", usage, num_turns: 7 },
+  ];
+  const parser = (rows) => parse("grok", rows.map((row) => JSON.stringify(row)).join("\n"));
+  const state = parser(fixture);
+  assert.equal(state.sessionId, "abc123");
+  assert.equal(state.finalText, "OK");
+  assert.equal(state.hasTerminalResult, true);
+  assert.equal(state.toolCount, 1);
+  assert.deepEqual(state.usage, { inputTokens: 7210, cachedInputTokens: 41000, cacheCreationInputTokens: 0,
+    outputTokens: 1893, reasoningTokens: 412, totalTokens: 50103 });
+  assert.equal(state.events.filter((event) => event.label === "T-OK").length, 1);
+  assert.ok(state.events.some((event) => event.kind === "think"));
+  const fallback = parser([{ text: "OK", thought: "Inspecting", stopReason: "end_turn", sessionId: "abc123", usage }]);
+  assert.equal(fallback.finalText, "OK");
+  assert.deepEqual(fallback.usage, state.usage);
+  const pretty = createStreamParser("grok");
+  const emit = () => {};
+  for (const fragment of ['{\n  "text": "OK",\n', '  "usage": {\n    "input_tokens": 123\n  },\n', '  "stopReason": "end_turn"\n}\n']) {
+    pretty.feedStdout(fragment, emit);
+  }
+  pretty.flush(emit);
+  assert.equal(pretty.getState().finalText, "OK");
+  assert.equal(pretty.getState().hasTerminalResult, true);
+  assert.equal(pretty.getState().usage.inputTokens, 123);
+  const compat = parser([
+    { type: "assistant", message: { content: [{ type: "text", text: "draft" }] } },
+    { type: "usage", usage },
+    { type: "result", session_id: "abc123", result: "OK", usage, stop_reason: "end_turn" },
+  ]);
+  assert.equal(compat.finalText, "OK");
+  assert.equal(compat.sessionId, "abc123");
+  assert.deepEqual(compat.usage, state.usage);
+  const err = parse("grok", '{"type":"error","message":"Couldn\'t set model \'nonexistent-model-xyz\': Invalid params: \\"unknown model id\\". Run \'grok models\' to see available models."}');
+  assert.match(err.protocolError, /Couldn't set model/);
+  assert.equal(err.terminalStatus, "failed");
+
+  const community = parser([
+    { type: "step_start", sessionID: "sess" },
+    { type: "text", text: "not final" },
+    { type: "tool_use", toolCall: { name: "mcp_external_swarm__external_swarm_spawn", args: { agent: "codex" } },
+      toolResult: { output: "started" } },
+    { type: "step_finish", finishReason: "tool-calls", usage: { inputTokens: 10, outputTokens: 2 } },
+    { type: "step_start" },
+    { type: "tool_call", toolName: "external_swarm__external_swarm_spawn", rawInput: { agent: "codex" } },
+    { type: "text", text: "OK" },
+    { type: "step_finish", finishReason: "stop", usage: { inputTokens: 15, outputTokens: 3 } },
+  ]);
+  assert.equal(community.finalText, "OK");
+  assert.equal(community.usage.inputTokens, 25);
+  assert.equal(community.usage.outputTokens, 5);
+  assert.equal(community.events.filter((event) => event.label === "SPAWN").length, 2);
+});
+
+test("MiniMax, DeepSeek and Grok distinguish provider timeouts from cancellation", () => {
+  for (const [agent, format] of [
+    ["minimax", (status) => ({ type: "exec.completed", result: { status } })],
+    ["dsh", (status) => ({ type: "final", reason: { kind: status } })],
+    ["grok", (status) => ({ type: "end", stopReason: status })],
+    ["grok", (status) => ({ type: "step_finish", finishReason: status })],
+    ["grok", (status) => ({ type: "result", stop_reason: status })],
+  ]) {
+    const timeout = parse(agent, JSON.stringify(format("timeout")));
+    assert.equal(timeout.timedOut, true, agent);
+    assert.ok(timeout.events.some(({ label }) => label === "TIMEOUT"));
+    for (const token of ["canceled", "cancelled"]) {
+      const cancelled = parse(agent, JSON.stringify(format(token)));
+      assert.equal(cancelled.terminalStatus, "stopped", agent);
+      assert.equal(cancelled.timedOut, false);
+    }
+  }
+});
+
+test("Grok discovery merges config, user settings, bounded cache, environment and override", (t) => {
+  const sb = sandbox(t);
+  const env = { ...sb.env, GROK_HOME: path.join(sb.home, "override-home"), GROK_MODEL: "env-model" };
+  const opts = { env, homeDir: sb.home };
+  const paths = getProviderConfigPaths(opts).grok;
+  assert.equal(paths.cliUserSettings, path.join(sb.home, ".grok", "user-settings.json"));
+  put(paths.configFile, '[unrelated]\ndefault = "ignored"\n[models]\ndefault = "toml-default"\n[model."grok-4.7"]\n[model.grok-4.6]\n');
+  put(paths.cliUserSettings, '{"defaultModel":"community-default","modeModels":{"normal":"mode-model","invalid":1}}');
+  const cache = path.join(paths.homeDir, "models_cache.json");
+  put(cache, '{"models":[{"id":"cache-id"},{"model":"cache-model"},"cache-string"]}');
+  const data = models.discoverProviderModels({ ...opts, overrides: { grok: { defaultModel: "override" } } });
+  assert.deepEqual(data.grok.slice(0, 10), ["override", "env-model", "toml-default", "grok-4.7", "grok-4.6",
+    "community-default", "mode-model", "cache-id", "cache-model", "cache-string"]);
+  assert.equal(data.defaults.grok, "override");
+  assert.equal(data.resolvedHomeDirs.grok, env.GROK_HOME);
+  assert.equal(models.discoverProviderModels(opts).defaults.grok, env.GROK_MODEL);
+  delete env.GROK_MODEL;
+  assert.equal(models.discoverProviderModels(opts).defaults.grok, "toml-default");
+  fs.unlinkSync(paths.configFile);
+  put(cache, '{"data":["oversized"]}' + " ".repeat(1024 * 1024));
+  const fallback = models.discoverProviderModels(opts);
+  assert.equal(fallback.defaults.grok, "community-default");
+  assert.ok(!fallback.grok.includes("oversized"));
+  put(cache, '{"schemaVersion":1,"lastUpdated":"not-a-model","data":{"entry":{"model":"cached-object"}}}');
+  const objectCache = models.discoverProviderModels(opts).grok;
+  assert.ok(objectCache.includes("cached-object"));
+  assert.ok(!objectCache.includes("schemaVersion") && !objectCache.includes("not-a-model"));
+  put(cache, '{"schemaVersion":1,"lastUpdated":"not-a-model"}');
+  assert.ok(!models.discoverProviderModels(opts).grok.includes("not-a-model"));
+});
+
+test("Grok help probes are isolated, cache by executable identity, and never probe on reads", async (t) => {
+  const sb = sandbox(t);
+  const marker = path.join(sb.home, "probe-count");
+  const bin = stageProbeBin(sb, "community", 'import fs from "node:fs";\n' +
+    'if (process.env.GROK_API_KEY || process.env.GROK_DISABLE_AUTOUPDATER !== "1" || process.env.GROK_HOME !== process.env.HOME) process.exit(2);\n' +
+    'fs.appendFileSync(' + JSON.stringify(marker) + ', "1"); console.log(process.argv.includes("--version") ? "grok 1.1.7" : "OpenTUI --format <format>");');
+  const opts = { env: { ...sb.env, GROK_API_KEY: "not-for-probe" }, homeDir: sb.home };
+  assert.equal(getCachedGrokFlavor(bin, opts), null);
+  assert.equal(detectGrokFlavor(bin, { env: { ...opts.env, EXTERNAL_SWARM_GROK_FLAVOR: " GROK-BUILD " } }), "grok-build");
+  assert.equal(getCachedGrokFlavor(bin, opts), null);
+  assert.ok(!fs.existsSync(marker));
+  assert.equal(detectGrokFlavor(bin, opts), "grok-cli");
+  assert.equal(detectGrokFlavor(bin, opts), "grok-cli");
+  assert.equal(getCachedGrokFlavor(bin, opts), "grok-cli");
+  assert.equal(fs.readFileSync(marker, "utf8"), "1");
+  opts.env.GROK_BIN = bin;
+  const version = await runner.testProvider("grok", opts);
+  assert.equal(version.version, "1.1.7");
+  assert.equal(version.flavor, "grok-cli");
+  assert.equal(fs.readFileSync(marker, "utf8"), "11");
+  const wrapper = stageProbeBin(sb, "grok help wrapper", 'console.log("OpenTUI");', { wrapper: true });
+  assert.equal(detectGrokFlavor(wrapper, opts), "grok-cli");
+  put(bin, 'console.log("Grok Build --output-format");');
+  assert.equal(getCachedGrokFlavor(bin, opts), null);
+  assert.equal(detectGrokFlavor(bin, opts), "grok-build");
+});
+
+test("Grok runner rejects exit-zero errors and empty terminal streams; device auth fails fast", async (t) => {
+  const sb = sandbox(t);
+  for (const [name, source, stderr] of [
+    ["error", 'console.log(JSON.stringify({ type: "error", message: "Cannot connect to API" }));', /Cannot connect to API/],
+    ["no-terminal", 'console.log(JSON.stringify({ type: "text", text: "not final" }));', /without a terminal result/],
+  ]) {
+    const bin = stageProbeBin(sb, name, source);
+    const result = await runner.spawnRun({ ...spawnOpts(sb, "grok", bin), grokFlavor: "grok-cli" });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.status, "failed");
+    assert.match(result.stderrTail, stderr);
+  }
+  const bin = stageProbeBin(sb, "device-auth", 'process.stderr.write("https://accounts.x.ai/oauth2/");\n' +
+    'setTimeout(() => process.stderr.write("device?user_code=TEST"), 30); setInterval(() => {}, 5000);');
+  const env = { ...sb.env, EXTERNAL_SWARM_GROK_FLAVOR: "grok-build" };
+  const result = await runner.spawnRun({ ...spawnOpts(sb, "grok", bin), env, timeoutSec: 5 });
+  assert.equal(result.status, "failed");
+  assert.equal(result.errorDiagnosis.category, "auth");
+  assert.equal(result.errorDiagnosis.loginCommand, "grok login");
+  assert.ok(result.meta.durationMs < 1000, "duration: " + result.meta.durationMs);
+  const events = readRunEvents(result.runId, { runsDir: sb.runsDir });
+  assert.ok(events.some((ev) => ev.kind === "error" && ev.label === "AUTH"));
+  assert.doesNotMatch(JSON.stringify({ events, meta: result.meta }), /user_code=TEST/);
+  const live = await runner.testProvider("grok", { mode: "live", env: { ...env, GROK_BIN: bin }, timeoutMs: 5000 });
+  assert.equal(live.diagnosis.category, "auth");
+  assert.doesNotMatch(JSON.stringify(live), /user_code=TEST/);
+  assert.ok(live.elapsedMs < 1000, "elapsed: " + live.elapsedMs);
 });

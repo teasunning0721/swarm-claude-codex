@@ -7,7 +7,6 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
   findProviderBin,
-  getProviderConfigPaths,
   getRunsDir,
   getSwarmRoot,
   realpathNativeSafe,
@@ -34,7 +33,8 @@ import {
   updateSettings,
 } from "../../lib/store.mjs";
 import { discoverProviderModels, refreshAgyModelsAsync } from "../../lib/models.mjs";
-import { getProviderMcpStatus, removeProviderMcp, syncProviderMcp } from "../../lib/host-mcp.mjs";
+import { getCachedGrokFlavor, getProviderMcpStatus, removeProviderMcp, resolveProviderMcpPaths,
+  resolveProviderMcpTarget, syncProviderMcp } from "../../lib/host-mcp.mjs";
 import { isSwarmError, listProviders, normalizeAgentId, normalizeCaller, PROVIDER_ORDER, SwarmError } from "../../lib/providers.mjs";
 import { cleanupManagedWorktree } from "../../lib/worktree.mjs";
 import {
@@ -64,7 +64,7 @@ function readPackageVersion() {
       // Try next metadata file
     }
   }
-  return "2.4.0";
+  return "2.5.0";
 }
 
 const PKG_VERSION = readPackageVersion();
@@ -443,7 +443,7 @@ function runsSignature(payload) {
       const steerSig = `${r.steerChannel?.protocol || ""}:${steerLen}:${steerDelivered}`;
       const tierSig = `${r.effort || ""}:${r.resolvedServiceTier || r.serviceTier || ""}`;
       const contextSig = `${r.hostContext?.injected ? 1 : 0}:${r.hostContext?.itemCount || 0}`;
-      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${tierSig}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${contextSig}:${r.lastEvent || ""}`;
+      return `${r.runId}:${r.status}:${r.updatedAt}:${r.eventCount}:${r.toolCount}:${r.parentRunId || ""}:${childLen}:${r.noTimeout ? 1 : 0}:${r.timeoutSec ?? ""}:${r.timeoutSource || ""}:${tierSig}:${qSig}:${steerSig}:${wtSig}:${changedLen}:${contextSig}:${r.lastEvent || ""}`;
     })
     .join("|");
   return `${settingsSig}#${runsSig}`;
@@ -501,6 +501,7 @@ function buildCapabilities({ refresh = false } = {}) {
       modelMeta: discovered.modelMeta[id], resolvedHomeDir: discovered.resolvedHomeDirs[id] ?? null,
       profiles: id === "dsh" ? discovered.dshProfiles : [],
       version: available ? getCachedProviderVersion(id, bin) : null,
+      ...(id === "grok" ? { flavor: available ? getCachedGrokFlavor(bin, opts) : null } : {}),
       efforts, modes, capabilities, installHint, loginHint, brand,
       override: settings.agentOverrides[id] ? { ...settings.agentOverrides[id] } : {},
       mcp: { registered, stale, path: configPath, ...(reason ? { reason } : {}) },
@@ -529,15 +530,23 @@ function buildCapabilities({ refresh = false } = {}) {
 }
 
 const mcpFileLocks = new Map();
-async function withMcpFileLock(file, fn) {
+function mcpFileLockKey(file) {
   const target = path.join(realpathNativeSafe(path.dirname(file)), path.basename(file));
-  const key = process.platform === "win32" ? target.toLowerCase() : target;
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
+async function withMcpFileLock(key, fn) {
   const before = mcpFileLocks.get(key) ?? Promise.resolve();
   const pending = before.catch(() => {}).then(fn);
   mcpFileLocks.set(key, pending);
   try { return await pending; } finally {
     if (mcpFileLocks.get(key) === pending) mcpFileLocks.delete(key);
   }
+}
+
+function withMcpFileLocks(files, fn) {
+  const targets = [...new Set(files.map(mcpFileLockKey))].sort();
+  return targets.reduceRight((next, file) => () => withMcpFileLock(file, next), fn)();
 }
 
 function decodeProviderId(raw) {
@@ -809,7 +818,6 @@ const server = http.createServer(async (req, res) => {
       }
       const settings = readSettings({ swarmRoot: getSwarmRoot(), runsDir: getRunsDir() });
       const opts = { env: process.env, platform: process.platform, homeDir: os.homedir(), overrides: settings.agentOverrides };
-      const paths = getProviderConfigPaths(opts);
       const results = [];
       for (const id of PROVIDER_ORDER) {
         const reason = !settings.enabledAgents[id] ? "disabled"
@@ -819,8 +827,9 @@ const server = http.createServer(async (req, res) => {
           results.push({ id, ok: true, changed: false, skipped: true, reason });
           continue;
         }
-        const result = await withMcpFileLock(paths[id].mcpConfig,
-          () => syncProviderMcp(id, { ...opts, dryRun, confirm: id === "agy" && includeAgy }));
+        const target = resolveProviderMcpTarget(id, { ...opts, allowProbe: true });
+        const result = await withMcpFileLocks([target.path],
+          () => syncProviderMcp(id, { ...opts, flavor: target.flavor, dryRun, confirm: id === "agy" && includeAgy }));
         const { ok, changed, path: configPath, backupPath, error } = result;
         results.push({
           id, ok: Boolean(ok), changed: Boolean(changed),
@@ -851,7 +860,7 @@ const server = http.createServer(async (req, res) => {
         throw new HttpError(400, 'mode must be "version" or "live".');
       }
       const result = await testProvider(agent, { mode, env: process.env, runsDir: getRunsDir(), swarmRoot: getSwarmRoot() });
-      if (mode === "version" && result.version) invalidateCapabilities();
+      if (mode === "version" && (result.version || result.flavor)) invalidateCapabilities();
       sendJson(res, 200, result);
     } catch (err) {
       sendApiError(res, err);
@@ -873,9 +882,11 @@ const server = http.createServer(async (req, res) => {
       if (method === "GET") {
         sendJson(res, 200, { ok: true, agent, ...getProviderMcpStatus(agent, opts) });
       } else {
-        const file = getProviderConfigPaths(opts)[agent].mcpConfig;
-        const updateMcp = providerMcpMatch[2] === "unsync-mcp" ? removeProviderMcp : syncProviderMcp;
-        const result = await withMcpFileLock(file, () => updateMcp(agent, { ...opts, dryRun, confirm }));
+        const unsync = providerMcpMatch[2] === "unsync-mcp";
+        const target = resolveProviderMcpTarget(agent, { ...opts, allowProbe: true });
+        const files = unsync ? resolveProviderMcpPaths(agent, opts) : [target.path];
+        const updateMcp = unsync ? removeProviderMcp : syncProviderMcp;
+        const result = await withMcpFileLocks(files, () => updateMcp(agent, { ...opts, flavor: target.flavor, dryRun, confirm }));
         if (result.ok && !dryRun) {
           invalidateCapabilities();
           changeEpoch += 1;

@@ -147,7 +147,7 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json?.version, "2.4.0", "capabilities.version must match unified v2.4.0 release");
+  assert.equal(cap.json?.version, "2.5.0", "capabilities.version must match unified v2.5.0 release");
   assert.deepEqual(cap.json?.serviceTiers, ["fast", "priority", "flex", "default"]);
   assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
   assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
@@ -970,12 +970,14 @@ test("v2.1 CDP UI: Needs Input box, Compact/Detailed toggle, Changed Files, Expo
   cdp.assertNoRuntimeErrors();
 });
 
-function createVersionedCliStub(dir, name, { version = "2.5.3", ...stubOpts } = {}) {
+function createVersionedCliStub(dir, name, { version = "2.5.3", helpText = "", ...stubOpts } = {}) {
   const innerBin = createCliStub(dir, `${name}-inner`, stubOpts);
   return createNodeCliShim(dir, name, `import { spawnSync } from "node:child_process";
 import process from "node:process";
 const argv = process.argv.slice(2);
-if (argv.includes("--version") || argv.includes("-v")) {
+if (argv.includes("--help") || argv.includes("-h")) {
+  console.log(${JSON.stringify(helpText || `${name} CLI help`)});
+} else if (argv.includes("--version") || argv.includes("-v")) {
   console.log(${JSON.stringify(`${name} ${version}`)});
 } else {
   const r = spawnSync(${JSON.stringify(innerBin)}, argv, {
@@ -987,7 +989,7 @@ if (argv.includes("--version") || argv.includes("-v")) {
 `);
 }
 
-test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Unsync/Sync All, Check CLI/Live Test, DSH profiles, Diagnosis & Steer guard, Re-run & Spawn memory, and 320px/360px zero overflow", async (t) => {
+test("v2.3 CDP UI: 7 brand SVG icons, provider strip filter mode, Harness MCP Unsync/Sync All, Check CLI/Live Test, DSH profiles, Diagnosis & Steer guard, Re-run & Spawn memory, and 320px/360px zero overflow", async (t) => {
   if (typeof WebSocket !== "function") {
     t.skip("Global WebSocket API unavailable on this Node.js version");
     return;
@@ -1011,9 +1013,15 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   const agyBin = createVersionedCliStub(sb.binDir, "agy", { version: "1.5.26", agent: "claude", responseText: "OK" });
   const dshBin = createVersionedCliStub(sb.binDir, "dsh", { version: "1.0.9", agent: "claude", responseText: "OK" });
   const kimiBin = createVersionedCliStub(sb.binDir, "kimi", { version: "2.5.3", agent: "claude", responseText: "OK" });
+  const grokBin = createVersionedCliStub(sb.binDir, "grok", {
+    version: "1.0.106",
+    helpText: "Grok Build TUI\n  --output-format <format>",
+    agent: "claude",
+    responseText: "OK",
+  });
   const missingMinimaxBin = path.join(sb.binDir, "nonexistent-mcode.cmd");
 
-  // Seed runs covering all 6 providers, failed diagnosis run, and unreachable-steer active run
+  // Seed runs covering all 7 providers, failed diagnosis run, and unreachable-steer active run
   seedRunMetaAndEvents(sb.runsDir, {
     runId: "v23_claude_root",
     agent: "claude",
@@ -1101,6 +1109,15 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     steerChannel: { supported: false, protocol: null },
     lastEvent: "Inspecting repository...",
   });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v23_grok_run",
+    agent: "grok",
+    model: "grok-4.7",
+    resolvedModel: "grok-4.7",
+    caller: "grok",
+    title: "Grok Orbital Code Audit",
+    status: "done",
+  });
 
   const sidecar = await startSidecar({
     swarmDir: sb.swarmDir,
@@ -1113,6 +1130,7 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
       DSH_BIN: dshBin,
       DSH_HOME: dshHomeDir,
       KIMI_BIN: kimiBin,
+      GROK_BIN: grokBin,
     },
   });
   onCleanup(() => sidecar.stop());
@@ -1121,17 +1139,17 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   onCleanup(() => cdp.close());
 
   await cdp.waitForSelector("#provider-strip .provider-pill");
-  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
 
-  // 1. Verify SVG sprite & all 6 brand symbols + gradients + non-zero rendered <use> sizes
+  // 1. Verify SVG sprite & all 8 brand symbols (7 providers + Antigravity) + gradients + non-zero rendered <use> sizes
   const iconCheck = await cdp.evaluate(`(() => {
     const sprite = document.getElementById("sw-icon-sprite");
     const spriteStyle = sprite ? getComputedStyle(sprite) : null;
-    const symbols = ["claude", "codex", "agy", "antigravity", "minimax", "dsh", "kimi"].map((id) =>
+    const symbols = ["claude", "codex", "agy", "antigravity", "minimax", "dsh", "kimi", "grok"].map((id) =>
       Boolean(document.getElementById("sw-ic-" + id)),
     );
     const grads = ["sw-grad-agy", "sw-grad-minimax"].map((id) => Boolean(document.getElementById(id)));
-    const stripIcons = ["claude", "codex", "agy", "minimax", "dsh", "kimi"].map((id) => {
+    const stripIcons = ["claude", "codex", "agy", "minimax", "dsh", "kimi", "grok"].map((id) => {
       const svg = document.querySelector('#provider-strip [data-provider-filter="' + id + '"] svg.agent-ico');
       const use = svg?.querySelector("use");
       const rect = svg ? svg.getBoundingClientRect() : null;
@@ -1144,6 +1162,7 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     });
     const antigravityCaller = document.querySelector('#runs-list [data-run-id="v23_claude_root"] .badge-caller');
     const agyCaller = document.querySelector('#runs-list [data-run-id="v23_codex_child"] .badge-caller');
+    const grokCaller = document.querySelector('#runs-list [data-run-id="v23_grok_run"] .badge-caller');
     return {
       hasSprite: Boolean(sprite),
       spriteNotDisplayNone: spriteStyle?.display !== "none",
@@ -1154,12 +1173,18 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
       antigravityCallerIcon: antigravityCaller?.querySelector("use")?.getAttribute("href") || "",
       agyCallerText: agyCaller?.textContent?.trim() || "",
       agyCallerIcon: agyCaller?.querySelector("use")?.getAttribute("href") || "",
+      grokCallerText: grokCaller?.textContent?.trim() || "",
+      grokCallerIcon: grokCaller?.querySelector("use")?.getAttribute("href") || "",
     };
   })()`);
 
   assert.equal(iconCheck.hasSprite, true, "SVG sprite #sw-icon-sprite must be injected");
   assert.equal(iconCheck.spriteNotDisplayNone, true, "SVG sprite must NOT use display:none");
-  assert.deepEqual(iconCheck.symbols, [true, true, true, true, true, true, true], "All 7 brand SVG symbols must exist");
+  assert.deepEqual(
+    iconCheck.symbols,
+    [true, true, true, true, true, true, true, true],
+    "All 8 brand SVG symbols (7 providers + Antigravity) must exist",
+  );
   assert.deepEqual(iconCheck.grads, [true, true], "Brand linear gradients must exist");
   for (const item of iconCheck.stripIcons) {
     assert.equal(item.href, `#sw-ic-${item.id}`, `Provider strip icon href mismatch for ${item.id}`);
@@ -1169,19 +1194,23 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   assert.equal(iconCheck.antigravityCallerIcon, "#sw-ic-antigravity");
   assert.equal(iconCheck.agyCallerText, "via AGY CLI");
   assert.equal(iconCheck.agyCallerIcon, "#sw-ic-agy");
+  assert.equal(iconCheck.grokCallerText, "via Grok");
+  assert.equal(iconCheck.grokCallerIcon, "#sw-ic-grok");
 
-  // 1b. Verify Graph SVG renders brand <use> icons and MINIMAX node cleanly with zero NaN
+  // 1b. Verify Graph SVG renders all 7 brand <use> icons and MINIMAX/GROK nodes cleanly with zero NaN
   await cdp.click("#tabbtn-graph");
-  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 7);
+  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 8);
   const graphCheck = await cdp.evaluate(`(() => {
     const html = document.querySelector("#graph-svg").outerHTML;
     const uses = [...document.querySelectorAll("#graph-svg .graph-agent-ico use")].map((u) => u.getAttribute("href"));
     const minimaxText = document.querySelector('#graph-svg [data-run-id="v23_minimax_child"] .node-agent')?.textContent?.trim();
-    return { hasNaN: /NaN/.test(html), uses, minimaxText };
+    const grokText = document.querySelector('#graph-svg [data-run-id="v23_grok_run"] .node-agent')?.textContent?.trim();
+    return { hasNaN: /NaN/.test(html), uses, minimaxText, grokText };
   })()`);
   assert.equal(graphCheck.hasNaN, false, "Graph SVG must not contain NaN");
   assert.equal(graphCheck.minimaxText, "MINIMAX");
-  for (const id of ["claude", "codex", "agy", "minimax", "dsh", "kimi"]) {
+  assert.equal(graphCheck.grokText, "GROK");
+  for (const id of ["claude", "codex", "agy", "minimax", "dsh", "kimi", "grok"]) {
     assert.ok(graphCheck.uses.includes(`#sw-ic-${id}`), `Graph SVG missing brand icon #sw-ic-${id}`);
   }
   await cdp.click("#tabbtn-overview");
@@ -1205,8 +1234,8 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   assert.deepEqual(filterStateOverview.visibleIds, ["v23_codex_child"]);
   assert.equal(filterStateOverview.hasFilterBar, true);
   assert.equal(filterStateOverview.hasCountBadge, false, "#providers-count-badge bubble must be completely removed");
-  assert.match(filterStateOverview.providersAriaLabel, /6\/6/, "Clicking #provider-strip MUST NOT globally disable codex");
-  assert.match(filterStateOverview.providersTitle, /6\/6/, "Header providers button title must show 6/6 active");
+  assert.match(filterStateOverview.providersAriaLabel, /7\/7/, "Clicking #provider-strip MUST NOT globally disable codex");
+  assert.match(filterStateOverview.providersTitle, /7\/7/, "Header providers button title must show 7/7 active");
 
   const settingsAfterStripClick = await sidecar.fetchJson("/api/settings");
   assert.equal(settingsAfterStripClick.json?.settings?.enabledAgents?.codex, true, "codex must remain enabled in backend settings");
@@ -1231,17 +1260,17 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   assert.equal(graphFiltered.rootContext, true);
   assert.equal(graphFiltered.childContext, false);
 
-  // Clear filter from banner restores all 7 nodes across Graph & Overview
+  // Clear filter from banner restores all 8 nodes across Graph & Overview
   await cdp.click('[data-testid="agent-filter-banner-clear"]');
-  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 7);
+  await cdp.waitForFunction(() => document.querySelectorAll("#graph-svg [data-run-id]").length === 8);
   await cdp.click("#tabbtn-overview");
-  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
 
   // Clicking same pill twice toggles filter on then off
   await cdp.click('[data-testid="provider-strip-kimi"]');
   await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 2);
   await cdp.click('[data-testid="provider-strip-kimi"]');
-  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
 
   // 3. Overview Card Re-run button -> prefills Spawn Modal with normalized mode (write+full -> write) & all source fields
   await cdp.click('[data-testid="card-rerun-v23_codex_child"]');
@@ -1284,7 +1313,7 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   await cdp.fill("#spawn-prompt", "Quick remember check");
   await cdp.click("#btn-spawn-submit");
   await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
-  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 9);
 
   await cdp.click("#btn-spawn");
   await cdp.waitForSelector("#spawn-modal");
@@ -1381,7 +1410,7 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     minimaxNotFound: document.querySelector('[data-testid="provider-row-minimax"]')?.textContent?.includes("Not found"),
     hasSyncAll: Boolean(document.querySelector('[data-testid="providers-sync-all"]')),
   })`);
-  assert.equal(modalInitial.count, 6);
+  assert.equal(modalInitial.count, 7);
   assert.equal(modalInitial.kimiChecked, "true");
   assert.equal(modalInitial.kimiMcpLabel, "Harness MCP: Off");
   assert.match(modalInitial.kimiMcpTitle, /Host-level Harness MCP/i);
@@ -1409,8 +1438,8 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
     title: document.querySelector('#btn-providers')?.getAttribute('title') || '',
   })`);
   assert.equal(headerAfterDisable.hasCountBadge, false, "#providers-count-badge must not exist");
-  assert.match(headerAfterDisable.ariaLabel, /5\/6/, "Header providers aria-label must reflect 5/6 after disabling kimi");
-  assert.match(headerAfterDisable.title, /5\/6/, "Header providers title must reflect 5/6 after disabling kimi");
+  assert.match(headerAfterDisable.ariaLabel, /6\/7/, "Header providers aria-label must reflect 6/7 after disabling kimi");
+  assert.match(headerAfterDisable.title, /6\/7/, "Header providers title must reflect 6/7 after disabling kimi");
 
   // Close Providers Modal -> verify disabled kimi pill shows Off and STILL filters historical kimi runs!
   await cdp.click("#btn-providers-close");
@@ -1424,7 +1453,7 @@ test("v2.3 CDP UI: 6 brand SVG icons, provider strip filter mode, Harness MCP Un
   await cdp.click('[data-testid="provider-strip-kimi"]');
   await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 2);
   await cdp.click('[data-testid="provider-strip-clear"]');
-  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 8);
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 9);
 
   // Spawn Modal: kimi hidden, minimax disabled (not installed)
   await cdp.click("#btn-spawn");
@@ -1659,6 +1688,12 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
   const dshBin = createVersionedCliStub(sb.binDir, "dsh", { version: "1.1.0", agent: "claude", responseText: "OK" });
   const kimiBin = createVersionedCliStub(sb.binDir, "kimi", { version: "2.6.0", agent: "claude", responseText: "OK" });
   const minimaxBin = createVersionedCliStub(sb.binDir, "mcode", { version: "1.2.0", agent: "claude", responseText: "OK" });
+  const grokBin = createVersionedCliStub(sb.binDir, "grok", {
+    version: "1.0.106",
+    helpText: "Grok Build TUI\n  --output-format <format>",
+    agent: "claude",
+    responseText: "OK",
+  });
 
   // Seed completed run with Host Context digest + fragmented THINK/MSG + intermediate chatter + final conclusion
   const baseTs = Date.now() - 8000;
@@ -1748,6 +1783,7 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
       MINIMAX_BIN: minimaxBin,
       DSH_BIN: dshBin,
       KIMI_BIN: kimiBin,
+      GROK_BIN: grokBin,
     },
   });
   onCleanup(() => sidecar.stop());
@@ -1786,8 +1822,8 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
   assert.equal(headerBrandCheck.naturalHeight, 184, "Reimu logo.png must load at native 184px height");
   assert.equal(headerBrandCheck.imageRendering, "pixelated", "Pixel logo must use image-rendering: pixelated");
   assert.equal(headerBrandCheck.hasCountBadge, false, "#providers-count-badge must be removed");
-  assert.match(headerBrandCheck.providersAria, /6\/6/);
-  assert.match(headerBrandCheck.providersTitle, /6\/6/);
+  assert.match(headerBrandCheck.providersAria, /7\/7/);
+  assert.match(headerBrandCheck.providersTitle, /7\/7/);
 
   // 2. Providers Modal: Default Invocation (custom model, effort, Codex-only Fast switch) + summary pills + Host Context settings
   await cdp.click("#btn-providers");
@@ -2143,5 +2179,584 @@ test("v2.4 CDP UI: Reimu pixel logo, zero count bubble, Codex default invocation
   // Zero XSS execution & zero console/page errors
   const xssVal = await cdp.evaluate("window.__xss_v24");
   assert.equal(xssVal, undefined, "XSS payload executed in v2.4 UI!");
+  cdp.assertNoRuntimeErrors();
+});
+
+test("v2.5 CDP UI: Grok SVG/Cyan/Flavor, Clear button dark/light contrast, Auto-stop anti-snapback race, env-lock tooltips, Detail live timeout status, Re-run timeout pre-fill, and 7-pill 320px/360px zero overflow", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  const sb = createIsolatedConfigEnv("ext-swarm-v25-cdp-");
+  const onCleanup = withCleanup(t, sb);
+
+  // Confirm sandbox env stripped all 9 Grok environment variables
+  for (const key of [
+    "GROK_BIN",
+    "GROK_HOME",
+    "GROK_BASE_URL",
+    "GROK_MODEL",
+    "GROK_CONFIG",
+    "GROK_CONFIG_PATH",
+    "GROK_API_KEY",
+    "XAI_API_KEY",
+    "EXTERNAL_SWARM_GROK_FLAVOR",
+  ]) {
+    assert.equal(sb.env[key], undefined, `Sandbox env must strip ${key}`);
+  }
+
+  const claudeBin = createVersionedCliStub(sb.binDir, "claude", { version: "2.2.0", agent: "claude", responseText: "OK" });
+  const codexBin = createVersionedCliStub(sb.binDir, "codex", { version: "0.180.0", agent: "codex", responseText: "OK" });
+  const agyBin = createVersionedCliStub(sb.binDir, "agy", { version: "1.6.0", agent: "claude", responseText: "OK" });
+  const minimaxBin = createVersionedCliStub(sb.binDir, "mcode", { version: "1.2.0", agent: "claude", responseText: "OK" });
+  const dshBin = createVersionedCliStub(sb.binDir, "dsh", { version: "1.1.0", agent: "claude", responseText: "OK" });
+  const kimiBin = createVersionedCliStub(sb.binDir, "kimi", { version: "2.6.0", agent: "claude", responseText: "OK" });
+  const grokBin = createVersionedCliStub(sb.binDir, "grok", {
+    version: "1.0.106",
+    helpText: "Grok Build TUI\n  --output-format <plain|json|streaming-json>",
+    agent: "claude",
+    responseText: "OK",
+  });
+
+  // Seed active runs for real-time Auto-stop Detail reflection & v2.4 legacy compat
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_default_active",
+    agent: "grok",
+    model: "grok-4.7",
+    resolvedModel: "grok-4.7",
+    caller: "grok-build",
+    title: "Grok Default Timeout Active Run",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    timeoutSec: 3600,
+    noTimeout: false,
+    timeoutSource: "default",
+    lastEvent: "Running orbital analysis...",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_explicit_active",
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    resolvedModel: "gpt-6.2-sol",
+    caller: "antigravity",
+    title: "Codex Explicit 30m Active Run",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    timeoutSec: 1800,
+    noTimeout: false,
+    timeoutSource: "explicit",
+    lastEvent: "Testing explicit timeout isolation...",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_legacy_v24_active",
+    agent: "claude",
+    model: "claude-opus-4-6",
+    resolvedModel: "claude-opus-4-6",
+    caller: "antigravity",
+    title: "Legacy v2.4 Active Run (null timeoutSource)",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    timeoutSec: 3600,
+    noTimeout: false,
+    timeoutSource: null,
+    lastEvent: "Checking v2.4 compatibility...",
+  });
+
+  // Seed finished runs for Re-run explicit timeout pre-fill verification
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_rerun_explicit_off",
+    agent: "grok",
+    model: "grok-4.6",
+    resolvedModel: "grok-4.6",
+    title: "Re-run Explicit Unlimited",
+    prompt: "Retry with unlimited runtime",
+    status: "failed",
+    exitCode: 1,
+    timeoutSec: null,
+    noTimeout: true,
+    timeoutSource: "explicit-disabled",
+    lastEvent: "Failed: interrupted",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_rerun_explicit_preset",
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    resolvedModel: "gpt-6.2-sol",
+    title: "Re-run Explicit 2h Preset",
+    prompt: "Retry with explicit 2h timeout",
+    status: "failed",
+    exitCode: 1,
+    timeoutSec: 7200,
+    noTimeout: false,
+    timeoutSource: "explicit",
+    lastEvent: "Failed: network",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_rerun_explicit_custom",
+    agent: "claude",
+    model: "claude-sonnet-4-6",
+    resolvedModel: "claude-sonnet-4-6",
+    title: "Re-run Explicit 15m Custom",
+    prompt: "Retry with custom 900s timeout",
+    status: "failed",
+    exitCode: 1,
+    timeoutSec: 900,
+    noTimeout: false,
+    timeoutSource: "explicit",
+    lastEvent: "Failed: error",
+  });
+  seedRunMetaAndEvents(sb.runsDir, {
+    runId: "v25_rerun_default",
+    agent: "kimi",
+    model: "kimi-code/k2.5",
+    resolvedModel: "kimi-code/k2.5",
+    title: "Re-run Default Timeout",
+    prompt: "Retry following global default",
+    status: "failed",
+    exitCode: 1,
+    timeoutSec: 3600,
+    noTimeout: false,
+    timeoutSource: "default",
+    lastEvent: "Failed: timeout",
+  });
+
+  const sidecar = await startSidecar({
+    swarmDir: sb.swarmDir,
+    baseEnv: sb.env,
+    extraEnv: {
+      CLAUDE_BIN: claudeBin,
+      CODEX_BIN: codexBin,
+      AGY_BIN: agyBin,
+      MINIMAX_BIN: minimaxBin,
+      DSH_BIN: dshBin,
+      KIMI_BIN: kimiBin,
+      GROK_BIN: grokBin,
+    },
+  });
+  onCleanup(() => sidecar.stop());
+
+  const cdp = await launchCdp({ url: sidecar.uiUrl(), width: 1000, height: 820 });
+  onCleanup(() => cdp.close());
+
+  await cdp.waitForSelector('#provider-strip [data-provider-filter="grok"]');
+  await cdp.waitForFunction(() => document.querySelectorAll("#runs-list .run-card").length === 7);
+
+  // 1. Grok SVG exact path + 8 symbols + Cyan colors in Dark & Light themes
+  await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": "#181a1f" } } });
+  await cdp.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+
+  const grokDarkBrand = await cdp.evaluate(`(() => {
+    const sym = document.getElementById("sw-ic-grok");
+    const pathEl = sym?.querySelector("path");
+    const symbolCount = document.querySelectorAll("#sw-icon-sprite symbol").length;
+    const grokVar = getComputedStyle(document.documentElement).getPropertyValue("--sw-agent-grok").trim();
+    const pill = document.querySelector('[data-testid="provider-strip-grok"]');
+    const caller = document.querySelector('#runs-list [data-run-id="v25_default_active"] .badge-caller');
+    return {
+      symbolCount,
+      viewBox: sym?.getAttribute("viewBox") || "",
+      pathFill: pathEl?.getAttribute("fill") || "",
+      pathFillRule: pathEl?.getAttribute("fill-rule") || "",
+      pathD: pathEl?.getAttribute("d") || "",
+      grokVar,
+      pillColor: pill ? getComputedStyle(pill).color : "",
+      callerText: caller?.textContent?.trim() || "",
+      callerHref: caller?.querySelector("use")?.getAttribute("href") || "",
+    };
+  })()`);
+  assert.equal(grokDarkBrand.symbolCount, 8, "Sprite must contain exactly 8 symbols (7 providers + Antigravity)");
+  assert.equal(grokDarkBrand.viewBox, "0 0 24 24");
+  assert.equal(grokDarkBrand.pathFill, "currentColor");
+  assert.equal(grokDarkBrand.pathFillRule, "evenodd");
+  assert.ok(grokDarkBrand.pathD.startsWith("M9.27 15.29l7.978-5.897"), "Grok SVG path must match cc-switch / @lobehub/icons");
+  assert.equal(grokDarkBrand.grokVar.toLowerCase(), "#67e8f9");
+  assert.equal(grokDarkBrand.callerText, "via Grok", "grok-build caller must normalize to via Grok");
+  assert.equal(grokDarkBrand.callerHref, "#sw-ic-grok");
+
+  // 2. Providers Modal: Grok card Check CLI -> Flavor: grok-build badge & GROK_HOME hint
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+  await cdp.click('[data-testid="provider-expand-grok"]');
+  await cdp.waitForSelector('[data-testid="provider-config-grok"]');
+  const grokHintText = await cdp.text('[data-testid="provider-homedir-hint-grok"]');
+  assert.match(grokHintText || "", /grok-build.*GROK_HOME.*grok-cli.*~\/\.grok/i);
+
+  await cdp.click('[data-testid="provider-check-cli-grok"]');
+  await cdp.waitForSelector('[data-testid="provider-test-result-grok"]');
+  await cdp.waitForSelector('[data-testid="provider-flavor-grok"]');
+  const grokProviderCheck = await cdp.evaluate(`({
+    isOk: document.querySelector('[data-testid="provider-test-result-grok"]')?.classList.contains('is-ok'),
+    version: document.querySelector('[data-testid="provider-version-grok"]')?.textContent?.trim() || '',
+    flavor: document.querySelector('[data-testid="provider-flavor-grok"]')?.textContent?.trim() || '',
+  })`);
+  assert.equal(grokProviderCheck.isOk, true);
+  assert.equal(grokProviderCheck.version, "v1.0.106");
+  assert.equal(grokProviderCheck.flavor, "Flavor: grok-build");
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+
+  // 2b. Spawn Modal: Grok offers max effort and tool-filtered readonly notice
+  await cdp.click("#btn-spawn");
+  await cdp.waitForSelector("#spawn-modal");
+  await cdp.click('[data-testid="spawn-card-grok"]');
+  await cdp.fill("#spawn-mode", "readonly");
+  const grokSpawnCheck = await cdp.evaluate(`({
+    selected: document.querySelector("#spawn-agent")?.value || "",
+    efforts: [...document.querySelectorAll("#spawn-effort option")].map((o) => o.value),
+    notices: document.querySelector("#spawn-agent-notices")?.textContent?.trim() || "",
+  })`);
+  assert.equal(grokSpawnCheck.selected, "grok");
+  assert.ok(grokSpawnCheck.efforts.includes("max"), "Grok must support max effort");
+  assert.match(grokSpawnCheck.notices, /grok-build/i);
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 3. Re-run explicit timeout pre-fill (explicit-disabled, preset, custom, default)
+  await cdp.click('[data-testid="card-rerun-v25_rerun_explicit_off"]');
+  await cdp.waitForSelector("#spawn-modal");
+  assert.equal(await cdp.evaluate(`document.querySelector("#spawn-timeout").value`), "none");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  await cdp.click('[data-testid="card-rerun-v25_rerun_explicit_preset"]');
+  await cdp.waitForSelector("#spawn-modal");
+  assert.equal(await cdp.evaluate(`document.querySelector("#spawn-timeout").value`), "7200");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  await cdp.click('[data-testid="card-rerun-v25_rerun_explicit_custom"]');
+  await cdp.waitForSelector("#spawn-modal");
+  const customRerunTimeout = await cdp.evaluate(`({
+    val: document.querySelector("#spawn-timeout").value,
+    label: document.querySelector('#spawn-timeout option[data-custom-rerun="1"]')?.textContent?.trim() || "",
+  })`);
+  assert.equal(customRerunTimeout.val, "900");
+  assert.match(customRerunTimeout.label, /15m/i);
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  await cdp.click('[data-testid="card-rerun-v25_rerun_default"]');
+  await cdp.waitForSelector("#spawn-modal");
+  const defaultRerunTimeout = await cdp.evaluate(`({
+    val: document.querySelector("#spawn-timeout").value,
+    hasCustomOpt: Boolean(document.querySelector('#spawn-timeout option[data-custom-rerun="1"]')),
+  })`);
+  assert.equal(defaultRerunTimeout.val, "", "Default timeoutSource run must leave spawn-timeout blank to follow global default");
+  assert.equal(defaultRerunTimeout.hasCustomOpt, false, "Stale custom rerun option must be cleaned up");
+  await cdp.click("#btn-spawn-close");
+  await cdp.waitForFunction(() => document.querySelector("#spawn-modal").classList.contains("hidden"));
+
+  // 4. Auto-stop anti-snapback race protection (delayed POST /api/settings interleaved with stale /api/runs polls)
+  await cdp.evaluate(`(() => {
+    const origFetch = window.fetch.bind(window);
+    window.__delayNextSettingsMs = 550;
+    window.__settingsPostCount = 0;
+    window.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url || "");
+      const method = String(init?.method || "GET").toUpperCase();
+      if (method === "POST" && url.includes("/api/settings") && window.__delayNextSettingsMs > 0) {
+        const delay = window.__delayNextSettingsMs;
+        window.__settingsPostCount += 1;
+        await new Promise((r) => setTimeout(r, delay));
+      }
+      return origFetch(input, init);
+    };
+  })()`);
+
+  // Toggle Auto-stop OFF while POST is delayed 550ms -> fire stale /api/runs poll immediately -> MUST NOT snap back!
+  await cdp.evaluate(`document.querySelector("#toggle-auto-timeout").click()`);
+  const immediateOff = await cdp.evaluate(`({
+    checked: document.querySelector("#toggle-auto-timeout").checked,
+    badgeVisible: !document.querySelector("#timeout-unlimited-badge").classList.contains("hidden"),
+  })`);
+  assert.equal(immediateOff.checked, false, "Auto-stop toggle must update optimistically");
+  assert.equal(immediateOff.badgeVisible, true);
+
+  // Trigger focus event (which fires runPollTick /api/runs) mid-flight while server still has autoTimeoutEnabled=true
+  await new Promise((r) => setTimeout(r, 150));
+  await cdp.evaluate(`window.dispatchEvent(new Event("focus"))`);
+  await new Promise((r) => setTimeout(r, 150));
+  const midFlightOff = await cdp.evaluate(`({
+    checked: document.querySelector("#toggle-auto-timeout").checked,
+    badgeVisible: !document.querySelector("#timeout-unlimited-badge").classList.contains("hidden"),
+  })`);
+  assert.equal(midFlightOff.checked, false, "In-flight Auto-stop OFF must NOT snap back during concurrent /api/runs poll");
+  assert.equal(midFlightOff.badgeVisible, true);
+
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.autoTimeoutEnabled === false ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "Auto-stop OFF persisted after delayed POST" },
+  );
+
+  // Re-enable Auto-stop and change default timeout to 2h (7200) under delayed POST -> must stay 7200 without snapback!
+  await cdp.evaluate(`(() => { window.__delayNextSettingsMs = 0; })()`);
+  await cdp.evaluate(`document.querySelector("#toggle-auto-timeout").click()`);
+  await cdp.waitForFunction(() => document.querySelector("#toggle-auto-timeout").checked === true);
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.autoTimeoutEnabled === true ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "Auto-stop re-enabled" },
+  );
+
+  await cdp.evaluate(`(() => { window.__delayNextSettingsMs = 550; })()`);
+  await cdp.fill("#select-default-timeout", "7200");
+  await new Promise((r) => setTimeout(r, 150));
+  await cdp.evaluate(`window.dispatchEvent(new Event("focus"))`);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(
+    await cdp.evaluate(`document.querySelector("#select-default-timeout").value`),
+    "7200",
+    "2h selection must NOT snap back to 1h during concurrent poll",
+  );
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.defaultTimeoutSec === 7200 ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "2h defaultTimeoutSec persisted" },
+  );
+  await cdp.evaluate(`(() => { window.__delayNextSettingsMs = 0; })()`);
+
+  // 5. Detail View real-time Auto-stop display: extended (2h), global OFF, explicit isolation, and v2.4 null compat
+  await cdp.click('#runs-list .run-card[data-run-id="v25_default_active"]');
+  await cdp.waitForSelector('[data-testid="ext-swarm-detail-timeout"]');
+  const extendedDetail = await cdp.evaluate(`({
+    timeoutText: document.querySelector('[data-testid="ext-swarm-detail-timeout"]')?.textContent?.trim() || "",
+    disableBtnVisible: !document.querySelector("#btn-disable-timeout")?.classList.contains("hidden"),
+  })`);
+  assert.equal(extendedDetail.timeoutText, "2h (extended)");
+  assert.equal(extendedDetail.disableBtnVisible, true);
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // Explicit 30m active run must NOT show extended when global is 2h
+  await cdp.click('#runs-list .run-card[data-run-id="v25_explicit_active"]');
+  await cdp.waitForSelector('[data-testid="ext-swarm-detail-timeout"]');
+  assert.equal(
+    await cdp.evaluate(`document.querySelector('[data-testid="ext-swarm-detail-timeout"]')?.textContent?.trim()`),
+    "30m",
+  );
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // Turn global Auto-stop OFF -> default active run shows ∞ Unlimited (global OFF) & hides #btn-disable-timeout;
+  // legacy v2.4 run (timeoutSource === null) preserves 1h & keeps #btn-disable-timeout visible!
+  await cdp.evaluate(`document.querySelector("#toggle-auto-timeout").click()`);
+  await waitForCondition(
+    async () => {
+      const s = await sidecar.fetchJson("/api/settings");
+      return s.json?.settings?.autoTimeoutEnabled === false ? s.json.settings : null;
+    },
+    { timeoutMs: 5000, label: "global Auto-stop toggled OFF" },
+  );
+
+  await cdp.click('#runs-list .run-card[data-run-id="v25_default_active"]');
+  await cdp.waitForSelector('[data-testid="ext-swarm-detail-timeout"]');
+  const globalOffDefaultDetail = await cdp.evaluate(`({
+    timeoutText: document.querySelector('[data-testid="ext-swarm-detail-timeout"]')?.textContent?.trim() || "",
+    disableBtnHidden: document.querySelector("#btn-disable-timeout")?.classList.contains("hidden"),
+  })`);
+  assert.equal(globalOffDefaultDetail.timeoutText, "∞ Unlimited (global OFF)");
+  assert.equal(globalOffDefaultDetail.disableBtnHidden, true);
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  await cdp.click('#runs-list .run-card[data-run-id="v25_legacy_v24_active"]');
+  await cdp.waitForSelector('[data-testid="ext-swarm-detail-timeout"]');
+  const legacyV24Detail = await cdp.evaluate(`({
+    timeoutText: document.querySelector('[data-testid="ext-swarm-detail-timeout"]')?.textContent?.trim() || "",
+    disableBtnHidden: document.querySelector("#btn-disable-timeout")?.classList.contains("hidden"),
+  })`);
+  assert.equal(legacyV24Detail.timeoutText, "1h");
+  assert.equal(legacyV24Detail.disableBtnHidden, false, "Legacy v2.4 run (timeoutSource=null) must keep #btn-disable-timeout visible");
+  await cdp.click("#btn-back");
+  await cdp.waitForSelector("#view-board");
+
+  // Re-enable Auto-stop ON at 2h for Clear button & narrow overflow checks
+  await cdp.evaluate(`document.querySelector("#toggle-auto-timeout").click()`);
+  await cdp.waitForFunction(() => document.querySelector("#toggle-auto-timeout").checked === true);
+
+  // 6. #btn-clear Dark & Light contrast + visible border hierarchy in BOTH enabled and disabled states
+  async function measureClearButtonContrast(themeLabel) {
+    // Allow 0.12s theme CSS transition on #btn-clear to settle before measuring final colors
+    await new Promise((r) => setTimeout(r, 180));
+    return cdp.evaluate(`(() => {
+      const cvs = document.createElement("canvas");
+      cvs.width = 1;
+      cvs.height = 1;
+      const ctx = cvs.getContext("2d", { willReadFrequently: true });
+      const parseColor = (str) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = "rgba(0, 0, 0, 0)";
+        ctx.fillStyle = String(str || "");
+        ctx.fillRect(0, 0, 1, 1);
+        const d = ctx.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3] / 255];
+      };
+      const blend = (fg, bg) => {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+          1,
+        ];
+      };
+      const lum = ([r, g, b]) => {
+        const c = [r, g, b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const contrast = (c1, c2) => {
+        const l1 = lum(c1);
+        const l2 = lum(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const hdr = document.querySelector("#view-board .header");
+      const btn = document.querySelector("#btn-clear");
+      const hdrBg = parseColor(getComputedStyle(hdr).backgroundColor);
+      const st = getComputedStyle(btn);
+      const opacity = Number(st.opacity || 1);
+      const rawBg = parseColor(st.backgroundColor);
+      const rawFg = parseColor(st.color);
+      const rawBorder = parseColor(st.borderTopColor);
+      const effBg = blend([rawBg[0], rawBg[1], rawBg[2], rawBg[3] * opacity], hdrBg);
+      const effFg = blend([rawFg[0], rawFg[1], rawFg[2], rawFg[3] * opacity], effBg);
+      return {
+        theme: ${JSON.stringify(themeLabel)},
+        disabled: btn.disabled,
+        opacity,
+        borderAlpha: rawBorder[3],
+        bgAlpha: rawBg[3],
+        contrast: Number(contrast(effFg, effBg).toFixed(2)),
+      };
+    })()`);
+  }
+
+  for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+    await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+    await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+    const enabledMetrics = await measureClearButtonContrast(`${theme}-enabled`);
+    assert.equal(enabledMetrics.disabled, false);
+    assert.ok(enabledMetrics.borderAlpha > 0, `Enabled #btn-clear must have visible border in ${theme}`);
+    assert.ok(enabledMetrics.bgAlpha > 0, `Enabled #btn-clear must have card background in ${theme}`);
+    assert.ok(
+      enabledMetrics.contrast >= 4.5,
+      `Enabled #btn-clear contrast in ${theme} must be >= 4.5:1 (got ${enabledMetrics.contrast})`,
+    );
+  }
+
+  // Click Clear to remove finished runs -> #btn-clear transitions to disabled -> verify disabled contrast >= 4.5:1 in BOTH themes!
+  await cdp.click("#btn-clear");
+  await cdp.waitForFunction(() => document.querySelector("#btn-clear").disabled === true);
+  for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+    await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+    await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+    const disabledMetrics = await measureClearButtonContrast(`${theme}-disabled`);
+    assert.equal(disabledMetrics.disabled, true);
+    assert.ok(disabledMetrics.borderAlpha > 0, `Disabled #btn-clear must retain visible border in ${theme}`);
+    assert.ok(
+      disabledMetrics.contrast >= 4.5,
+      `Disabled #btn-clear contrast in ${theme} must be >= 4.5:1 (got ${disabledMetrics.contrast})`,
+    );
+  }
+
+  // 7. Strict 320x640 & 360x720 zero horizontal overflow for 7-pill #provider-strip + topbar .header + document in Dark & Light
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      const m = await cdp.evaluate(`(() => {
+        const hdr = document.querySelector("#view-board .header");
+        const strip = document.querySelector("#provider-strip");
+        return {
+          pillCount: document.querySelectorAll("#provider-strip .provider-pill").length,
+          docSw: document.documentElement.scrollWidth,
+          docCw: document.documentElement.clientWidth,
+          hdrSw: hdr ? hdr.scrollWidth : 0,
+          hdrCw: hdr ? hdr.clientWidth : 0,
+          stripSw: strip ? strip.scrollWidth : 0,
+          stripCw: strip ? strip.clientWidth : 0,
+        };
+      })()`);
+      assert.equal(m.pillCount, 7, `Expected 7 provider pills in ${vw}x${vh}/${theme}`);
+      assert.ok(m.docSw <= m.docCw, `Document overflow in ${vw}x${vh}/${theme}: ${m.docSw} > ${m.docCw}`);
+      assert.ok(m.hdrSw <= m.hdrCw, `Header overflow in ${vw}x${vh}/${theme}: ${m.hdrSw} > ${m.hdrCw}`);
+      assert.ok(m.stripSw <= m.stripCw, `Provider strip overflow in ${vw}x${vh}/${theme}: ${m.stripSw} > ${m.stripCw}`);
+    }
+  }
+  cdp.assertNoRuntimeErrors();
+
+  // 8. EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC env-lock tooltips & disabled .switch styling
+  const sbLockDur = createIsolatedConfigEnv("ext-swarm-v25-lockdur-");
+  onCleanup(() => sbLockDur.cleanup());
+  const sidecarLockDur = await startSidecar({
+    swarmDir: sbLockDur.swarmDir,
+    baseEnv: sbLockDur.env,
+    extraEnv: { EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "7200" },
+  });
+  onCleanup(() => sidecarLockDur.stop());
+  await cdp.resize(1000, 820);
+  await cdp.navigate(sidecarLockDur.uiUrl());
+  await cdp.waitForFunction(() => document.querySelector("#select-default-timeout")?.disabled === true);
+  const lockDurInfo = await cdp.evaluate(`({
+    toggleDisabled: document.querySelector("#toggle-auto-timeout").disabled,
+    selectDisabled: document.querySelector("#select-default-timeout").disabled,
+    selectVal: document.querySelector("#select-default-timeout").value,
+    selectTitle: document.querySelector("#select-default-timeout").getAttribute("title") || "",
+    selectCursor: getComputedStyle(document.querySelector("#select-default-timeout")).cursor,
+  })`);
+  assert.equal(lockDurInfo.toggleDisabled, false);
+  assert.equal(lockDurInfo.selectDisabled, true);
+  assert.equal(lockDurInfo.selectVal, "7200");
+  assert.match(lockDurInfo.selectTitle, /EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC/);
+  assert.equal(lockDurInfo.selectCursor, "not-allowed");
+
+  const sbLockOff = createIsolatedConfigEnv("ext-swarm-v25-lockoff-");
+  onCleanup(() => sbLockOff.cleanup());
+  const sidecarLockOff = await startSidecar({
+    swarmDir: sbLockOff.swarmDir,
+    baseEnv: sbLockOff.env,
+    extraEnv: { EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: "0" },
+  });
+  onCleanup(() => sidecarLockOff.stop());
+  await cdp.navigate(sidecarLockOff.uiUrl());
+  await cdp.waitForFunction(() => document.querySelector("#toggle-auto-timeout")?.disabled === true);
+  const lockOffInfo = await cdp.evaluate(`(() => {
+    const toggle = document.querySelector("#toggle-auto-timeout");
+    const label = toggle.closest(".timeout-switch");
+    const st = getComputedStyle(label);
+    return {
+      toggleDisabled: toggle.disabled,
+      toggleChecked: toggle.checked,
+      labelTitle: label.getAttribute("title") || "",
+      labelCursor: st.cursor,
+      labelOpacity: Number(st.opacity),
+      badgeVisible: !document.querySelector("#timeout-unlimited-badge").classList.contains("hidden"),
+    };
+  })()`);
+  assert.equal(lockOffInfo.toggleDisabled, true);
+  assert.equal(lockOffInfo.toggleChecked, false);
+  assert.match(lockOffInfo.labelTitle, /EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC/);
+  assert.equal(lockOffInfo.labelCursor, "not-allowed");
+  assert.ok(lockOffInfo.labelOpacity < 0.6, `Expected dimmed disabled switch opacity < 0.6, got ${lockOffInfo.labelOpacity}`);
+  assert.equal(lockOffInfo.badgeVisible, true);
   cdp.assertNoRuntimeErrors();
 });

@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { findProviderBin, getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
 import { discoverProviderModels } from "../lib/models.mjs";
-import { getProviderMcpStatus } from "../lib/host-mcp.mjs";
+import { getCachedGrokFlavor, getProviderMcpStatus } from "../lib/host-mcp.mjs";
 import { isSwarmError, listProviders, normalizeAgentId, PROVIDER_ORDER, SwarmError } from "../lib/providers.mjs";
 import {
   VALID_EFFORTS,
@@ -72,7 +72,8 @@ function requireAgent(raw) {
 function printUsage() {
   const usage = [
     "Usage:",
-    "  node delegate.mjs <claude|codex|agy|minimax|dsh|kimi> [options] -- <prompt>",
+    "  node delegate.mjs <claude|codex|agy|minimax|dsh|kimi|grok> [options] -- <prompt>",
+    "  Grok aliases: grok-cli, grok-build, grokbuild, xai",
     "  node delegate.mjs --agents [--json]",
     "  node delegate.mjs --doctor [agent] [--live] [--json]",
     "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
@@ -749,6 +750,7 @@ async function printAgents(settings, json) {
       override, defaultModel, defaultModelSource: override?.defaultModel ? "override" : defaultModel ? "cli" : null,
       defaultEffort: override?.defaultEffort ?? null, defaultServiceTier: override?.defaultServiceTier ?? null,
       models: discovered[id], mcp: getProviderMcpStatus(id, opts),
+      ...(id === "grok" ? { flavor: available ? getCachedGrokFlavor(bin, opts) : null } : {}),
     };
   });
   if (json) return writeOut(JSON.stringify({ ok: true, agents }, null, 2));

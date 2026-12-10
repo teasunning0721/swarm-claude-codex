@@ -4,7 +4,7 @@
  * display:none so Chromium renders <linearGradient> defs referenced by <use>).
  */
 (() => {
-  const PROVIDER_ORDER = ["claude", "codex", "agy", "minimax", "dsh", "kimi"];
+  const PROVIDER_ORDER = ["claude", "codex", "agy", "minimax", "dsh", "kimi", "grok"];
 
   const AGENT_META = {
     claude: {
@@ -55,6 +55,16 @@
       iconId: "sw-ic-kimi",
       isKnown: true,
     },
+    grok: {
+      id: "grok",
+      label: "Grok CLI",
+      shortLabel: "GROK",
+      callerLabel: "Grok",
+      iconId: "sw-ic-grok",
+      colorLight: "#0e7490",
+      colorDark: "#67e8f9",
+      isKnown: true,
+    },
     antigravity: {
       id: "antigravity",
       label: "Antigravity",
@@ -84,6 +94,11 @@
     kimi: "kimi",
     "kimi-code": "kimi",
     "kimi-cli": "kimi",
+    grok: "grok",
+    "grok-cli": "grok",
+    "grok-build": "grok",
+    grokbuild: "grok",
+    xai: "grok",
     antigravity: "antigravity",
   };
 
@@ -232,6 +247,11 @@
         <rect x="3.2" y="4.0" width="3.7" height="16.0" rx="1.0" fill="currentColor"/>
         <path d="M 12.0 4.0 L 16.4 4.0 L 10.6 11.6 L 17.2 20.0 L 12.7 20.0 L 7.2 12.6 L 7.2 10.8 Z" fill="currentColor"/>
         <circle cx="19.6" cy="6.2" r="2.55" fill="var(--sw-kimi-dot, #027AFF)"/>
+      </symbol>
+
+      <!-- Grok: orbital slash ring (cc-switch / @lobehub/icons, currentColor) -->
+      <symbol id="sw-ic-grok" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/>
       </symbol>
     `;
   }

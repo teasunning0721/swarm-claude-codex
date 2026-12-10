@@ -8,6 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as store from "../../lib/store.mjs";
 import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -403,11 +404,11 @@ test("provider backend syncs and unsyncs MCP with safe defaults and invalidates 
   const batch = await post("sync-all-mcp");
   assert.equal(batch.status, 200);
   assert.deepEqual(
-    [batch.json.ok, batch.json.syncedCount, batch.json.skippedCount, batch.json.failedCount], [true, 1, 5, 0],
+    [batch.json.ok, batch.json.syncedCount, batch.json.skippedCount, batch.json.failedCount], [true, 1, 6, 0],
   );
   assert.deepEqual(batch.json.results.map((row) => [row.id, row.reason ?? "synced"]), [
     ["claude", "synced"], ["codex", "disabled"], ["agy", "requires_confirm"],
-    ["minimax", "disabled"], ["dsh", "not_installed"], ["kimi", "disabled"],
+    ["minimax", "disabled"], ["dsh", "not_installed"], ["kimi", "disabled"], ["grok", "disabled"],
   ]);
   assert.equal((await read("claude")).registered, true);
   assert.equal((await post("claude/unsync-mcp", { dryRun: true })).json.changed, true);
@@ -556,7 +557,7 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
   // Capabilities
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json.version, "2.4.0");
+  assert.equal(cap.json.version, "2.5.0");
   assert.equal(cap.json.hostContextEnabled, false);
   assert.equal(cap.json.hostContextSource, "env");
   assert.deepEqual(cap.json.hostContextSources, {
@@ -1636,4 +1637,67 @@ test("Sidecar settings API (/api/settings, /api/runs/:id/timeout) and UI auto-st
 
   assert.deepEqual(page.consoleErrors, [], `Console errors: ${page.consoleErrors.join("; ")}`);
   assert.deepEqual(page.pageExceptions, [], `Page exceptions: ${page.pageExceptions.join("; ")}`);
+});
+
+test("Grok provider test caches flavor and sidecar MCP routes lock the actual JSON/TOML targets", async (t) => {
+  const sb = createTempSandbox("ext-swarm-grok-api-");
+  const onCleanup = withSandboxCleanup(t, sb);
+  const grok = path.join(sb.binDir, "grok.mjs");
+  const calls = path.join(sb.root, "calls");
+  fs.writeFileSync(grok, 'import fs from "node:fs"; fs.appendFileSync(' + JSON.stringify(calls) + ', "1");' +
+    'console.log(process.argv.includes("--version") ? "1.1.7" : "OpenTUI");');
+  const sidecar = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env, extraEnv: {
+    GROK_BIN: grok, EXTERNAL_SWARM_ENABLED_AGENTS: "grok",
+  } });
+  onCleanup(() => sidecar.stop());
+  const readGrok = async () => (await sidecar.fetchJson("/api/capabilities")).json.agents.find(({ id }) => id === "grok");
+  const post = (endpoint) => sidecar.fetchJson("/api/providers/" + endpoint, { method: "POST", body: "{}" });
+  assert.equal((await readGrok()).flavor, null);
+  assert.ok(!fs.existsSync(calls));
+  assert.equal((await post("grok/test")).json.flavor, "grok-cli");
+  assert.equal((await readGrok()).flavor, "grok-cli");
+  assert.equal(fs.readFileSync(calls, "utf8"), "11");
+  const [batch, sync] = await Promise.all([post("sync-all-mcp"), post("grok/sync-mcp")]);
+  assert.equal(batch.json.ok, true);
+  assert.equal(sync.json.ok, true);
+  assert.equal(batch.json.results.find(({ id }) => id === "grok").path, sync.json.path);
+  assert.equal([batch.json.results.find(({ id }) => id === "grok").changed, sync.json.changed].filter(Boolean).length, 1);
+  assert.equal(path.basename(sync.json.path), "user-settings.json");
+  assert.equal(JSON.parse(fs.readFileSync(sync.json.path, "utf8")).mcp.servers[0].label, "External Swarm");
+  assert.equal((await post("grok/unsync-mcp")).json.changed, true);
+  assert.equal((await readGrok()).mcp.registered, false);
+});
+
+test("Sidecar live default Auto-stop observes settings changed by another process and finishes after the old limit", async (t) => {
+  const sb = createTempSandbox("ext-swarm-timeout-extension-");
+  const onCleanup = withSandboxCleanup(t, sb);
+  const grok = path.join(sb.binDir, "grok.mjs");
+  const released = path.join(sb.root, "release");
+  fs.writeFileSync(grok, 'import fs from "node:fs";\n' +
+    'const until = Date.now() + 5000;\n' +
+    'while (!fs.existsSync(' + JSON.stringify(released) + ') && Date.now() < until) ' +
+    'await new Promise((r) => setTimeout(r, 30));\n' +
+    'console.log(JSON.stringify({ type: "text", data: "OK" }));\n' +
+    'console.log(JSON.stringify({ type: "end", sessionId: "extended", stopReason: "end_turn" }));');
+  const sidecar = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env, extraEnv: {
+    GROK_BIN: grok, EXTERNAL_SWARM_GROK_FLAVOR: "grok-build", EXTERNAL_SWARM_ENABLED_AGENTS: "grok",
+  } });
+  onCleanup(() => sidecar.stop());
+  const settings = { swarmRoot: sb.swarmDir, runsDir: sb.runsDir, env: sb.env };
+  store.updateSettings({ defaultTimeoutSec: 1, autoTimeoutEnabled: true }, settings);
+  const start = await sidecar.fetchJson("/api/runs/spawn", { method: "POST", body: JSON.stringify({
+    agent: "grok", prompt: "wait for release", cwd: sb.root, injectMcp: false, includeHostContext: false,
+  }) });
+  assert.equal(start.status, 201, JSON.stringify(start.json));
+  const { runId, timeoutSource } = start.json.run;
+  assert.equal(timeoutSource, "default");
+  store.updateSettings({ defaultTimeoutSec: 10 }, settings);
+  const read = () => store.readRun(runId, { runsDir: sb.runsDir, reconcileStale: false });
+  await waitFor(() => read()?.timeoutSec === 10, { timeoutMs: 4000, label: "Auto-stop rescheduled to ten seconds" });
+  assert.equal(read().status, "running");
+  await waitFor(() => store.readRunEvents(runId, { runsDir: sb.runsDir })
+    .some((event) => event.kind === "system" && event.label === "TIMEOUT" && event.text === "Auto-stop extended to 10s"),
+  { label: "extension event published" });
+  fs.writeFileSync(released, "go");
+  await waitFor(() => read()?.status === "done", { label: "extended run completes successfully" });
 });

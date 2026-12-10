@@ -5,6 +5,35 @@ All notable changes to **External Swarm (`swarm-claude-codex`)** are documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-10
+
+### Added
+- **7th Provider: Grok CLI (`grok`) with Dual-Flavor Auto-Detection**:
+  - Added `grok` (aliases `grok-cli`, `grok-build`, `grokbuild`, `xai`) across the full stack (`lib/providers.mjs`, `lib/paths.mjs`, `lib/models.mjs`, `lib/parsers.mjs`, `lib/runner.mjs`, `lib/host-mcp.mjs`, `lib/context-bridge.mjs`, `lib/mcp-server.mjs`, `scripts/delegate.mjs`, and `scripts/setup.mjs`), with `GROK_BIN`, `GROK_HOME`, `EXTERNAL_SWARM_GROK_FLAVOR`, and `setup.mjs --install-grok` / `--skip-grok`.
+  - Added cached safe `--help` flavor auto-detection (`detectGrokFlavor` keyed by `(realpath, mtime, size)`, plus zero-spawn `getCachedGrokFlavor` exposed as read-only `flavor` on `GET /api/capabilities` and `external_swarm_settings`):
+    - **Official `xai-org/grok-build` (`@xai-official/grok`)**: `--output-format streaming-json`, `GROK_DISABLE_AUTOUPDATER=1` (never passing `--no-auto-update`), `--prompt-file` `.txt` delivery, `-r` resume, efforts `low..max`, `--permission-mode dontAsk` tool-filtered readonly (`--tools read_file,grep,list_dir,web_fetch,web_search --allow "MCPTool(external_swarm*)"`) and non-`--always-approve` review, `<1s` fast-fail on device-code prompts (`accounts.x.ai/oauth2/device`, surfacing `category: "auth"` + `loginCommand: "grok login"` without leaking `user_code`), and `$GROK_HOME/config.toml` MCP registration (`tool_timeout_sec = 86400`, `startup_timeout_sec = 30`).
+    - **Community `superagent-ai/grok-cli` (`grok-dev`)**: `--format json -d <cwd> --no-sandbox` with `GROK_TRUST_WORKSPACE=1`, `-s` resume, side-effect-free `GROK_MODEL` env pass-through (never passing `-m` to avoid mutating `user-settings.json`), prompt-file handoff >20KB or with injected host context, `exitCode === 0` error-event detection, and span-preserving `~/.grok/user-settings.json` MCP registration (`label: "External Swarm"`, preserving >53-bit integers and refusing malformed or duplicate-ID configs).
+  - Added zero-spawn Grok local model discovery (`$GROK_HOME/config.toml` section-aware `[models].default` / `[model.<id>]`, `~/.grok/user-settings.json`, `<1MB` `models_cache.json`, and `GROK_MODEL`), `grok-jsonl` streaming parser (deduplicating `usage` vs. `end`/`result` token counts and emitting `tool_call_update` only on terminal states), and Host Context Bridge integration (`GROK.md`, global rule paths `$GROK_HOME/AGENTS.md` & `$GROK_HOME/GROK.md`, and `$GROK_HOME/sessions` privacy isolation).
+  - Added Grok Cyan visual identity (`#0e7490` light / `#67e8f9` dark) and star-orbit SVG icon (`sw-ic-grok`) across Overview, the 7-pill `#provider-strip`, `#providers-modal` (with lightweight read-only `Flavor` and `GROK_HOME` hints), Tree, Graph, Detail, and Spawn Modal.
+- **`Auto-stop` Full-Chain Dynamic Renewal & `timeoutSource` Tracking**:
+  - Persisted `timeoutSource` (`"default"` | `"explicit"` | `"explicit-disabled"`, preserving historical v2.4 runs as `null`) in `meta.json` and `disableRunTimeout()` (`"explicit-disabled"`).
+  - Upgraded subprocess timeout enforcement (`launchSubprocess` / `evaluateTimeout`) across all 7 CLIs so active default-timeout runs re-read `meta.json` and `settings.json` at deadline: extending global `defaultTimeoutSec` dynamically reschedules the remaining time and appends a `system/TIMEOUT` timeline event (`Auto-stop extended to <N>s`); disabling global `Auto-stop` continues indefinitely (`Auto-stop disabled globally; continuing without timeout`); genuine expiration emits an `error/TIMEOUT` event using the final effective timeout before terminating the process tree.
+  - Added live effective timeout status (`∞ Unlimited (global OFF)` / `<duration> (extended)`) in Detail View and explicit timeout prefill (`explicit` / `explicit-disabled`) on one-click **Re-run**.
+  - Extended `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` to accept `"0"` and `"no"` alongside `"off"`/`"infinite"`/`"unlimited"`, and exposed `envLockedTimeoutSource` (`"EXTERNAL_SWARM_AUTO_TIMEOUT"` | `"EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC"` | `null`) in settings responses and UI lock tooltips.
+
+### Changed
+- **MCP Long Tool Timeout Defaults**: Fixed numeric TOML parsing in `lib/host-mcp.mjs`; Codex (`~/.codex/config.toml`) and official Grok (`$GROK_HOME/config.toml`) `[mcp_servers.external_swarm]` entries now default to `tool_timeout_sec = 86400` (preserving existing user values `>= 600`), and Codex per-run MCP injection uses `86400` for default-timeout runs while keeping `timeoutSec + 60` for explicit per-run timeouts.
+- **Top-Bar `Clear` Contrast & Narrow-Pane 7-Provider Layout**: Refined `#btn-clear` dark/light contrast and disabled-state legibility, added clearer disabled styling for env-locked `Auto-stop` switches/selects, and verified strict zero horizontal overflow at `320px`/`360px` across all 7 provider pills.
+
+### Fixed
+- **Follow-Up Timeout Inheritance**: `followUpRun()` now inherits `noTimeout: true` only when `timeoutSource === "explicit-disabled"`, so runs originally started while global `Auto-stop` was OFF (`"default"`) properly pick up global timeout protection on subsequent follow-ups once `Auto-stop` is turned back ON.
+- **Non-Retroactive Timeout Shortening / Re-Enable**: Shortening global `defaultTimeoutSec` (e.g., `2h` → `30m`) or switching global `Auto-stop` from `OFF -> ON` no longer risks retroactively killing already-running tasks.
+- **Side-Pane `Auto-stop` Snap-Back Race**: Sequenced optimistic settings writes (`settingsClientSeq` / `latestTimeoutSeq` / `timeoutSettingsInFlight`) in `sidecars/board/app.js` so background polling never overwrites in-flight `Auto-stop` toggle or duration updates.
+- **Windows Process-Tree Termination & Protocol Status Parity**: Hardened Windows `terminateChildTree` to invoke explicit `SystemRoot\System32\taskkill.exe` with `SIGKILL` fallback on spawn error or non-zero exit, aligned protocol-level `timeout`/`cancelled` handling across `minimax`, `dsh`, and `grok`, and included `grok` in the missing-terminal-result `exitCode === 0` failure guard.
+
+### Security
+- **Grok Prompt, Probe & MCP Isolation**: Host-context-injected prompts for both Grok flavors never pass via `argv` or persist to `<runDir>/prompt.*` (always written to private `0o600` temp files unlinked on exit); flavor detection runs in a sanitized, isolated temp home without `shell: true`; `buildMcpEnv()` narrows forwarded Grok variables to `GROK_BIN`, `GROK_HOME`, and `EXTERNAL_SWARM_GROK_FLAVOR`; device-code fast-fail suppresses auth codes and terminates in `<1s`; multi-target MCP operations lock sorted canonical paths via `withMcpFileLocks`.
+
 ## [2.4.0] - 2026-12-08
 
 ### Added

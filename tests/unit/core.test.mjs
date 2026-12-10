@@ -1989,6 +1989,7 @@ test("Persistent timeout settings, unlimited mode (--no-timeout / --auto-timeout
   });
   assert.equal(envEnabled.autoTimeoutEnabled, true);
   assert.equal(envEnabled.defaultTimeoutSec, 7200);
+  assert.equal(envEnabled.envLockedTimeoutSource, "EXTERNAL_SWARM_AUTO_TIMEOUT");
 
   const envDisabledByDefault = store.readSettings({
     swarmRoot,
@@ -2080,6 +2081,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(resExplicit.ok, true, resExplicit.stderrTail);
   assert.equal(resExplicit.timedOut, false);
   assert.equal(resExplicit.meta.status, "done");
+  assert.equal(resExplicit.noTimeout, true);
+  assert.equal(resExplicit.timeoutSec, null);
 
   // 3c) Mid-run global autoTimeoutEnabled=false prevents killing a run using default timeout
   store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 1.5 }, { swarmRoot, env: runEnv });
@@ -2100,6 +2103,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   assert.equal(resGlobal.timedOut, false);
   assert.equal(resGlobal.meta.status, "done");
   assert.equal(resGlobal.meta.noTimeout, true);
+  assert.equal(resGlobal.noTimeout, true);
+  assert.equal(resGlobal.timeoutSec, null);
+  assert.equal(resGlobal.meta.timeoutSource, "default");
+  assert.ok(store.readRunEvents(handleGlobal.runId, { runsDir }).some((event) => event.label === "TIMEOUT" && /disabled globally/.test(event.text)));
 
   // 4) CLI delegate.mjs --config, --auto-timeout, --default-timeout, --reset-config, --no-timeout
   const cliOff = spawnSync(process.execPath, [DELEGATE_SCRIPT, "--auto-timeout", "off", "--json"], {
@@ -2188,4 +2195,98 @@ test("Regression (POSIX pipe flush): delegate.mjs --list --json and --export-md 
   const parsedExport = JSON.parse(exportRes.stdout);
   assert.equal(parsedExport.ok, true);
   assert.match(parsedExport.markdown, /FINAL-3/);
+});
+
+test("Auto-stop persists source and respects legacy metadata and disabled env tokens", (t) => {
+  const runsDir = makeTempDir(t);
+  const run = store.createRun({ runsDir, agent: "codex", timeoutSec: 700, timeoutSource: "explicit" });
+  assert.equal(store.readRun(run.runId, { runsDir, reconcileStale: false }).timeoutSource, "explicit");
+  assert.equal(store.normalizeRunMeta({ runId: run.runId, agent: "codex" }).timeoutSource, null);
+  store.disableRunTimeout(run.runId, { runsDir });
+  assert.equal(store.readRun(run.runId, { runsDir, reconcileStale: false }).timeoutSource, "explicit-disabled");
+  for (const token of ["0", "no"]) {
+    const settings = store.readSettings({ runsDir, env: { EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC: token } });
+    assert.equal(settings.autoTimeoutEnabled, false);
+    assert.equal(settings.envLockedTimeoutSource, "EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC");
+  }
+});
+
+test("Auto-stop follow-up inherits unlimited only when explicitly disabled", async (t) => {
+  const root = makeTempDir(t);
+  const runsDir = path.join(root, "runs");
+  const env = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: root };
+  delete env.EXTERNAL_SWARM_AUTO_TIMEOUT;
+  delete env.EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC;
+  const child = path.join(root, "mock-grok.mjs");
+  fs.writeFileSync(child, 'console.log(JSON.stringify({ type: "end", sessionId: "next-session", stopReason: "end_turn" }));');
+  env.GROK_BIN = child;
+  env.EXTERNAL_SWARM_GROK_FLAVOR = "grok-build";
+  const options = { cwd: root, env, runsDir, swarmRoot: root, prompt: "next", injectMcp: false };
+  const sources = ["default", null, "explicit-disabled"];
+  const parents = sources.map((timeoutSource) => {
+    const parent = store.createRun({ agent: "grok", cwd: root, runsDir, timeoutSource, noTimeout: true });
+    store.updateRun(parent.runId, { status: "done", sessionId: "existing" }, { runsDir });
+    if (!timeoutSource) {
+      const file = store.metaPath(parent.runId, runsDir);
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete raw.timeoutSource;
+      fs.writeFileSync(file, JSON.stringify(raw));
+      assert.equal(store.readRun(parent.runId, { runsDir }).timeoutSource, null);
+    }
+    return parent;
+  });
+  store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 10 }, options);
+  for (const [i, parent] of parents.entries()) {
+    const result = await followUpRun(parent.runId, options);
+    assert.equal(result.ok, true, result.stderrTail);
+    const explicit = sources[i] === "explicit-disabled";
+    assert.equal(result.meta.timeoutSource, explicit ? "explicit-disabled" : "default");
+    assert.equal(result.meta.noTimeout, explicit);
+    assert.equal(result.meta.timeoutSec, explicit ? null : 10);
+  }
+});
+
+test("Auto-stop reports the extended deadline when the extended timer really expires", async (t) => {
+  const root = makeTempDir(t);
+  const runsDir = path.join(root, "runs");
+  const env = { ...sandboxEnv(), AGY_SWARM_CONSOLE_DIR: root, EXTERNAL_SWARM_GROK_FLAVOR: "grok-build" };
+  delete env.EXTERNAL_SWARM_AUTO_TIMEOUT;
+  delete env.EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC;
+  const bin = path.join(root, "wait.mjs");
+  fs.writeFileSync(bin, "setInterval(() => {}, 4000);");
+  const settings = { swarmRoot: root, runsDir, env };
+  store.updateSettings({ autoTimeoutEnabled: true, defaultTimeoutSec: 1 }, settings);
+  const run = await spawnRun({ ...settings, cwd: root, bin, agent: "grok", prompt: "wait", wait: false });
+  store.updateSettings({ defaultTimeoutSec: 2 }, settings);
+  const result = await run.promise;
+  assert.equal(result.status, "timeout");
+  assert.equal(result.meta.timeoutSec, 2);
+  assert.equal(result.meta.lastEvent, "Timed out after 2s");
+  assert.deepEqual(store.readRunEvents(run.runId, { runsDir }).filter((ev) => ev.label === "TIMEOUT")
+    .map(({ kind, text }) => [kind, text]), [
+    ["system", "Auto-stop extended to 2s"],
+    ["error", "Auto-stop timeout reached after 2s"],
+  ]);
+});
+
+test("Windows Auto-stop falls back to SIGKILL when taskkill.exe fails to spawn", {
+  skip: process.platform !== "win32", timeout: 5000,
+}, async (t) => {
+  const root = makeTempDir(t);
+  const bin = path.join(root, "wait.mjs");
+  fs.writeFileSync(bin, "setTimeout(() => {}, 4000);");
+  const env = { ...sandboxEnv(), EXTERNAL_SWARM_GROK_FLAVOR: "grok-build" };
+  // Keep a valid SystemRoot for the provider, but make the parent's taskkill resolution fail.
+  const systemRoot = process.env.SystemRoot;
+  process.env.SystemRoot = path.join(root, "missing");
+  try {
+    const result = await spawnRun({ agent: "grok", bin, env, cwd: root,
+      runsDir: path.join(root, "runs"), timeoutSec: 0.5, prompt: "wait" });
+    assert.equal(result.status, "timeout");
+    assert.equal(result.exitCode, 124);
+    assert.ok(result.meta.durationMs < 2000, "duration: " + result.meta.durationMs);
+  } finally {
+    if (systemRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = systemRoot;
+  }
 });

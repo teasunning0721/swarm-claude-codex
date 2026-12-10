@@ -16,6 +16,7 @@ import {
 import {
   findClaudeBin,
   findCodexBin,
+  findProviderBin,
   getRunsDir,
   getSwarmRoot,
 } from "../../lib/paths.mjs";
@@ -2453,6 +2454,27 @@ test("v2.1 cross-platform paths: POSIX base paths stay POSIX when platform='win3
 
   const foundClaudeFallback = findClaudeBin({ PATH: "" }, "win32", root);
   assert.deepEqual(foundClaudeFallback, { bin: claudeFallbackExe, source: "fallback" });
+
+  const grokHome = path.join(root, "grok-home");
+  const defaultGrok = path.join(root, ".grok", "bin", "grok.exe");
+  const customGrok = path.join(grokHome, "bin", "grok.exe");
+  const grokOnPath = path.join(binDir, "grok.cmd");
+  const grokNpmHome = path.join(root, "npm");
+  const grokNpmBin = path.join(grokNpmHome, "node_modules", "@xai-official", "grok", "bin", "grok.js");
+  for (const bin of [defaultGrok, customGrok, grokOnPath, grokNpmBin]) makeExecutable(bin, "stub");
+  const grokOpts = { env: { PATH: "", GROK_HOME: grokHome, npm_config_prefix: grokNpmHome }, platform: "win32", homeDir: root };
+  assert.equal(findProviderBin("grok", grokOpts).bin, customGrok);
+  grokOpts.env.PATH = binDir;
+  assert.equal(findProviderBin("grok", grokOpts).bin, grokOnPath);
+  grokOpts.env.GROK_BIN = defaultGrok;
+  assert.equal(findProviderBin("grok", grokOpts).bin, defaultGrok);
+  assert.equal(findProviderBin("grok", { ...grokOpts, overrides: { grok: { bin: customGrok } } }).bin, customGrok);
+  delete grokOpts.env.GROK_BIN;
+  grokOpts.env.PATH = "";
+  fs.unlinkSync(customGrok);
+  assert.equal(findProviderBin("grok", grokOpts).bin, defaultGrok);
+  fs.unlinkSync(defaultGrok);
+  assert.equal(findProviderBin("grok", grokOpts).bin, grokNpmBin);
 
   const foundCodex = findCodexBin({ PATH: "", LOCALAPPDATA: localAppData }, "win32", root);
   assert.deepEqual(foundCodex, { bin: codexDesktopExe, source: "codex-desktop" });

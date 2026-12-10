@@ -11,6 +11,7 @@
     "minimax",
     "dsh",
     "kimi",
+    "grok",
   ];
   const POLL_ACTIVE_MS = 700;
   const POLL_IDLE_MS = 1500;
@@ -60,7 +61,7 @@
     runsDir: "",
     summary: { running: 0, done: 0, stopped: 0, failed: 0, needsInput: 0, total: 0 },
     statusFilter: "all", // "all" | "running" | "done" | "stopped" | "failed"
-    agentFilter: "all", // "all" | "claude" | "codex" | "agy" | "minimax" | "dsh" | "kimi"
+    agentFilter: "all", // "all" | "claude" | "codex" | "agy" | "minimax" | "dsh" | "kimi" | "grok"
     search: "",
     collapsedNodes: new Set(),
     selectedRunId: null,
@@ -101,6 +102,7 @@
       autoTimeoutEnabled: true,
       defaultTimeoutSec: 3600,
       effectiveTimeoutSec: 3600,
+      envLockedTimeoutSource: null,
       claudeContextWindow: "1m",
       codexContextWindow: 666000,
       codexAutoCompactTokens: 580000,
@@ -137,6 +139,8 @@
     settingsClientSeq: 0,
     latestAgentSeq: new Map(),
     inFlightAgentToggles: new Set(),
+    latestTimeoutSeq: 0,
+    timeoutSettingsInFlight: 0,
     undoToastState: null,
     exportModalOpen: false,
     exportMarkdownText: "",
@@ -700,7 +704,13 @@
     }
     if (kind === "system") {
       const label = String(ev?.label || "").toUpperCase();
-      return label === "ANSWER" || label === "NOTE" || label === "MILESTONE" || label === "INTERRUPT";
+      return (
+        label === "ANSWER" ||
+        label === "NOTE" ||
+        label === "MILESTONE" ||
+        label === "INTERRUPT" ||
+        label === "TIMEOUT"
+      );
     }
     return false;
   }
@@ -1442,7 +1452,7 @@
     };
   }
 
-  function applySettings(settings, { fromCapabilities = false } = {}) {
+  function applySettings(settings, { fromCapabilities = false, forceTimeout = false } = {}) {
     if (!settings || typeof settings !== "object") return;
     const nextProvSig = computeProviderSettingsSig(settings);
     const prevProvSig = state.providerSettingsSig;
@@ -1455,13 +1465,36 @@
         mergedEnabledAgents[id] = prevEnabledAgents[id];
       }
     }
+    const preserveInFlightTimeout = state.timeoutSettingsInFlight > 0 && !forceTimeout;
+    const nextAutoTimeout = preserveInFlightTimeout
+      ? state.settings.autoTimeoutEnabled
+      : settings.autoTimeoutEnabled !== false;
+    const nextDefaultTimeoutSec = preserveInFlightTimeout
+      ? state.settings.defaultTimeoutSec
+      : Number.isFinite(Number(settings.defaultTimeoutSec)) && Number(settings.defaultTimeoutSec) > 0
+        ? Number(settings.defaultTimeoutSec)
+        : 3600;
+    const nextEffectiveTimeoutSec = preserveInFlightTimeout
+      ? state.settings.effectiveTimeoutSec
+      : settings.effectiveTimeoutSec ?? (nextAutoTimeout ? nextDefaultTimeoutSec : null);
+    const nextEnvLockedTimeoutSource = preserveInFlightTimeout
+      ? state.settings.envLockedTimeoutSource ?? null
+      : typeof settings.envLockedTimeoutSource === "string" && settings.envLockedTimeoutSource.trim()
+        ? settings.envLockedTimeoutSource.trim()
+        : null;
+    const incomingEnvOverrides = settings.envOverrides || { autoTimeout: null, defaultTimeoutSec: null };
+    const nextEnvOverrides = preserveInFlightTimeout
+      ? {
+          ...incomingEnvOverrides,
+          autoTimeout: state.settings.envOverrides?.autoTimeout ?? null,
+          defaultTimeoutSec: state.settings.envOverrides?.defaultTimeoutSec ?? null,
+        }
+      : incomingEnvOverrides;
     state.settings = {
-      autoTimeoutEnabled: settings.autoTimeoutEnabled !== false,
-      defaultTimeoutSec:
-        Number.isFinite(Number(settings.defaultTimeoutSec)) && Number(settings.defaultTimeoutSec) > 0
-          ? Number(settings.defaultTimeoutSec)
-          : 3600,
-      effectiveTimeoutSec: settings.effectiveTimeoutSec ?? null,
+      autoTimeoutEnabled: nextAutoTimeout,
+      defaultTimeoutSec: nextDefaultTimeoutSec,
+      effectiveTimeoutSec: nextEffectiveTimeoutSec,
+      envLockedTimeoutSource: nextEnvLockedTimeoutSource,
       claudeContextWindow:
         typeof settings.claudeContextWindow === "string" && settings.claudeContextWindow.trim()
           ? settings.claudeContextWindow.trim()
@@ -1494,7 +1527,7 @@
         ? { ...settings.enabledAgentsSource }
         : state.settings.enabledAgentsSource || {},
       agentOverrides: settings.agentOverrides ? { ...settings.agentOverrides } : state.settings.agentOverrides || {},
-      envOverrides: settings.envOverrides || { autoTimeout: null, defaultTimeoutSec: null },
+      envOverrides: nextEnvOverrides,
     };
     syncAgentsFromSettings(state.settings);
     renderTimeoutControl();
@@ -1519,6 +1552,10 @@
     const sec = s.defaultTimeoutSec || 3600;
     const envLockedToggle = s.envOverrides?.autoTimeout !== null && s.envOverrides?.autoTimeout !== undefined;
     const envLockedDuration = s.envOverrides?.defaultTimeoutSec !== null && s.envOverrides?.defaultTimeoutSec !== undefined;
+    const toggleLockVar =
+      s.envLockedTimeoutSource === "EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC"
+        ? "EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC"
+        : "EXTERNAL_SWARM_AUTO_TIMEOUT";
 
     toggle.checked = enabled;
     toggle.disabled = envLockedToggle;
@@ -1548,11 +1585,17 @@
     const switchLabel = toggle.closest(".timeout-switch");
     if (switchLabel) {
       switchLabel.title = envLockedToggle
-        ? "Controlled by EXTERNAL_SWARM_AUTO_TIMEOUT environment variable"
+        ? `Controlled by ${toggleLockVar} environment variable`
         : enabled
           ? `Auto-stop active (${fmtTimeoutSec(sec)}). Turn off for unlimited runtime.`
           : "Auto-stop disabled (unlimited runtime). Turn on to re-enable auto-stop.";
     }
+    select.title = envLockedDuration
+      ? "Controlled by EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC environment variable"
+      : `Default auto-stop timeout (${fmtTimeoutSec(sec)})`;
+    badge.title = envLockedToggle && !enabled
+      ? `Auto-stop disabled by ${toggleLockVar} environment variable (unlimited runtime)`
+      : "Auto-stop disabled: subagents run indefinitely until completion or manual kill";
 
     const spawnTimeoutSel = $("spawn-timeout");
     if (spawnTimeoutSel && spawnTimeoutSel.options[0]) {
@@ -1642,7 +1685,7 @@
         } else {
           $("empty-title").textContent = "No external subagents yet";
           $("empty-body").innerHTML =
-            "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude, Codex, AGY, MiniMax, DSH, Kimi) appear here live with multi-level call trees and real-time timelines.";
+            "Subagents dispatched via Antigravity, MCP, or <code>delegate.mjs</code> (Claude, Codex, AGY, MiniMax, DSH, Kimi, Grok) appear here live with multi-level call trees and real-time timelines.";
           if (viewAllBtn) viewAllBtn.classList.add("hidden");
         }
       } else {
@@ -2201,8 +2244,25 @@
       }
     }
 
+    const isDefaultActiveTimeout = active && run.timeoutSource === "default" && !run.noTimeout;
+    const globalAutoOff = state.settings.autoTimeoutEnabled === false;
+    const globalSec = Number(state.settings.defaultTimeoutSec);
+    const runSec = Number(run.timeoutSec);
+    const isGlobalDisabledForRun = isDefaultActiveTimeout && globalAutoOff;
+    const isGlobalExtendedForRun =
+      isDefaultActiveTimeout &&
+      !globalAutoOff &&
+      Number.isFinite(globalSec) &&
+      Number.isFinite(runSec) &&
+      runSec > 0 &&
+      globalSec > runSec;
+
     const canDisableTimeout =
-      active && !run.noTimeout && Number.isFinite(Number(run.timeoutSec)) && Number(run.timeoutSec) > 0;
+      active &&
+      !run.noTimeout &&
+      !isGlobalDisabledForRun &&
+      Number.isFinite(runSec) &&
+      runSec > 0;
     const disableTimeoutBtn = $("btn-disable-timeout");
     if (disableTimeoutBtn) {
       disableTimeoutBtn.classList.toggle("hidden", !canDisableTimeout);
@@ -2286,15 +2346,31 @@
       ? `<span class="meta-v mono live-duration" data-started-at="${esc(finiteNumOrEmpty(run.startedAt))}">${fmtDuration(runElapsedMs(run))}</span>`
       : `<span class="meta-v mono">${fmtDuration(runElapsedMs(run))}</span>`;
 
-    const timeoutText = run.noTimeout
-      ? "∞ Unlimited"
-      : Number.isFinite(Number(run.timeoutSec)) && Number(run.timeoutSec) > 0
-        ? fmtTimeoutSec(run.timeoutSec)
-        : "—";
+    let timeoutText = "—";
+    let timeoutTitle = "";
+    if (run.noTimeout) {
+      timeoutText = "∞ Unlimited";
+      timeoutTitle =
+        run.timeoutSource === "explicit-disabled"
+          ? "Timeout explicitly disabled for this run"
+          : "Auto-stop disabled for this run";
+    } else if (isGlobalDisabledForRun) {
+      timeoutText = "∞ Unlimited (global OFF)";
+      timeoutTitle = "Global Auto-stop is currently OFF — this default-timeout run will continue without stopping";
+    } else if (isGlobalExtendedForRun) {
+      timeoutText = `${fmtTimeoutSec(globalSec)} (extended)`;
+      timeoutTitle = `Extended from ${fmtTimeoutSec(runSec)} to ${fmtTimeoutSec(globalSec)} by global Auto-stop setting`;
+    } else if (Number.isFinite(runSec) && runSec > 0) {
+      timeoutText = fmtTimeoutSec(runSec);
+      timeoutTitle =
+        run.timeoutSource === "explicit"
+          ? `Explicit run timeout (${fmtTimeoutSec(runSec)})`
+          : `Auto-stop timeout (${fmtTimeoutSec(runSec)})`;
+    }
 
     const cells = [
       `<div class="meta-cell"><span class="meta-k">Duration</span>${durationCell}</div>`,
-      `<div class="meta-cell"><span class="meta-k">Auto-stop</span><span class="meta-v mono" data-testid="ext-swarm-detail-timeout">${esc(timeoutText)}</span></div>`,
+      `<div class="meta-cell"><span class="meta-k">Auto-stop</span><span class="meta-v mono" data-testid="ext-swarm-detail-timeout"${timeoutTitle ? ` title="${esc(timeoutTitle)}"` : ""}>${esc(timeoutText)}</span></div>`,
       `<div class="meta-cell"><span class="meta-k">Tools / Events</span><span class="meta-v mono">${esc(finiteNumOrZero(run.toolCount))} tools · ${esc(finiteNumOrZero(run.eventCount))} ev</span></div>`,
       `<div class="meta-cell"><span class="meta-k">PID</span><span class="meta-v mono">${run.pid ? esc(run.pid) : "—"}</span></div>`,
       `<div class="meta-cell"><span class="meta-k">Started</span><span class="meta-v mono" title="${esc(fmtFull(run.startedAt))}">${esc(fmtStarted(run.startedAt) || "—")}</span></div>`,
@@ -3314,18 +3390,19 @@
         bin: state.capabilities?.[id]?.bin || null,
         binSource: state.capabilities?.[id]?.source || null,
         experimental: id === "minimax",
-        readonlyEnforcement: id === "minimax" ? "prompt-only" : id === "kimi" ? "tool-filtered" : "native",
+        readonlyEnforcement: id === "minimax" ? "prompt-only" : id === "kimi" || id === "grok" ? "tool-filtered" : "native",
         models: state.capabilities?.models?.[id] || [],
         modelMeta: [],
         resolvedHomeDir: null,
         profiles: [],
         version: state.providerVersions.get(id) || null,
+        ...(id === "grok" ? { flavor: null } : {}),
         loginHint: "",
         defaultModel: state.capabilities?.models?.defaults?.[id] || null,
         defaultModelSource: null,
         defaultEffort: state.settings?.agentOverrides?.[id]?.defaultEffort || null,
         defaultServiceTier: state.settings?.agentOverrides?.[id]?.defaultServiceTier || null,
-        efforts: ["low", "medium", "high", "xhigh", ...(id === "claude" || id === "agy" || id === "kimi" ? ["max"] : [])],
+        efforts: ["low", "medium", "high", "xhigh", ...(id === "claude" || id === "agy" || id === "kimi" || id === "grok" ? ["max"] : [])],
         modes: ["readonly", "write", "review"],
         capabilities: {
           supportsResume: true,
@@ -3784,6 +3861,7 @@
               <div class="provider-runtime-box" style="margin-top:8px">
                 <div class="provider-sub-head">
                   <span class="provider-sub-label">CLI Path &amp; Environment</span>
+                  ${a.id === "grok" && a.flavor ? `<span class="provider-flavor-badge" data-testid="provider-flavor-grok" title="Detected Grok CLI implementation flavor">Flavor: ${esc(a.flavor)}</span>` : ""}
                 </div>
                 <div class="provider-config-detected">
                   ${a.available ? `Detected: ${esc(a.bin || "(ok)")} (${esc(a.binSource || "path")})` : "Binary not detected automatically. Set an executable path below or install the CLI."}
@@ -3796,6 +3874,7 @@
                   <label class="field">
                     <span class="field-label">Home / Config Dir (homeDir)</span>
                     <input type="text" name="homeDir" value="${esc(ov.homeDir || "")}" placeholder="${esc(homePlaceholder)}" title="${esc(a.resolvedHomeDir ? `Effective dir: ${a.resolvedHomeDir}` : "Default CLI home dir")}" autocomplete="off">
+                    ${a.id === "grok" ? `<span class="field-hint provider-homedir-hint" data-testid="provider-homedir-hint-grok">Only <code>grok-build</code> reads <code>GROK_HOME</code>; <code>grok-cli</code> always uses <code>~/.grok</code>.</span>` : ""}
                   </label>
                   <label class="field">
                     <span class="field-label">Profile</span>
@@ -4273,7 +4352,11 @@
         const agent = state.agentMap.get(id);
         if (agent) agent.version = String(res.version);
       }
-      if (normMode === "version" && res?.version) {
+      if (res?.flavor) {
+        const agent = state.agentMap.get(id);
+        if (agent) agent.flavor = String(res.flavor);
+      }
+      if (normMode === "version" && (res?.version || res?.flavor)) {
         void fetchCapabilities({ refresh: false });
       }
     } catch (err) {
@@ -4404,9 +4487,15 @@
         text: `Readonly note: ${agentObj.label} lacks a native read-only sandbox; readonly mode enforces prompt-only guardrails.`,
       });
     } else if (mode === "readonly" && agentObj.readonlyEnforcement === "tool-filtered") {
+      const detailText =
+        agentObj.id === "grok"
+          ? agentObj.flavor === "grok-cli"
+            ? `Readonly note: ${agentObj.label} (grok-cli) enforces prompt-only read-only guardrails.`
+            : `Readonly note: ${agentObj.label} restricts tools via --tools in grok-build (prompt-only in grok-cli).`
+          : `Readonly note: ${agentObj.label} restricts tools via a read-only agent profile on fresh runs (prompt-only on resume).`;
       notices.push({
         tone: "info",
-        text: `Readonly note: ${agentObj.label} restricts tools via a read-only agent profile on fresh runs (prompt-only on resume).`,
+        text: detailText,
       });
     }
 
@@ -4591,8 +4680,10 @@
     if ($("spawn-context")) {
       $("spawn-context").value = "";
     }
-    if ($("spawn-timeout")) {
-      $("spawn-timeout").value = "";
+    const spawnTimeoutSel = $("spawn-timeout");
+    if (spawnTimeoutSel) {
+      spawnTimeoutSel.querySelectorAll('option[data-custom-rerun="1"]').forEach((opt) => opt.remove());
+      spawnTimeoutSel.value = "";
     }
     if ($("spawn-full-access")) {
       $("spawn-full-access").checked = state.settings.defaultFullAccess !== false;
@@ -4654,6 +4745,32 @@
       if ($("spawn-include-host-context") && rerunFrom.hostContext?.enabled !== undefined) {
         $("spawn-include-host-context").checked = Boolean(rerunFrom.hostContext.enabled);
       }
+      if (spawnTimeoutSel) {
+        const srcTimeoutSource = String(rerunFrom.timeoutSource || "").trim();
+        const srcTimeoutSec = Number(rerunFrom.timeoutSec);
+        if (
+          srcTimeoutSource === "explicit-disabled" ||
+          (rerunFrom.noTimeout && srcTimeoutSource !== "default")
+        ) {
+          spawnTimeoutSel.value = "none";
+        } else if (
+          srcTimeoutSource === "explicit" &&
+          Number.isFinite(srcTimeoutSec) &&
+          srcTimeoutSec > 0
+        ) {
+          const secVal = Number.isInteger(srcTimeoutSec) ? String(srcTimeoutSec) : String(Math.round(srcTimeoutSec));
+          if (!selectOptionIfPresent(spawnTimeoutSel, secVal)) {
+            const customOpt = document.createElement("option");
+            customOpt.value = secVal;
+            customOpt.textContent = `${fmtTimeoutSec(srcTimeoutSec)} (custom)`;
+            customOpt.dataset.customRerun = "1";
+            spawnTimeoutSel.appendChild(customOpt);
+            spawnTimeoutSel.value = secVal;
+          }
+        } else {
+          spawnTimeoutSel.value = "";
+        }
+      }
       updateSpawnAgentNotices();
     } else if (!parentRunId && lastPrefs) {
       if (lastPrefs.mode) selectOptionIfPresent($("spawn-mode"), lastPrefs.mode);
@@ -4698,7 +4815,11 @@
     if ($("spawn-effort")) $("spawn-effort").value = "";
     if ($("spawn-service-tier")) $("spawn-service-tier").value = "";
     if ($("spawn-context")) $("spawn-context").value = "";
-    if ($("spawn-timeout")) $("spawn-timeout").value = "";
+    const spawnTimeoutSel = $("spawn-timeout");
+    if (spawnTimeoutSel) {
+      spawnTimeoutSel.querySelectorAll('option[data-custom-rerun="1"]').forEach((opt) => opt.remove());
+      spawnTimeoutSel.value = "";
+    }
     if ($("spawn-include-host-context")) {
       $("spawn-include-host-context").checked = state.settings.hostContextEnabled !== false;
     }
@@ -4917,6 +5038,9 @@
         } else if (prev && prev.bin === copy.bin && state.providerVersions.has(copy.id)) {
           copy.version = state.providerVersions.get(copy.id);
         }
+        if (copy.id === "grok" && !copy.flavor && prev && prev.bin === copy.bin && prev.flavor) {
+          copy.flavor = prev.flavor;
+        }
         if (state.inFlightAgentToggles.has(copy.id)) {
           if (prev) {
             copy.enabled = prev.enabled;
@@ -5041,7 +5165,7 @@
         void fetchRunDetail(state.selectedRunId);
         return;
       }
-      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${found.errorDiagnosis?.category || ""}:${found.mcpInjected ? 1 : 0}:${found.hostContext?.injected ? 1 : 0}:${found.hostContext?.itemCount || 0}:${data.epoch ?? ""}`;
+      const nextKey = `${found.status}:${found.updatedAt}:${found.eventCount}:${found.toolCount}:${(found.childRunIds || []).length}:${found.noTimeout ? 1 : 0}:${found.timeoutSec ?? ""}:${found.timeoutSource || ""}:${found.needsInput ? 1 : 0}:${found.pendingQuestion?.id || ""}:${found.pendingQuestion?.answeredAt || ""}:${found.worktree?.cleaned ? 1 : 0}:${(found.changedFiles || []).length}:${found.errorDiagnosis?.category || ""}:${found.mcpInjected ? 1 : 0}:${found.hostContext?.injected ? 1 : 0}:${found.hostContext?.itemCount || 0}:${data.epoch ?? ""}`;
       if (nextKey !== state.detailKey) {
         void fetchRunDetail(state.selectedRunId);
       }
@@ -5067,7 +5191,7 @@
       const prevLen = state.detailEvents.length;
       state.detailEvents = Array.isArray(data.events) ? data.events : [];
       state.detailTotalEvents = data.totalEvents ?? state.detailEvents.length;
-      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}:${data.run.errorDiagnosis?.category || ""}:${data.run.mcpInjected ? 1 : 0}:${data.run.hostContext?.injected ? 1 : 0}:${data.run.hostContext?.itemCount || 0}`;
+      state.detailKey = `${data.run.status}:${data.run.updatedAt}:${data.run.eventCount}:${data.run.toolCount}:${state.detailChildren.length}:${state.detailEvents.length}:${data.run.noTimeout ? 1 : 0}:${data.run.timeoutSec ?? ""}:${data.run.timeoutSource || ""}:${data.run.needsInput ? 1 : 0}:${data.run.pendingQuestion?.id || ""}:${data.run.pendingQuestion?.answeredAt || ""}:${data.run.worktree?.cleaned ? 1 : 0}:${(data.run.changedFiles || []).length}:${data.run.errorDiagnosis?.category || ""}:${data.run.mcpInjected ? 1 : 0}:${data.run.hostContext?.injected ? 1 : 0}:${data.run.hostContext?.itemCount || 0}`;
       renderDetailView(data.run);
       renderTimeline(state.detailEvents, { forceRebuild: forceRender || state.detailEvents.length < prevLen });
     } catch (err) {
@@ -5086,13 +5210,58 @@
   }
 
   async function handleUpdateSettings(patch) {
+    if (!patch || typeof patch !== "object") return;
+    const touchesTimeout =
+      patch.autoTimeoutEnabled !== undefined || patch.defaultTimeoutSec !== undefined;
+    const prevAuto = state.settings.autoTimeoutEnabled;
+    const prevSec = state.settings.defaultTimeoutSec;
+    const prevEff = state.settings.effectiveTimeoutSec;
+    const seq = ++state.settingsClientSeq;
+
+    if (touchesTimeout) {
+      state.latestTimeoutSeq = seq;
+      state.timeoutSettingsInFlight += 1;
+
+      const envLockedToggle =
+        state.settings.envOverrides?.autoTimeout !== null &&
+        state.settings.envOverrides?.autoTimeout !== undefined;
+      const envLockedDuration =
+        state.settings.envOverrides?.defaultTimeoutSec !== null &&
+        state.settings.envOverrides?.defaultTimeoutSec !== undefined;
+
+      if (patch.autoTimeoutEnabled !== undefined && !envLockedToggle) {
+        state.settings.autoTimeoutEnabled = Boolean(patch.autoTimeoutEnabled);
+      }
+      if (
+        patch.defaultTimeoutSec !== undefined &&
+        !envLockedDuration &&
+        Number.isFinite(Number(patch.defaultTimeoutSec)) &&
+        Number(patch.defaultTimeoutSec) > 0
+      ) {
+        state.settings.defaultTimeoutSec = Number(patch.defaultTimeoutSec);
+      }
+      state.settings.effectiveTimeoutSec = state.settings.autoTimeoutEnabled
+        ? state.settings.defaultTimeoutSec
+        : null;
+      renderTimeoutControl();
+      if (state.view === "detail" && state.detailRun) {
+        renderDetailView(state.detailRun);
+      }
+    }
+
     try {
       const res = await apiFetch("/api/settings", {
         method: "POST",
-        body: JSON.stringify(patch),
+        body: JSON.stringify({ ...patch, clientSeq: seq }),
       });
+      if (touchesTimeout) {
+        state.timeoutSettingsInFlight = Math.max(0, state.timeoutSettingsInFlight - 1);
+        if (state.latestTimeoutSeq !== seq) {
+          return; // Discard stale out-of-order response
+        }
+      }
       if (res?.settings) {
-        applySettings(res.settings);
+        applySettings(res.settings, { forceTimeout: touchesTimeout });
         const s = res.settings;
         toast(
           s.autoTimeoutEnabled
@@ -5101,6 +5270,18 @@
         );
       }
     } catch (err) {
+      if (touchesTimeout) {
+        state.timeoutSettingsInFlight = Math.max(0, state.timeoutSettingsInFlight - 1);
+        if (state.latestTimeoutSeq !== seq) {
+          return;
+        }
+        state.settings.autoTimeoutEnabled = prevAuto;
+        state.settings.defaultTimeoutSec = prevSec;
+        state.settings.effectiveTimeoutSec = prevEff;
+        if (state.view === "detail" && state.detailRun) {
+          renderDetailView(state.detailRun);
+        }
+      }
       renderTimeoutControl();
       toast(`Settings update failed: ${err.message}`);
     }

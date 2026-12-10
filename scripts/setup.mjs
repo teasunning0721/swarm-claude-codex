@@ -16,7 +16,7 @@ import {
   resolveHomeDir,
 } from "../lib/paths.mjs";
 import {
-  syncProviderMcp, removeProviderMcp, getProviderMcpStatus,
+  syncProviderMcp, removeProviderMcp, getProviderMcpStatus, resolveProviderMcpTarget, resolveProviderMcpPaths,
   extractTomlSection, removeTomlSection, parseCodexSectionVerify as verifyCodexSectionBody,
 } from "../lib/host-mcp.mjs";
 import { getProvider, normalizeAgentId, PROVIDER_ORDER } from "../lib/providers.mjs";
@@ -148,9 +148,9 @@ export function printSetupUsage(stream = process.stderr) {
     "  --install-clis        Auto-install missing Claude Code and/or Codex CLIs (skips already installed)",
     "  --install-claude      Auto-install Claude Code CLI if missing",
     "  --install-codex       Auto-install OpenAI Codex CLI if missing",
-    "  --install-minimax / --install-dsh / --install-kimi  Auto-install missing optional CLIs",
+    "  --install-minimax / --install-dsh / --install-kimi / --install-grok  Auto-install missing optional CLIs",
     "  --setup-agy-mcp      Allow changes to the shared Antigravity CLI MCP config",
-    "  --skip-minimax / --skip-kimi / --skip-dsh  Skip these optional MCP registrations",
+    "  --skip-minimax / --skip-kimi / --skip-dsh / --skip-grok  Skip these optional MCP registrations",
     "  --skip-antigravity    Skip Antigravity plugin files and config.json registration",
     "  --skip-skills         Skip installing skills into Antigravity skills directory",
     "  --skip-claude         Skip registering MCP server in ~/.claude.json",
@@ -211,6 +211,9 @@ export function parseSetupArgs(argv) {
       case "--install-dsh":
         opts.installDsh = true;
         break;
+      case "--install-grok":
+        opts.installGrok = true;
+        break;
       case "--install-kimi":
         opts.installKimi = true;
         break;
@@ -222,6 +225,9 @@ export function parseSetupArgs(argv) {
         break;
       case "--skip-dsh":
         opts.skipDsh = true;
+        break;
+      case "--skip-grok":
+        opts.skipGrok = true;
         break;
       case "--skip-kimi":
         opts.skipKimi = true;
@@ -434,18 +440,21 @@ export function runSetup(options = {}, context = {}) {
     if (skipped(id)) return false;
     if (id === "agy") return Boolean(options.setupAgyMcp);
     if (id === "claude" || id === "codex") return true;
-    if (options.uninstall) return Boolean(lstatSafe(providerPaths[id].mcpConfig));
+    if (options.uninstall) return resolveProviderMcpPaths(id, hostOpts).some((file) => Boolean(lstatSafe(file)));
     return found[id].available || (preflight && selectedForInstall(id));
   };
-  function updateHostMcp(id, dryRun) {
-    const result = applyMcp(id, { ...hostOpts, dryRun, confirm: id === "agy" && options.setupAgyMcp });
+  function updateHostMcp(id, dryRun, flavor) {
+    const result = applyMcp(id, { ...hostOpts, dryRun, flavor, allTargets: Boolean(options.uninstall && id === "grok"),
+      confirm: id === "agy" && options.setupAgyMcp });
     if (!result.ok) throw new Error(id + " MCP (" + result.path + "): " + result.error);
     return result;
   }
   function recordHostMcp(found) {
     for (const id of PROVIDER_ORDER.filter((id) => selectedMcp(id, found))) {
-      const existed = Boolean(lstatSafe(providerPaths[id].mcpConfig));
-      const result = updateHostMcp(id, options.dryRun === true);
+      const target = resolveProviderMcpTarget(id, { ...hostOpts, allowProbe: true });
+      const preexisting = new Set(resolveProviderMcpPaths(id, hostOpts).filter((file) => Boolean(lstatSafe(file))));
+      const result = updateHostMcp(id, options.dryRun === true, target.flavor);
+      const existed = preexisting.has(result.path);
       if (!existed && id === "codex" && platform === "win32" && !options.dryRun && result.changed) {
         // Preserve setup's legacy line ending for a newly created config.
         // The shared writer owns the TOML structure and all existing files.

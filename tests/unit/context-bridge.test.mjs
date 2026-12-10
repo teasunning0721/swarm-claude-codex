@@ -674,3 +674,26 @@ test("CLI reports configured defaults and separates per-run from persistent host
   cli(["--set-agent-fast", "codex=off", "--set-agent-effort", "codex="]);
   assert.deepEqual(readSettings({ env, runsDir }).agentOverrides.codex, { defaultModel: "fixture-model" });
 });
+
+test("Grok workspace rules are native, while Grok session and global-rule contents stay private", (t) => {
+  const { cwd, homeDir, write, options } = fixture(t);
+  const grokHome = path.join(homeDir, "custom-grok");
+  const native = write(path.join(cwd, "GROK.md"), "NATIVE_GROK_BODY");
+  const claude = write(path.join(cwd, "CLAUDE.md"), "FOREIGN_CLAUDE_BODY");
+  const globals = ["AGENTS.md", "GROK.md"].map((name) => write(path.join(grokHome, name), "PRIVATE_GLOBAL_BODY"));
+  const opts = options({ workspaceInstructions: true, hostMemory: true },
+    { targetAgent: "grok", overrides: { grok: { homeDir: grokHome } } });
+  const result = buildHostContext(opts);
+  assert.equal(result.injected, true, result.meta.error);
+  assert.ok(digest(opts).includes("FOREIGN_CLAUDE_BODY"));
+  assert.ok(digest(opts).includes(native));
+  assert.ok(digest(opts).includes(claude));
+  assert.doesNotMatch(result.promptPrefix, /NATIVE_GROK_BODY|PRIVATE_GLOBAL_BODY/);
+  assert.doesNotMatch(digest(opts), /PRIVATE_GLOBAL_BODY/);
+  for (const file of globals) assert.ok(digest(opts).includes(file + " (global rule; path only)"));
+  const session = path.join(grokHome, "sessions", "session-1");
+  write(path.join(session, "CLAUDE.md"), "PRIVATE_SESSION_BODY");
+  const sessionOpts = options({ workspaceInstructions: true }, { targetAgent: "grok", cwd: session,
+    workspaceDir: session, env: { ...opts.env, GROK_HOME: grokHome } });
+  assert.equal(buildHostContext(sessionOpts).injected, false);
+});

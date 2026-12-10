@@ -32,6 +32,7 @@
   --sw-agent-minimax: #c2185b;
   --sw-agent-dsh: #334ee6;
   --sw-agent-kimi: #0b57d0;
+  --sw-agent-grok: #0e7490;
   --sw-kimi-dot: #027AFF;
   --sw-codex: var(--sw-agent-codex);
   --sw-claude: var(--sw-agent-claude);
@@ -79,6 +80,7 @@
   --sw-agent-minimax: #ff6b8b;
   --sw-agent-dsh: #7c96ff;
   --sw-agent-kimi: #60a5fa;
+  --sw-agent-grok: #67e8f9;
   --sw-kimi-dot: #38bdf8;
   --sw-codex: var(--sw-agent-codex);
   --sw-claude: var(--sw-agent-claude);
@@ -350,6 +352,30 @@ pre {
   border-color: color-mix(in srgb, var(--sw-fg) 26%, transparent);
   background: var(--sw-hover);
   color: var(--sw-fg);
+}
+.clear-btn,
+#btn-clear {
+  border-color: color-mix(in srgb, var(--sw-fg) 16%, transparent);
+  background: var(--sw-card);
+  color: var(--sw-fg-2);
+}
+.clear-btn:hover:not(:disabled),
+#btn-clear:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--sw-fg) 30%, transparent);
+  background: color-mix(in srgb, var(--sw-card) 86%, var(--sw-fg));
+  color: var(--sw-fg);
+}
+.clear-btn:active:not(:disabled),
+#btn-clear:active:not(:disabled) {
+  background: var(--sw-press);
+}
+.clear-btn:disabled,
+#btn-clear:disabled {
+  opacity: 0.76;
+  border-color: color-mix(in srgb, var(--sw-fg) 15%, transparent);
+  background: color-mix(in srgb, var(--sw-card) 45%, var(--sw-bg));
+  color: var(--sw-fg-2);
+  cursor: not-allowed;
 }
 .link-btn {
   display: inline-flex;
@@ -859,7 +885,7 @@ pre {
 }
 .timeout-select:disabled {
   opacity: 0.5;
-  cursor: default;
+  cursor: not-allowed;
 }
 .timeout-unlimited {
   display: inline-flex;
@@ -999,6 +1025,11 @@ pre {
 .badge-agent[data-agent="kimi"] {
   color: var(--sw-agent-kimi);
   background: color-mix(in srgb, var(--sw-agent-kimi) 14%, transparent);
+}
+.badge-agent.grok,
+.badge-agent[data-agent="grok"] {
+  color: var(--sw-agent-grok);
+  background: color-mix(in srgb, var(--sw-agent-grok) 14%, transparent);
 }
 .badge-model {
   display: inline-block;
@@ -1462,6 +1493,8 @@ pre {
 .graph .node-agent[data-agent="dsh"] { fill: var(--sw-agent-dsh); }
 .graph .node-agent.kimi,
 .graph .node-agent[data-agent="kimi"] { fill: var(--sw-agent-kimi); }
+.graph .node-agent.grok,
+.graph .node-agent[data-agent="grok"] { fill: var(--sw-agent-grok); }
 .graph .node-agent.origin { fill: var(--sw-primary); }
 .graph .graph-agent-ico[data-agent="claude"] { color: var(--sw-agent-claude); }
 .graph .graph-agent-ico[data-agent="codex"] { color: var(--sw-agent-codex); }
@@ -1469,6 +1502,7 @@ pre {
 .graph .graph-agent-ico[data-agent="minimax"] { color: var(--sw-agent-minimax); }
 .graph .graph-agent-ico[data-agent="dsh"] { color: var(--sw-agent-dsh); }
 .graph .graph-agent-ico[data-agent="kimi"] { color: var(--sw-agent-kimi); }
+.graph .graph-agent-ico[data-agent="grok"] { color: var(--sw-agent-grok); }
 .graph .graph-agent-ico[data-agent="antigravity"] { color: var(--sw-agent-agy); }
 
 .graph .ring {
@@ -2600,6 +2634,14 @@ pre {
 .switch input:checked + .switch-track { background: var(--sw-primary); }
 .switch input:checked + .switch-track::after { transform: translateX(10px); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--sw-ring); outline-offset: 2px; }
+.switch input:disabled {
+  cursor: not-allowed;
+}
+.switch:has(input:disabled),
+.timeout-switch:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
 
 .cap-banner {
   padding: 6px 10px;
@@ -3303,6 +3345,7 @@ pre {
 [data-agent="minimax"] { --provider-accent: var(--sw-agent-minimax); }
 [data-agent="dsh"] { --provider-accent: var(--sw-agent-dsh); }
 [data-agent="kimi"] { --provider-accent: var(--sw-agent-kimi); }
+[data-agent="grok"] { --provider-accent: var(--sw-agent-grok); }
 
 .provider-strip {
   display: flex;
@@ -3944,6 +3987,33 @@ pre {
 }
 .provider-invocation-box {
   border-color: color-mix(in srgb, var(--provider-accent, var(--sw-primary)) 26%, var(--sw-line));
+}
+.provider-runtime-box .provider-config-grid {
+  align-items: start;
+}
+.provider-flavor-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--provider-accent, var(--sw-agent-grok)) 32%, transparent);
+  background: color-mix(in srgb, var(--provider-accent, var(--sw-agent-grok)) 12%, transparent);
+  color: var(--provider-accent, var(--sw-agent-grok));
+  font-family: var(--sw-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.provider-homedir-hint {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--sw-fg-muted);
+  overflow-wrap: anywhere;
+}
+.provider-homedir-hint code {
+  font-size: 9.5px;
+  padding: 0 3px;
 }
 .provider-field-head {
   display: flex;

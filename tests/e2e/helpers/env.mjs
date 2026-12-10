@@ -54,9 +54,12 @@ export function assertIsolatedStore(swarmDir) {
 
 export function isolateHostContextEnv(baseEnv) {
   const env = { ...baseEnv };
+  // Keep host contexts and Grok's CLI routing, credentials and flavor out of every test sandbox.
   const hostKeys = new Set([
     "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_CONVERSATION_ID",
     "CODEX_HOME", "CODEX_THREAD_ID", "CLAUDE_CONFIG_DIR", "CLAUDE_SESSION_ID", "EXTERNAL_SWARM_HOST_CONTEXT",
+    "GROK_BIN", "GROK_HOME", "GROK_BASE_URL", "GROK_MODEL", "GROK_CONFIG", "GROK_CONFIG_PATH",
+    "GROK_API_KEY", "XAI_API_KEY", "EXTERNAL_SWARM_GROK_FLAVOR",
   ]);
   for (const key of Object.keys(env)) {
     if (hostKeys.has(key.toUpperCase())) delete env[key];
@@ -92,8 +95,8 @@ function stripInjectedEnv(baseEnv) {
   delete env.ANTIGRAVITY_CONFIG_DIR;
   delete env.CLAUDE_CONFIG_PATH;
   delete env.PORT;
-  delete env.CLAUDE_BIN;
-  delete env.CODEX_BIN;
+  for (const key of ["CLAUDE_BIN", "CODEX_BIN", "AGY_BIN", "MINIMAX_BIN", "MCODE_BIN",
+    "MINIMAX_DATA_DIR", "DSH_BIN", "DSH_HOME", "DSH_BASE", "KIMI_BIN", "KIMI_CODE_HOME"]) delete env[key];
   return isolateHostContextEnv(env);
 }
 

@@ -5,30 +5,32 @@
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
 
-A self-contained, cross-platform Antigravity plugin and cross-harness stdio MCP bridge (**v2.4.0**) that enables **Antigravity** and **6 external AI CLIs** — **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, **Antigravity CLI (`agy`)**, **MiniMax Code (`minimax` / `mcode`)**, **DeepSeek Harness (`dsh`)**, and **Kimi Code (`kimi`)** — to invoke one another as subagents with brand-icon live visualization, per-provider default invocation profiles, cross-harness host context & memory bridging, one-click provider activation/deactivation, Git worktree isolation, lifecycle hooks, and interactive Q&A controls.
+A self-contained, cross-platform Antigravity plugin and cross-harness stdio MCP bridge (**v2.5.0**) that enables **Antigravity** and **7 external AI CLIs** — **Claude Code (`claude`)**, **OpenAI Codex (`codex`)**, **Antigravity CLI (`agy`)**, **MiniMax Code (`minimax` / `mcode`)**, **DeepSeek Harness (`dsh`)**, **Kimi Code (`kimi`)**, and **Grok CLI (`grok`)** — to invoke one another as subagents with brand-icon live visualization, per-provider default invocation profiles, cross-harness host context & memory bridging, dynamic Auto-stop timeout controls, one-click provider activation/deactivation, Git worktree isolation, lifecycle hooks, and interactive Q&A controls.
 
 - **Zero external npm dependencies** (pure Node.js >= 20 ESM)
-- **6 AI CLI Providers, Default Invocation Profiles & Switchboard**: Unified registry (`lib/providers.mjs`) supporting `claude`, `codex`, `agy`, `minimax` *(experimental)*, `dsh`, and `kimi`, with custom brand SVG icons across every view, an Overview AI filter strip (`#provider-strip`, synced across Overview/Tree/Graph to prevent accidental global disable), a central Providers modal (`#providers-modal`) with `role="switch"` toggles + Undo toast, **Default Invocation Profiles** (custom `defaultModel`, `defaultEffort`, and Codex-only `defaultServiceTier: "fast"`), **Check CLI** / **Live Test** health probes, custom path/profile overrides, **Harness MCP: On / Off / Stale** indicators + **Sync MCP** / **Unsync MCP** / **Sync All**, CLI management & diagnostics flags (`--agents`, `--doctor [agent] [--live]`, `--enable-agent`, `--disable-agent`, `--set-agent-*`), and `EXTERNAL_SWARM_ENABLED_AGENTS` env overrides
+- **7 AI CLI Providers, Dual-Flavor Grok Support, Default Invocation Profiles & Switchboard**: Unified registry (`lib/providers.mjs`) supporting `claude`, `codex`, `agy`, `minimax` *(experimental)*, `dsh`, `kimi`, and **`grok`** (with automatic dual-flavor detection across official **`xai-org/grok-build`** and community **`superagent-ai/grok-cli`**), with custom brand SVG icons across every view, an Overview AI filter strip (`#provider-strip`, 7 pills synced across Overview/Tree/Graph to prevent accidental global disable), a central Providers modal (`#providers-modal`) with `role="switch"` toggles + Undo toast, **Default Invocation Profiles** (custom `defaultModel`, `defaultEffort`, and Codex-only `defaultServiceTier: "fast"`), **Check CLI** / **Live Test** health probes, custom path/profile overrides, **Harness MCP: On / Off / Stale** indicators + **Sync MCP** / **Unsync MCP** / **Sync All**, CLI management & diagnostics flags (`--agents`, `--doctor [agent] [--live]`, `--enable-agent`, `--disable-agent`, `--set-agent-*`), and `EXTERNAL_SWARM_ENABLED_AGENTS` env overrides
 - **Cross-Harness Host Context & Memory Bridge (`lib/context-bridge.mjs`)**: Enabled by default (`hostContextEnabled: true`) with 4 configurable sources (`workspaceInstructions`, `hostMemory`, `sessionHistory`, `siblingRuns`), automatic secret redaction, `<host_context trust="reference-only">` prompt guardrails, 300ms fail-open collection budget, depth-gated nested propagation (`depth > 0` never forwards `hostMemory`/`sessionHistory`), atomic `0o600` digest files (`<runDir>/host-context.md`), and per-run/global opt-out (`--no-host-context`, `EXTERNAL_SWARM_HOST_CONTEXT=0`)
+- **Full-Chain `Auto-stop` Timeout Hardening**: Top-bar `Auto-stop` toggle and duration selector (`30m` / `1h` / `2h` / `4h`) apply uniformly across all 7 CLIs with live mid-run extension (re-reading settings at deadline and logging `TIMEOUT` timeline events), non-retroactive shortening / `OFF -> ON` safety, `timeoutSource` (`default` / `explicit` / `explicit-disabled`) tracking so re-enabling global `Auto-stop` restores timeout protection on subsequent follow-ups, `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC=0|no` support with `envLockedTimeoutSource` reporting, `tool_timeout_sec = 86400` MCP defaults for Codex & Grok, and race-free optimistic UI updates
 - **Cross-platform** (Windows, macOS, Linux) with POSIX `0o700`/`0o600` run-store permission hardening and symlink protection
 - **Bundled always-on AI rule (`rules/AGENTS.md`)** and **Antigravity lifecycle hooks (`hooks.json`)** (`PreInvocation` + `Stop`) that keep the host agent notified about `Needs Input`, newly finished runs, and active background subagents — and auto-install/register missing CLIs and MCP bridges
 - **High-context, Full Access, Official Plugin & Auto-Archive Defaults**: Launches **Claude Code** with **1M context** (`[1m]` + `--autocompact 1M`) and **`--chrome`** browser integration, and **Codex / GPT** with **666K context** (`model_context_window=666000`, `model_auto_compact_token_limit=580000`) plus official browser/computer-use/plugin features, **Full Access** by default (opt-out via `--sandboxed`), automatic `chrome-devtools` MCP bridging, and **automatic Codex session archiving** on completion
 - **Git Worktree parallel write isolation** (`--worktree` / `worktree: true`) so concurrent write-mode subagents never collide on the main working tree
-- **Cross-Harness Mutual Calls & Live Mid-Run Steering**: **10 `external_swarm_*` MCP tools** (`spawn`, `followup`, `steer`, `status`, `list`, `kill`, `settings`, `wait`, `note`, `ask`) with PPID ancestor-chain lineage fallback across all 6 harnesses, real-time Claude `stream-json` & Codex `app-server` (`turn/steer` / `turn/interrupt`) steering channels, unified parent-child run trees, and **per-conversation isolation** (`This chat` / `All chats`)
-- **Official-`swarm`-parity side-pane UI** (pixel-art Reimu Hakurei icon `assets/logo.png`, notification-free `#btn-providers`, `Overview`, `Tree`, `Graph`, `Raw`, `Detail` with Compact/Detailed timeline, automatic coalescing of streaming `THINK`/`MSG` fragments, default-collapsed `THINK` and intermediate chatter with expanded final replies + `Expand all` / `Collapse all`, `Context` digest preview, Needs Input inline reply box, Changed Files summary, Export Markdown, one-click **Re-run** & `defaultsSig`-aware Spawn preference memory, honest unreachable Steer feedback, local model discovery across all 6 CLIs, `Stopped` vs `Failed` counters, narrow-pane `320px`/`360px` zero-overflow layout, and unlimited timeout controls)
+- **Cross-Harness Mutual Calls & Live Mid-Run Steering**: **10 `external_swarm_*` MCP tools** (`spawn`, `followup`, `steer`, `status`, `list`, `kill`, `settings`, `wait`, `note`, `ask`) with PPID ancestor-chain lineage fallback across all 7 harnesses, real-time Claude `stream-json` & Codex `app-server` (`turn/steer` / `turn/interrupt`) steering channels, unified parent-child run trees, and **per-conversation isolation** (`This chat` / `All chats`)
+- **Official-`swarm`-parity side-pane UI** (pixel-art Reimu Hakurei icon `assets/logo.png`, notification-free `#btn-providers`, high-contrast dark/light `Clear` button, `Overview`, `Tree`, `Graph`, `Raw`, `Detail` with Compact/Detailed timeline, automatic coalescing of streaming `THINK`/`MSG` fragments, default-collapsed `THINK` and intermediate chatter with expanded final replies + `Expand all` / `Collapse all`, `Context` digest preview, live effective timeout status, Needs Input inline reply box, Changed Files summary, Export Markdown, one-click **Re-run** with explicit timeout prefill & `defaultsSig`-aware Spawn preference memory, honest unreachable Steer feedback, local model discovery across all 7 CLIs, `Stopped` vs `Failed` counters, narrow-pane `320px`/`360px` zero-overflow layout across all 7 provider pills, and race-free unlimited/auto-stop timeout controls)
 
 ---
 
-## Supported AI CLIs (v2.4.0)
+## Supported AI CLIs (v2.5.0)
 
 | Canonical ID | Aliases | Binary / Env Overrides | Default Config & MCP Paths | Readonly Enforcement | Core Capabilities & Notes |
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `claude-code`, `cc` | `claude` (`CLAUDE_BIN`) | `~/.claude/settings.json`<br>`~/.claude.json` | `native` | 1M context default, `--chrome`, live mid-run steering (`claude-stream-json`), per-run MCP injection, `--resume`, efforts `low..max`. |
-| `codex` | `openai`, `gpt` | `codex` (`CODEX_BIN`, `CODEX_HOME`) | `~/.codex/config.toml` | `native` | 666K context default, `--fast` / `--no-fast` speed tiers + Codex-only Default Fast Mode (`defaultServiceTier: "fast"`), automatic session archiving, live mid-run steering (`codex-app-server`), per-run MCP injection, efforts `low..xhigh`. |
+| `codex` | `openai`, `gpt` | `codex` (`CODEX_BIN`, `CODEX_HOME`) | `~/.codex/config.toml` | `native` | 666K context default, `--fast` / `--no-fast` speed tiers + Codex-only Default Fast Mode (`defaultServiceTier: "fast"`), automatic session archiving, live mid-run steering (`codex-app-server`), per-run MCP injection (`tool_timeout_sec = 86400` for default-timeout runs), efforts `low..xhigh`. |
 | `agy` | `antigravity-cli`, `antigravity` | `agy` (`AGY_BIN`, `ANTIGRAVITY_CONFIG_DIR`) | `~/.gemini/antigravity-cli/settings.json`<br>`~/.gemini/config/mcp_config.json` *(shared)* | `native` (`--mode plan`) | Cross-harness Antigravity CLI (`--conversation` resume, effort-slug conflict guard, `stream-json` stdin for >20KB prompts or injected host context, efforts `low..max`). Caller label `antigravity` stays reserved for the Antigravity App host session. Shared MCP registration requires explicit confirmation (`--setup-agy-mcp` or UI confirm). |
 | `minimax` | `mcode`, `minimax-code` | `mcode` (`MINIMAX_BIN`, `MCODE_BIN`, `MINIMAX_DATA_DIR`) | `~/.minimax/config.yaml`<br>`~/.minimax/mcp.json` | **`prompt-only`** *(experimental)* | Marked **`experimental`**. Prefers direct Node JS entrypoint (`@minimax-ai/code`) on Windows to avoid `.cmd` length limits; supports `exec review` (stays on guarded user channel when host context is injected), stdin prompt (`--input -`), `-o last-message.txt` fallback, `--session` resume, efforts `low..xhigh`. Readonly relies on prompt guardrails (no native headless write lock). |
 | `dsh` | `deepseek`, `deepseek-harness` | `dsh` (`DSH_BIN`, `DSH_HOME`, `DSH_BASE`) | `$DSH_HOME/cordis.patch.yml` *(default `~/.dsh/`)*<br>`$DSH_HOME/profiles/<profile>/cordis.patch.yml` | `native` (`read-only`) | DeepSeek Harness (`@deepseek-ai/dsh`). Per-run MCP via ephemeral `0600` `--patch` YAML (strict `EXTERNAL_SWARM_*` + `AGY_*` env allowlist, deleted on exit). Setting `defaultEffort` without `defaultModel` triggers Cordis `agent-default-model` resolution from your DSH profile/global `cordis.patch.yml` (falling back to `deepseek-official` / `deepseek-flash`). Resume (`--session-id`) requires matching `cwd` and `mode`. Supports non-PATH installs via `DSH_BIN`/`DSH_HOME` or UI/CLI `agentOverrides.dsh`. |
 | `kimi` | `kimi-code`, `kimi-cli` | `kimi` (`KIMI_BIN`, `KIMI_CODE_HOME`) | `~/.kimi-code/config.toml`<br>`~/.kimi-code/mcp.json` | `tool-filtered` *(fresh)* / `prompt-only` *(resume)* | Kimi Code CLI v2.x. Headless `-p` mutual-exclusion guard (never passes `-y`/`--yolo`/`--auto`/`--plan` with `-p`; never sets `KIMI_CODE_TRUST_WORKSPACE=1`). Fresh readonly runs apply an ephemeral `0600` `--agent-file` limiting tools to `[Read, Grep, Glob, mcp__external_swarm__*]`; `-S` resume falls back to `prompt-only`. Prompts >20KB or with injected host context hand off via file rather than `argv`. Efforts `low..max`. |
+| `grok` | `grok-cli`, `grok-build`, `grokbuild`, `xai` | `grok` (`GROK_BIN`, `GROK_HOME`, `EXTERNAL_SWARM_GROK_FLAVOR`) | `$GROK_HOME/config.toml` *(official `grok-build`, default `~/.grok/config.toml`)*<br>`~/.grok/user-settings.json` *(community `grok-cli`)* | `tool-filtered` *(`grok-build`)* / `prompt-only` *(`grok-cli`)* | Dual-flavor auto-detection (cached safe `--help` probe; override via `EXTERNAL_SWARM_GROK_FLAVOR=grok-build\|grok-cli`):<br>• **Official `xai-org/grok-build` (`@xai-official/grok`)**: `--output-format streaming-json`, `GROK_DISABLE_AUTOUPDATER=1`, `--prompt-file` (`.txt`, ephemeral `0o600` temp file when host context is injected), `-r` resume, efforts `low..max`, `readonly` via `--permission-mode dontAsk --tools ... --allow "MCPTool(external_swarm*)"`, `review` via `--permission-mode dontAsk` (never `--always-approve`), `<1s` fast-fail on device-code prompts (`accounts.x.ai/oauth2/device`), MCP in `$GROK_HOME/config.toml` (`tool_timeout_sec = 86400`, `startup_timeout_sec = 30`).<br>• **Community `superagent-ai/grok-cli` (`grok-dev`)**: `--format json --no-sandbox`, `-s` resume, side-effect-free `GROK_MODEL` env pass-through (never `-m`), prompt-file handoff >20KB or with host context, catches `exitCode === 0` error events, span-preserving MCP sync in `~/.grok/user-settings.json`. |
 
 ---
 
@@ -36,16 +38,16 @@ A self-contained, cross-platform Antigravity plugin and cross-harness stdio MCP 
 
 Want your AI assistant to set everything up automatically? Paste this into Antigravity:
 
-> Install and set up `https://github.com/teasunning0721/swarm-claude-codex` as an Antigravity plugin (`node scripts/setup.mjs --yes --install-clis`). Verify all 6 supported CLIs (`claude`, `codex`, `agy`, `minimax`, `dsh`, `kimi`) with `node scripts/setup.mjs --verify --json` and `node scripts/delegate.mjs --agents --json`. Once ready, let me know which CLIs are available and whether any still need one-time login.
+> Install and set up `https://github.com/teasunning0721/swarm-claude-codex` as an Antigravity plugin (`node scripts/setup.mjs --yes --install-clis`). Verify all 7 supported CLIs (`claude`, `codex`, `agy`, `minimax`, `dsh`, `kimi`, `grok`) with `node scripts/setup.mjs --verify --json` and `node scripts/delegate.mjs --agents --json`. Once ready, let me know which CLIs are available and whether any still need one-time login.
 
-Once installed, the bundled always-on rule (`rules/AGENTS.md`), lifecycle hooks (`hooks.json`), and skills (`skills/external-swarm`, `skills/delegate-claude-codex`) are automatically loaded by Antigravity so the AI knows how to delegate across all 6 CLIs, manage active providers, isolate parallel edits with Git worktrees, wait cleanly for async runs, answer interactive questions, and clean up finished runs.
+Once installed, the bundled always-on rule (`rules/AGENTS.md`), lifecycle hooks (`hooks.json`), and skills (`skills/external-swarm`, `skills/delegate-claude-codex`) are automatically loaded by Antigravity so the AI knows how to delegate across all 7 CLIs, manage active providers, isolate parallel edits with Git worktrees, wait cleanly for async runs, answer interactive questions, and clean up finished runs.
 
 ---
 
 ## Requirements
 
 - **Node.js** `>= 20.0.0` (tested in CI on Node 20 and 22 across Ubuntu, macOS, and Windows)
-- **One or more supported AI CLIs**: `claude`, `codex`, `agy`, `mcode` (`minimax`), `dsh`, or `kimi` (`claude` and `codex` can be auto-installed via `node scripts/setup.mjs --yes --install-clis`)
+- **One or more supported AI CLIs**: `claude`, `codex`, `agy`, `mcode` (`minimax`), `dsh`, `kimi`, or `grok` (`claude` and `codex` can be auto-installed via `node scripts/setup.mjs --yes --install-clis`; optional CLIs support `--install-minimax`, `--install-dsh`, `--install-kimi`, `--install-grok`)
 - **Git** (optional; required only when using `--worktree` isolation or changed-files inspection)
 - **Antigravity** (optional for standalone CLI/MCP usage; required for the native side-pane UI and `hooks.json` lifecycle notifications)
 
@@ -60,10 +62,10 @@ git clone https://github.com/teasunning0721/swarm-claude-codex.git
 cd swarm-claude-codex
 
 # Register plugin, hooks, always-on AI rules, skills, Claude/Codex MCP,
-# and auto-sync MCP for any already-installed minimax / kimi / dsh:
+# and auto-sync MCP for any already-installed minimax / kimi / dsh / grok:
 node scripts/setup.mjs --yes
 
-# Also auto-install missing Claude Code and/or Codex CLIs in one step:
+# Also auto-install missing Claude Code and/or Codex CLIs in one step (add --install-grok for official Grok CLI):
 node scripts/setup.mjs --yes --install-clis
 
 # Explicitly confirm syncing external_swarm into shared ~/.gemini/config/mcp_config.json for agy CLI:
@@ -76,7 +78,7 @@ Preview planned changes without modifying any files first:
 node scripts/setup.mjs --dry-run
 ```
 
-Verify all registrations and detect all 6 CLIs (read-only):
+Verify all registrations and detect all 7 CLIs (read-only):
 
 ```bash
 node scripts/setup.mjs --verify
@@ -94,11 +96,12 @@ node scripts/setup.mjs --uninstall --yes
 | --- | --- |
 | `-y, --yes` | Non-interactive confirmation (default) |
 | `--dry-run` | Print planned changes without writing to disk |
-| `--verify` | Verify plugin files, `hooks.json` / `hooks/swarm-hook.mjs`, `rules/AGENTS.md`, Antigravity `config.json`, skills, and binary + MCP status for all 6 CLIs |
-| `--uninstall` | Remove `external-swarm` registrations and installed copies |
+| `--verify` | Verify plugin files, `hooks.json` / `hooks/swarm-hook.mjs`, `rules/AGENTS.md`, Antigravity `config.json`, skills, and binary + MCP status for all 7 CLIs |
+| `--uninstall` | Remove `external-swarm` registrations and installed copies (cleans both Grok MCP targets if present) |
 | `--install-clis` | Auto-install missing Claude Code and/or Codex CLIs using official installers (skips already-installed CLIs) |
 | `--install-claude` | Auto-install Claude Code CLI if missing |
 | `--install-codex` | Auto-install OpenAI Codex CLI if missing |
+| `--install-grok` | Auto-install official Grok CLI (`xai-org/grok-build`) if missing (optional installers also include `--install-minimax`, `--install-dsh`, `--install-kimi`) |
 | `--setup-agy-mcp` | Explicitly confirm syncing `mcpServers.external_swarm` into shared `~/.gemini/config/mcp_config.json` for Antigravity CLI (`agy`) |
 | `--link` | Symlink/junction plugin and skills instead of copying |
 | `--skip-antigravity` | Skip Antigravity plugin files and `config.json` |
@@ -108,16 +111,17 @@ node scripts/setup.mjs --uninstall --yes
 | `--skip-minimax` | Skip auto-syncing `external_swarm` in `~/.minimax/mcp.json` |
 | `--skip-kimi` | Skip auto-syncing `external_swarm` in `~/.kimi-code/mcp.json` |
 | `--skip-dsh` | Skip auto-syncing `mcp-external-swarm` in `$DSH_HOME/cordis.patch.yml` |
+| `--skip-grok` | Skip auto-syncing `external_swarm` in `$GROK_HOME/config.toml` or `~/.grok/user-settings.json` |
 | `--json` | Emit structured JSON output |
 
 ### What `setup.mjs` Registers (via Shared `lib/host-mcp.mjs`)
 
 1. **Antigravity Plugin, Hooks & Sidecar**: Copies runtime files (including `hooks.json`, `hooks/swarm-hook.mjs`, and `rules/AGENTS.md`) to `~/.gemini/config/plugins/external-swarm` (or `%USERPROFILE%\.gemini\config\plugins\external-swarm` on Windows) and merges `plugins["external-swarm"]` + `sidecars["external-swarm/board"]` into `config.json` while preserving all existing settings.
 2. **Antigravity Skills**: Installs `external-swarm` and `delegate-claude-codex` into `~/.gemini/config/skills/`.
-3. **Claude Code & Codex MCP Bridges**: Merges `mcpServers.external_swarm` into `~/.claude.json` and updates `[mcp_servers.external_swarm]` in `~/.codex/config.toml` while preserving comments and sibling tables.
-4. **Installed `minimax` / `kimi` / `dsh` Auto-Sync**: Automatically detects already-installed MiniMax Code (`~/.minimax/mcp.json`), Kimi Code (`~/.kimi-code/mcp.json`, with `"deferred": false`), and DeepSeek Harness (`$DSH_HOME/cordis.patch.yml`, `id: mcp-external-swarm`) and idempotently registers `external_swarm` — never creating empty directories for tools that are not installed.
+3. **Claude Code & Codex MCP Bridges**: Merges `mcpServers.external_swarm` into `~/.claude.json` and updates `[mcp_servers.external_swarm]` in `~/.codex/config.toml` (with `tool_timeout_sec = 86400`, preserving existing values `>= 600`, comments, and sibling tables).
+4. **Installed `minimax` / `kimi` / `dsh` / `grok` Auto-Sync**: Automatically detects already-installed MiniMax Code (`~/.minimax/mcp.json`), Kimi Code (`~/.kimi-code/mcp.json`, with `"deferred": false`), DeepSeek Harness (`$DSH_HOME/cordis.patch.yml`, `id: mcp-external-swarm`), and **Grok CLI** (writing `[mcp_servers.external_swarm]` with `tool_timeout_sec = 86400` and `startup_timeout_sec = 30` to `$GROK_HOME/config.toml` for official `grok-build`, or performing a span-preserving JSON update with `label: "External Swarm"` to `~/.grok/user-settings.json` for community `grok-cli`, preserving >53-bit integers) and idempotently registers `external_swarm` — never creating empty directories for tools that are not installed.
 5. **Explicit `agy` Shared MCP Confirmation**: Only writes `~/.gemini/config/mcp_config.json` when `--setup-agy-mcp` is passed (or when confirmed via the **Sync MCP** button in the UI Providers modal).
-6. **Host Config Safety**: Every write in `lib/host-mcp.mjs` enforces a 2 MB size cap, rejects symlinks, refuses to overwrite malformed JSON/TOML/YAML configs, writes a `.bak` backup before first modification, and replaces atomically.
+6. **Host Config Safety**: Every write in `lib/host-mcp.mjs` enforces a 2 MB size cap, rejects symlinks, refuses to overwrite malformed or duplicate-ID JSON/TOML/YAML configs, writes a `.bak` backup before first modification, and replaces atomically. `--uninstall` cleans both Grok MCP config files if present.
 
 ---
 
@@ -126,13 +130,14 @@ node scripts/setup.mjs --uninstall --yes
 ### 1. CLI Delegation (`scripts/delegate.mjs`)
 
 ```bash
-# Read-only reviews across any of the 6 CLIs (canonical IDs or aliases)
+# Read-only reviews across any of the 7 CLIs (canonical IDs or aliases)
 node scripts/delegate.mjs codex   --cwd "<repo>" --mode readonly --effort high --fast --title "Codex review" --json -- "Review lib/store.mjs for edge cases."
 node scripts/delegate.mjs claude  --cwd "<repo>" --mode readonly --title "Claude review" --json -- "Inspect module boundaries."
 node scripts/delegate.mjs kimi    --cwd "<repo>" --mode readonly --title "Kimi audit" --json -- "Audit error handling and boundary checks."
 node scripts/delegate.mjs dsh     --cwd "<repo>" --mode readonly --title "DSH analysis" --json -- "Check locking invariants."
 node scripts/delegate.mjs agy     --cwd "<repo>" --mode readonly --title "AGY plan review" --json -- "Draft a migration checklist."
 node scripts/delegate.mjs minimax --cwd "<repo>" --mode readonly --title "MiniMax check" --json -- "Review docs clarity (read-only)."
+node scripts/delegate.mjs grok    --cwd "<repo>" --mode readonly --title "Grok review" --json -- "Inspect edge cases and error handling."
 
 # Scoped write task & parallel Git worktree isolation (ext-swarm/<runId>)
 node scripts/delegate.mjs claude --cwd "<repo>" --mode write --worktree --title "Isolated refactor" --json -- "Refactor module A and run unit tests."
@@ -172,12 +177,12 @@ Large prompts can be piped via stdin using `--prompt -`. Pass `--no-fast` to exp
 External Swarm lets you enable/disable individual CLIs, configure per-provider default invocation profiles (custom default model, default reasoning effort, and Codex-only default Fast mode), verify CLI readiness/connectivity, and configure custom installation paths via UI, CLI, or environment variable:
 
 ```bash
-# Inspect all 6 providers (availability, enabled state/source, default model/source/effort/tier, discovered models, Harness MCP status)
+# Inspect all 7 providers (availability, enabled state/source, cached Grok flavor, default model/source/effort/tier, discovered models, Harness MCP status)
 node scripts/delegate.mjs --agents --json
 
 # Run provider health doctor (defaults to all enabled providers; pass [agent] and/or --live for isolated connectivity probe)
 node scripts/delegate.mjs --doctor --json
-node scripts/delegate.mjs --doctor kimi --live --json
+node scripts/delegate.mjs --doctor grok --live --json
 
 # Enable / disable providers persistently (at least 1 provider must stay enabled)
 node scripts/delegate.mjs --disable-agent minimax --json
@@ -217,8 +222,8 @@ node scripts/delegate.mjs --set-agent-fast codex=off --json
 External Swarm bridges relevant workspace instructions, project memory, exact-session transcript excerpts, and related swarm run summaries across harnesses so external CLIs start with shared context without leaking secrets or host orchestration rules:
 
 - **Default On & 4 Configurable Sources**: Enabled by default (`hostContextEnabled: true`, `hostContextSource: "default" | "persisted" | "env"`). Toggle globally or per source in **`#providers-modal`**, via CLI (`node scripts/delegate.mjs --host-context on|off`), or via `EXTERNAL_SWARM_HOST_CONTEXT=0|1` (locks UI switch as `"Overridden by env"`). Opt out per run via `--no-host-context` (CLI), `includeHostContext: false` (Sidecar API / MCP), or the Spawn Modal checkbox.
-  1. `workspaceInstructions` (inline ≤ 2.5 KB): Walks from `cwd` up to Git root (or `cwd` only outside Git; never walks above `$HOME`), skips symlinks/junctions and non-allowlisted files (never reads `.env`), collects allowlisted instruction files (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `MEMORY.md`, up to 4 `.agents/rules/*.md`), lists all paths, and prioritizes inlining files the target CLI does not natively load.
-  2. `hostMemory` (inline ≤ 1.5 KB): Lists global rule files (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.md`, `~/.kimi-code/AGENTS.md`) as **paths only — never inlines global orchestrator rule bodies**; inlines compact project/session memory excerpts (Antigravity brain `*.md` artifacts for the active conversation, Claude project `MEMORY.md`, Codex `memories/MEMORY.md` & `memory_summary.md`, MiniMax `memories/*.md`).
+  1. `workspaceInstructions` (inline ≤ 2.5 KB): Walks from `cwd` up to Git root (or `cwd` only outside Git; never walks above `$HOME`), skips symlinks/junctions and non-allowlisted files (never reads `.env`), collects allowlisted instruction files (`AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `GROK.md`, `MEMORY.md`, up to 4 `.agents/rules/*.md`), lists all paths, and prioritizes inlining files the target CLI does not natively load.
+  2. `hostMemory` (inline ≤ 1.5 KB): Lists global rule files (`~/.gemini/GEMINI.md`, `~/.claude/CLAUDE.md`, `$CODEX_HOME/AGENTS.md`, `~/.kimi-code/AGENTS.md`, `$GROK_HOME/AGENTS.md`, `$GROK_HOME/GROK.md`) as **paths only — never inlines global orchestrator rule bodies** (and isolates private session directories including `$GROK_HOME/sessions`); inlines compact project/session memory excerpts (Antigravity brain `*.md` artifacts for the active conversation, Claude project `MEMORY.md`, Codex `memories/MEMORY.md` & `memory_summary.md`, MiniMax `memories/*.md`).
   3. `sessionHistory` (inline ≤ 2.0 KB, **root runs `depth === 0` only**): Reads recent 6 turns only when an **exact session/conversation ID** is present (`ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_SESSION_ID`, or `CODEX_THREAD_ID`, filtering out Codex synthetic `AGENTS.md` user turns) — never guesses sessions by directory mtime.
   4. `siblingRuns` (inline ≤ 0.5 KB): Skipped when `conversationId` is empty; includes ancestor chain and up to 5 finished same-conversation sibling runs (`runId`, `agent`, `status`, `title`, `changedFiles`) — **never inlines sibling `finalOutput`**.
 - **Prompt Framing, Secret Redaction & Depth Isolation**:
@@ -227,22 +232,22 @@ External Swarm bridges relevant workspace instructions, project memory, exact-se
   - Wraps inline excerpts in `<host_context trust="reference-only">...</host_context>` (escaping `<`/`>` inside content) before the user prompt, instructing the subagent not to override the task and to ignore subagent-spawning or settings-modification directives inside the block.
   - **Nested delegation boundary (`depth > 0`)**: Caps inline context at ≤ 1.5 KB (vs. ≤ 6.5 KB for root runs) and carries only non-native workspace rules plus the direct parent run title — **`hostMemory` and `sessionHistory` are never propagated to nested subagents**.
   - **MCP one-way tightening**: `external_swarm_spawn.includeHostContext` only permits `false` to opt out; passing `true` cannot override a globally disabled `hostContextEnabled: false`.
-  - **Automatic skip & delivery hygiene**: Skipped on `--resume`/follow-ups, bare `review` mode without prompt, `--doctor --live`, or when 0 items are collected. `runMeta.prompt` is never modified; the full redacted digest (≤ 24 KB) is written atomically (`0o600`) to `<runDir>/host-context.md` and served read-only at `GET /api/runs/:runId/host-context` (token-authenticated; supports `?format=raw`). When host context is injected, `agy` and `kimi` deliver prompts via stdin/private temp file rather than `argv`, and `minimax` review stays on the guarded user channel.
+  - **Automatic skip & delivery hygiene**: Skipped on `--resume`/follow-ups, bare `review` mode without prompt, `--doctor --live`, or when 0 items are collected. `runMeta.prompt` is never modified; the full redacted digest (≤ 24 KB) is written atomically (`0o600`) to `<runDir>/host-context.md` and served read-only at `GET /api/runs/:runId/host-context` (token-authenticated; supports `?format=raw`). When host context is injected, `agy`, `kimi`, and `grok` (both flavors) deliver prompts via stdin or a private ephemeral `0o600` temp file (deleted on exit; never in `argv` or persisted `<runDir>/prompt.*`), and `minimax` review stays on the guarded user channel.
 
 ### 4. Cross-Harness Mutual Calls (Stdio MCP Bridge)
 
-`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing **10 tools** across all 6 harnesses:
+`lib/mcp-server.mjs` implements a dependency-free newline-delimited JSON-RPC 2.0 stdio MCP server exposing **10 tools** across all 7 harnesses:
 
-- `external_swarm_spawn` — Spawn a child run on any enabled provider (`claude`, `codex`, `agy`, `minimax`, `dsh`, `kimi`, or aliases; supports `wait`, `worktree: true`, `noTimeout: true`, `serviceTier: "default"` to explicitly disable Codex default Fast mode, and `includeHostContext: false` for one-way opt-out). Returns `defaultsApplied`, `hostContext`, `worktree`, and `changedFiles` on completion.
-- `external_swarm_followup` — Resume an existing run's `sessionId` with a follow-up prompt (auto-reuses an uncleaned managed worktree; inherits `"default"` service tier when Fast was explicitly disabled; checks matching `cwd` and `mode` for `dsh`).
+- `external_swarm_spawn` — Spawn a child run on any enabled provider (`claude`, `codex`, `agy`, `minimax`, `dsh`, `kimi`, `grok`, or aliases; supports `wait`, `worktree: true`, `noTimeout: true`, `serviceTier: "default"` to explicitly disable Codex default Fast mode, and `includeHostContext: false` for one-way opt-out). Returns `defaultsApplied`, `hostContext`, `worktree`, and `changedFiles` on completion.
+- `external_swarm_followup` — Resume an existing run's `sessionId` with a follow-up prompt (auto-reuses an uncleaned managed worktree; inherits `"default"` service tier when Fast was explicitly disabled; inherits `noTimeout: true` only when `timeoutSource === "explicit-disabled"` so default-timeout runs follow current global `Auto-stop` settings; checks matching `cwd` and `mode` for `dsh`).
 - `external_swarm_steer` — Inject a live mid-run steering or interjection message into an active `claude` (`stream-json`) or `codex` (`app-server` `turn/steer` / `turn/interrupt`) run without restarting it (`mode: "steer" | "interrupt"`). Reports `deliveryMode: "live" | "inbox" | "unreachable"` (with an honest `warning` when neither a live steer channel nor a connected Harness MCP inbox is attached).
 - `external_swarm_wait` — Event-driven wait (`fs.watch` + low-frequency fallback) for one or more async `runIds` (`mode: "any" | "all"`, `timeoutSec`).
 - `external_swarm_note` — Post a structured progress note (`level: "info" | "warn" | "milestone"`) onto the current or target run's live timeline.
 - `external_swarm_ask` — Ask the user or parent agent a question (`prompt`, optional `choices[]`), mark the run `Needs Input` in the side pane, and optionally wait (`wait !== false`) until answered.
-- `external_swarm_status` — Read run metadata (`needsInput`, `pendingQuestion`, `worktree`, `changedFiles`, `readonlyEnforcement`, `defaultsApplied`, `hostContext`) and recent timeline events.
+- `external_swarm_status` — Read run metadata (`needsInput`, `pendingQuestion`, `worktree`, `changedFiles`, `readonlyEnforcement`, `defaultsApplied`, `hostContext`, `timeoutSource`) and recent timeline events.
 - `external_swarm_list` — List runs and parent-child call trees (filterable by `rootRunId` or `status`).
 - `external_swarm_kill` — Kill an active run (and optionally all descendant runs via `cascade: true`).
-- `external_swarm_settings` — Read settings (including read-only `hostContextEnabled` and `hostContextSources`) alongside a real-time 6-provider `agents[]` availability matrix (`id`, `label`, `enabled`, `available`, `defaultModel`, `defaultModelSource`, `defaultEffort`, `defaultServiceTier`, `liveSteer`, `mcpRegistered`, `readonlyEnforcement`), or update `enabledAgents`, auto-timeout (`autoTimeoutEnabled`, `defaultTimeoutSec`), or disable timeout on a specific active run. **Rejects any attempt to modify or reset `agentOverrides`, `hostContextEnabled`, or `hostContextSources`.**
+- `external_swarm_settings` — Read settings (including read-only `hostContextEnabled`, `hostContextSources`, and `envLockedTimeoutSource`) alongside a real-time 7-provider `agents[]` availability matrix (`id`, `label`, `enabled`, `available`, `defaultModel`, `defaultModelSource`, `defaultEffort`, `defaultServiceTier`, `liveSteer`, `mcpRegistered`, `readonlyEnforcement`, plus read-only cached `flavor` for `grok`), or update `enabledAgents`, auto-timeout (`autoTimeoutEnabled`, `defaultTimeoutSec`), or disable timeout on a specific active run (`timeoutSource: "explicit-disabled"`). **Rejects any attempt to modify or reset `agentOverrides`, `hostContextEnabled`, or `hostContextSources`.**
 
 Lineage tracking combines inline/inherited environment variables (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, `EXTERNAL_SWARM_CALLER`, `AGY_DELEGATION_DEPTH`, `AGY_SWARM_CONSOLE_DIR`) with a **PPID ancestor-chain fallback** (inspecting up to 6 parent PIDs against currently running runs) so parent-child graphs and recursion limits (`AGY_MAX_DELEGATION_DEPTH`, default `4`) stay intact across every harness. Caller attribution preserves `antigravity` for the Antigravity App host session distinct from the `agy` CLI.
 
@@ -268,13 +273,26 @@ When running multiple write-mode subagents against the same Git repository:
 Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/board/)`:
 
 - **Pixel-Art Emblem, Brand Icons, Filter Strip & Provider Switchboard**:
-  - **Header Emblem & Clean Providers Button**: Displays the crisp `20×20` pixel-art Reimu Hakurei icon (`assets/logo.png`, served at `/logo.png` and `/favicon.ico` with `image-rendering: pixelated`) beside the ellipsis-safe board title; **`#btn-providers`** is a clean 24px icon button with no notification-style blue numeric badge (active counts are conveyed via `title` and `aria-label`, e.g. `AI Providers (6/6 active)`, keeping strict zero horizontal overflow at `320px`/`360px` width in both light and dark themes).
-  - Zero-dependency inline SVG sprite (`sidecars/board/icons.js`) renders distinct brand icons for Claude, Codex, Antigravity CLI (distinct from Antigravity App), MiniMax, DeepSeek, and Kimi across Overview, Tree, Graph SVG, Detail, and Spawn Modal.
-  - **Overview Provider Filter Strip (`#provider-strip`)**: 6 brand-icon + short-label pills across the top of Overview. Click any pill to **filter runs by AI provider** (coordinated across **Overview**, **Tree**, and **Graph**, with an inline filter summary bar and `Clear ×`, preventing accidental global disable; displays `Off` badges and run counts for disabled/historical providers), or click the gear icon to open **`#providers-modal`**.
-  - **Providers Modal (`#providers-modal`)**: Central activation & management console featuring global **`role="switch"`** toggles (with a **4-second Undo toast** `#swarm-toast`), per-row **Default Invocation summary capsules** (e.g., `gpt-6.2-sol · xhigh · ⚡Fast` or `CLI default`), `Installed` / `Not found` / `Experimental` / `Overridden by env` pills, expandable **Default Invocation** & path overrides (`defaultModel` with `(configured)`/`(suggested)` autocomplete, `defaultEffort`, Codex-only **Default Fast Mode** switch, plus `bin`, `homeDir`, `profile`), a **Host Context & Memory** section (master switch + 4 source checkboxes), **Check CLI** / **Live Test** diagnostics (`POST /api/providers/:id/test` with structured error diagnosis & copyable login commands), one-click install command copy, live **`Harness MCP: On / Off / Stale`** badges, per-provider **`Sync MCP`** (`POST /api/providers/:id/sync-mcp`) and **`Unsync MCP`** (`POST /api/providers/:id/unsync-mcp`, both requiring explicit confirmation on shared `agy` config), plus batch **`Sync All`** (`POST /api/providers/sync-all-mcp`).
-- **Overview / Tree / Graph / Raw**: Live cards (with one-click **Re-run** on finished runs), `This chat` / `All chats` scope, AI provider filter synchronized across Overview/Tree/Graph, `Running`/`Done`/`Stopped`/`Failed` filters, `Needs Input` badges, global **Auto-stop** toggle, expandable multi-level call trees across all 6 CLIs, interactive SVG replay graph, and Raw JSON inspection.
-- **Detail View**: Active-run streaming banner, **`Context` badge & digest preview** (fetches `GET /api/runs/:runId/host-context` on demand when host context was injected), inline **Needs Input** Q&A card, **Compact / Detailed** timeline toggle with **automatic coalescing of adjacent streaming `THINK` and `MSG` fragments**, Codex-style default-collapsed single-line rows for all `THINK` blocks, verbose/intermediate `MSG` chatter, and command/tool rows (preserving manual expand/collapse state across live SSE updates) while keeping **final conclusions (`result` / terminal reply) expanded by default**, a compact **`Expand all` / `Collapse all`** toolbar toggle, live UI hot-reload, worktree badge + **Clean Worktree**, collapsible **Changed Files**, **Export MD**, one-click **Re-run** on finished runs, dual-mode **Live Steer / Send Follow-up** composer (displays an honest unreachable banner and disables **Send Steer** when an active run has neither a live steer channel nor connected Harness MCP inbox; automatically disables **Send Follow-up** with tooltip when the run's provider is disabled), **∞ No Limit**, and **Kill / Kill Tree**.
-- **Data-Driven Spawn Modal & Smart Spawn Memory**: Dynamically renders enabled providers from `GET /api/capabilities` (`agents[]`), shows brand-icon quick tabs alongside `#spawn-agent`, auto-discovers local models for all 6 CLIs (`lib/models.mjs`), adapts provider-specific fields (Context Window, dynamic Speed Tier showing `Provider default (⚡Fast)` when Codex default Fast is enabled plus `Standard` (`default`) to force Fast off, Effort, Full Access, Browser/Official Plugins, Worktree Isolation, Include Host Context), displays `kimi`/`minimax` readonly notes, supports one-click **Re-run** prefill from completed runs, remembers your last root Spawn preferences (`agent`, `mode`, `cwd`, `model`, `effort`, `serviceTier`), and tracks `defaultsSig[agent]` to automatically invalidate stale cached model/effort/tier preferences whenever you update a provider's defaults (with a compact **Reset defaults** action).
+  - **Header Emblem, Clean Providers Button & High-Contrast `Clear`**: Displays the crisp `20×20` pixel-art Reimu Hakurei icon (`assets/logo.png`, served at `/logo.png` and `/favicon.ico` with `image-rendering: pixelated`) beside the ellipsis-safe board title; **`#btn-providers`** is a clean 24px icon button with no notification-style blue numeric badge (active counts are conveyed via `title` and `aria-label`, e.g. `AI Providers (7/7 active)`); top-bar **`Clear`** (`#btn-clear`) uses refined dark/light contrast with clear disabled-state legibility, keeping strict zero horizontal overflow at `320px`/`360px` width across all 7 provider pills in both light and dark themes.
+  - Zero-dependency inline SVG sprite (`sidecars/board/icons.js`) renders distinct brand icons for Claude, Codex, Antigravity CLI (distinct from Antigravity App), MiniMax, DeepSeek, Kimi, and **Grok** (Cyan star-orbit `#0e7490` / `#67e8f9`) across Overview, Tree, Graph SVG, Detail, and Spawn Modal.
+  - **Overview Provider Filter Strip (`#provider-strip`)**: 7 brand-icon + short-label pills across the top of Overview. Click any pill to **filter runs by AI provider** (coordinated across **Overview**, **Tree**, and **Graph**, with an inline filter summary bar and `Clear ×`, preventing accidental global disable; displays `Off` badges and run counts for disabled/historical providers), or click the gear icon to open **`#providers-modal`**.
+  - **Providers Modal (`#providers-modal`)**: Central activation & management console featuring global **`role="switch"`** toggles (with a **4-second Undo toast** `#swarm-toast`), per-row **Default Invocation summary capsules** (e.g., `gpt-6.2-sol · xhigh · ⚡Fast` or `CLI default`), `Installed` / `Not found` / `Experimental` / `Overridden by env` pills, lightweight read-only Grok flavor (`Flavor: grok-build` / `grok-cli`) and `GROK_HOME` hints, expandable **Default Invocation** & path overrides (`defaultModel` with `(configured)`/`(suggested)` autocomplete, `defaultEffort`, Codex-only **Default Fast Mode** switch, plus `bin`, `homeDir`, `profile`), a **Host Context & Memory** section (master switch + 4 source checkboxes), **Check CLI** / **Live Test** diagnostics (`POST /api/providers/:id/test` with structured error diagnosis & copyable login commands), one-click install command copy, live **`Harness MCP: On / Off / Stale`** badges, per-provider **`Sync MCP`** (`POST /api/providers/:id/sync-mcp`) and **`Unsync MCP`** (`POST /api/providers/:id/unsync-mcp`, both requiring explicit confirmation on shared `agy` config), plus batch **`Sync All`** (`POST /api/providers/sync-all-mcp`).
+- **Overview / Tree / Graph / Raw**: Live cards (with one-click **Re-run** on finished runs), `This chat` / `All chats` scope, AI provider filter synchronized across Overview/Tree/Graph, `Running`/`Done`/`Stopped`/`Failed` filters, `Needs Input` badges, race-free global **Auto-stop** toggle & duration selector (`30m` / `1h` / `2h` / `4h`) with accurate `envLockedTimeoutSource` tooltips and disabled switch styling, expandable multi-level call trees across all 7 CLIs, interactive SVG replay graph, and Raw JSON inspection.
+- **Detail View**: Active-run streaming banner, live effective timeout status for active default-timeout runs (`∞ Unlimited (global OFF)` or `<duration> (extended)`), **`Context` badge & digest preview** (fetches `GET /api/runs/:runId/host-context` on demand when host context was injected), inline **Needs Input** Q&A card, **Compact / Detailed** timeline toggle with **automatic coalescing of adjacent streaming `THINK` and `MSG` fragments**, `TIMEOUT` renewal/expiration events, Codex-style default-collapsed single-line rows for all `THINK` blocks, verbose/intermediate `MSG` chatter, and command/tool rows (preserving manual expand/collapse state across live SSE updates) while keeping **final conclusions (`result` / terminal reply) expanded by default**, a compact **`Expand all` / `Collapse all`** toolbar toggle, live UI hot-reload, worktree badge + **Clean Worktree**, collapsible **Changed Files**, **Export MD**, one-click **Re-run** on finished runs (prefilling explicit timeout settings), dual-mode **Live Steer / Send Follow-up** composer (displays an honest unreachable banner and disables **Send Steer** when an active run has neither a live steer channel nor connected Harness MCP inbox; automatically disables **Send Follow-up** with tooltip when the run's provider is disabled), **∞ No Limit**, and **Kill / Kill Tree**.
+- **Data-Driven Spawn Modal & Smart Spawn Memory**: Dynamically renders enabled providers from `GET /api/capabilities` (`agents[]`), shows brand-icon quick tabs alongside `#spawn-agent`, auto-discovers local models for all 7 CLIs (`lib/models.mjs`), adapts provider-specific fields (Context Window, dynamic Speed Tier showing `Provider default (⚡Fast)` when Codex default Fast is enabled plus `Standard` (`default`) to force Fast off, Effort, Full Access, Browser/Official Plugins, Worktree Isolation, Include Host Context), displays `kimi`/`minimax`/`grok` readonly notes, supports one-click **Re-run** prefill (including explicit timeout choices `explicit` / `explicit-disabled`), remembers your last root Spawn preferences (`agent`, `mode`, `cwd`, `model`, `effort`, `serviceTier`), and tracks `defaultsSig[agent]` to automatically invalidate stale cached model/effort/tier preferences whenever you update a provider's defaults (with a compact **Reset defaults** action).
+
+### 8. `Auto-stop` Full-Chain Controls & Dynamic Renewal
+
+External Swarm applies the global **Auto-stop** switch and duration selector (`30m` / `1h` / `2h` / `4h`, default `1h` / `3600s`) uniformly across all 7 CLIs without race conditions or surprise terminations:
+
+- **Dynamic Mid-Run Extension & Non-Retroactive Safety**: When an active run launched with the global default timeout (`timeoutSource: "default"`) reaches its scheduled deadline, the runner re-reads `meta.json` and `settings.json`:
+  - If global `Auto-stop` was turned **OFF** (or **∞ No Limit** / `--disable-timeout` was applied), the run continues indefinitely and appends a `system/TIMEOUT` timeline event (`Auto-stop disabled globally; continuing without timeout`).
+  - If the global duration was **extended** (for example, `1h` → `2h` while running), the timer automatically reschedules for the remaining time, updates `meta.timeoutSec`, and appends a `system/TIMEOUT` timeline event (`Auto-stop extended to <N>s`).
+  - Shortening the global duration (e.g., `2h` → `30m`) or toggling `Auto-stop` from `OFF -> ON` **never retroactively kills** already-running tasks.
+  - When a run genuinely reaches its effective timeout, it emits an `error/TIMEOUT` timeline event (`Auto-stop timeout reached after <N>s`) and terminates the child process tree (using explicit `SystemRoot\System32\taskkill.exe` with `SIGKILL` fallback on Windows).
+- **`timeoutSource` Semantics & Follow-Up Inheritance**: Every run persists `timeoutSource` in `meta.json` (`"default"` | `"explicit"` | `"explicit-disabled"`, with historical v2.4 runs normalized as `null`). Per-run `--no-timeout` and active-run `--disable-timeout` / **∞ No Limit** persist `"explicit-disabled"`. Subsequent follow-ups inherit `noTimeout: true` **only** when `timeoutSource === "explicit-disabled"` — runs started under a previously disabled global setting (`"default"`) automatically pick up the current global `Auto-stop` state once it is re-enabled.
+- **Long MCP Tool Timeouts**: Codex (`~/.codex/config.toml`) and official Grok (`$GROK_HOME/config.toml`) `[mcp_servers.external_swarm]` registrations default to `tool_timeout_sec = 86400` (preserving existing user values `>= 600`; `grok-build` also sets `startup_timeout_sec = 30`), and Codex per-run MCP injection uses `86400` for default-timeout runs (`timeoutSec + 60` when an explicit per-run timeout is specified).
+- **Environment Locking & Race-Free UI**: Both `EXTERNAL_SWARM_AUTO_TIMEOUT` and `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` (which now accepts `"0"` and `"no"` alongside `"off"`/`"infinite"`/`"unlimited"`) report the exact locking variable in `envLockedTimeoutSource`. The side-pane header sequences optimistic timeout patches (`settingsClientSeq` / `latestTimeoutSeq`) so toggling `Auto-stop` or switching to `2h` never snaps back during background polling.
 
 ---
 
@@ -290,17 +308,18 @@ Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/b
 | MiniMax config / MCP | `%USERPROFILE%\.minimax\config.yaml`<br>`%USERPROFILE%\.minimax\mcp.json` | `~/.minimax/config.yaml`<br>`~/.minimax/mcp.json` | `~/.minimax/config.yaml`<br>`~/.minimax/mcp.json` |
 | DeepSeek Harness (`dsh`) config & MCP | `%USERPROFILE%\.dsh\cordis.patch.yml` *(or `<DSH_HOME>`)* | `~/.dsh/cordis.patch.yml` *(or `$DSH_HOME`)* | `~/.dsh/cordis.patch.yml` *(or `$DSH_HOME`)* |
 | Kimi Code config / MCP | `%USERPROFILE%\.kimi-code\config.toml`<br>`%USERPROFILE%\.kimi-code\mcp.json` | `~/.kimi-code/config.toml`<br>`~/.kimi-code/mcp.json` | `~/.kimi-code/config.toml`<br>`~/.kimi-code/mcp.json` |
+| Grok CLI config & MCP | `%USERPROFILE%\.grok\config.toml` *(or `<GROK_HOME>`)*<br>`%USERPROFILE%\.grok\user-settings.json` *(community `grok-cli`)* | `~/.grok/config.toml` *(or `$GROK_HOME`)*<br>`~/.grok/user-settings.json` *(community `grok-cli`)* | `~/.grok/config.toml` *(or `$GROK_HOME`)*<br>`~/.grok/user-settings.json` *(community `grok-cli`)* |
 
-**POSIX Permission Hardening**: On macOS and Linux, `lib/store.mjs` creates run-store directories with mode `0o700` and writes JSON metadata and JSONL event logs with mode `0o600`, rejecting unsafe symlink targets inside `runsDir`/`swarmRoot` while preserving standard OS symlinks (`/var -> /private/var`, `/tmp -> /private/tmp`). Temporary per-run files (`dsh` overlay YAML and `kimi` readonly `--agent-file`) are written with `0o600` in `os.tmpdir()` and unlinked on exit.
+**POSIX Permission Hardening**: On macOS and Linux, `lib/store.mjs` creates run-store directories with mode `0o700` and writes JSON metadata and JSONL event logs with mode `0o600`, rejecting unsafe symlink targets inside `runsDir`/`swarmRoot` while preserving standard OS symlinks (`/var -> /private/var`, `/tmp -> /private/tmp`). Temporary per-run files (`dsh` overlay YAML, `kimi` readonly `--agent-file`, and host-context-injected `grok` prompt files) are written with `0o600` in `os.tmpdir()` and unlinked on exit.
 
 ### Environment Overrides
 
-- **Store & Hosts**: `AGY_SWARM_CONSOLE_DIR`, `ANTIGRAVITY_CONFIG_DIR`, `CLAUDE_CONFIG_PATH`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `MINIMAX_DATA_DIR`, `DSH_HOME`, `DSH_BASE`, `KIMI_CODE_HOME`
-- **Provider Binaries**: `CLAUDE_BIN`, `CODEX_BIN`, `AGY_BIN`, `MINIMAX_BIN`, `MCODE_BIN`, `DSH_BIN`, `KIMI_BIN`
-- **Provider Activation**: `EXTERNAL_SWARM_ENABLED_AGENTS` — Comma-separated allowlist (e.g., `claude,codex,kimi`) overriding persisted `enabledAgents` (`enabledSource: "env"`)
+- **Store & Hosts**: `AGY_SWARM_CONSOLE_DIR`, `ANTIGRAVITY_CONFIG_DIR`, `CLAUDE_CONFIG_PATH`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `MINIMAX_DATA_DIR`, `DSH_HOME`, `DSH_BASE`, `KIMI_CODE_HOME`, `GROK_HOME`
+- **Provider Binaries & Flavor**: `CLAUDE_BIN`, `CODEX_BIN`, `AGY_BIN`, `MINIMAX_BIN`, `MCODE_BIN`, `DSH_BIN`, `KIMI_BIN`, `GROK_BIN`, `EXTERNAL_SWARM_GROK_FLAVOR` (`grok-build` | `grok-cli`, overrides flavor detection without mutating the cache)
+- **Provider Activation**: `EXTERNAL_SWARM_ENABLED_AGENTS` — Comma-separated allowlist (e.g., `claude,codex,kimi,grok`) overriding persisted `enabledAgents` (`enabledSource: "env"`)
 - **Timeouts & Defaults**:
-  - `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Default subprocess timeout in seconds (default `3600`, or `"off"` / `"infinite"` to disable)
-  - `EXTERNAL_SWARM_AUTO_TIMEOUT` — Force auto-timeout on/off (`on`/`true`/`1` or `off`/`false`/`0`)
+  - `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` — Default subprocess timeout in seconds (default `3600`, or `"0"` / `"no"` / `"off"` / `"false"` / `"none"` / `"disabled"` / `"infinite"` / `"unlimited"` to disable; surfaces in `envLockedTimeoutSource`)
+  - `EXTERNAL_SWARM_AUTO_TIMEOUT` — Force auto-timeout on/off (`on`/`true`/`1` or `off`/`false`/`0`; takes precedence over `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` in `envLockedTimeoutSource`)
   - `EXTERNAL_SWARM_CLAUDE_CONTEXT_WINDOW` — Default Claude context window (default `"1m"`, or `"default"` / `"200k"`)
   - `EXTERNAL_SWARM_CODEX_CONTEXT_WINDOW` — Default Codex context window tokens (default `666000`)
   - `EXTERNAL_SWARM_CODEX_AUTOCOMPACT` — Default Codex auto-compact token limit (default `580000`)
@@ -330,7 +349,7 @@ Open the board from Antigravity via `[External Swarm](sidecar://external-swarm/b
 
 ```text
 external-swarm/
-├── plugin.json                  # Antigravity plugin manifest (v2.4.0, logo: assets/logo.png)
+├── plugin.json                  # Antigravity plugin manifest (v2.5.0, logo: assets/logo.png)
 ├── hooks.json                   # Antigravity PreInvocation & Stop hook registration
 ├── package.json                 # Root ESM manifest & scripts (0 npm dependencies, MIT)
 ├── LICENSE                      # MIT License
@@ -340,32 +359,32 @@ external-swarm/
 ├── hooks/
 │   └── swarm-hook.mjs           # Fail-open, prompt-injection-safe lifecycle hook runner
 ├── rules/
-│   └── AGENTS.md                # Always-on AI guide for all 6 CLIs, setup, defaults & context bridge
+│   └── AGENTS.md                # Always-on AI guide for all 7 CLIs, setup, defaults, Auto-stop & context bridge
 ├── lib/
-│   ├── providers.mjs            # Single source of truth for 6 AI CLI descriptors, aliases & SwarmError
-│   ├── host-mcp.mjs             # Shared idempotent host MCP detector/syncer (JSON/TOML/YAML, .bak, atomic)
-│   ├── paths.mjs                # Cross-platform store/config paths & 6-CLI binary discovery
-│   ├── store.mjs                # Atomic store, sparse enabledAgents, 6-field agentOverrides, hostContext settings, wait/Q&A, export
+│   ├── providers.mjs            # Single source of truth for 7 AI CLI descriptors, aliases & SwarmError
+│   ├── host-mcp.mjs             # Shared idempotent host MCP detector/syncer (JSON/TOML/YAML, Grok dual-flavor probe, .bak, atomic)
+│   ├── paths.mjs                # Cross-platform store/config paths & 7-CLI binary discovery
+│   ├── store.mjs                # Atomic store, sparse enabledAgents, 6-field agentOverrides, timeoutSource, hostContext settings, wait/Q&A, export
 │   ├── context-bridge.mjs       # Pure-function cross-harness host context, memory & transcript bridge with secret redaction
 │   ├── worktree.mjs             # Managed Git worktree create/inspect/cleanup
-│   ├── models.mjs               # Zero-spawn local model discovery across all 6 CLIs
-│   ├── parsers.mjs              # Protocol-table streaming JSONL parsers (all 6 CLIs)
-│   ├── runner.mjs               # Unified 6-CLI invocation builder, default profile resolution, host context injection, MCP, steer, auto-archive
+│   ├── models.mjs               # Zero-spawn local model discovery across all 7 CLIs
+│   ├── parsers.mjs              # Protocol-table streaming JSONL parsers (all 7 CLIs, incl. grok-jsonl)
+│   ├── runner.mjs               # Unified 7-CLI invocation builder, Grok dual-flavor & dynamic Auto-stop renewal, default profiles, host context, MCP, steer, auto-archive
 │   └── mcp-server.mjs           # Dependency-free stdio MCP server (10 external_swarm_* tools + PPID fallback)
 ├── scripts/
-│   ├── delegate.mjs             # CLI entrypoint (6-CLI spawn/resume, --doctor, default profiles, host context, steer, wait, answer, kill)
+│   ├── delegate.mjs             # CLI entrypoint (7-CLI spawn/resume, --doctor, default profiles, host context, steer, wait, answer, kill)
 │   └── setup.mjs                # Cross-platform installer, multi-host MCP sync & verifier
 ├── sidecars/board/
 │   ├── sidecar.json             # Sidecar manifest (restart_policy: always)
 │   ├── main.mjs                 # HTTP/SSE API server (capabilities, settings, /logo.png, /api/runs/:id/host-context, provider test/sync MCP)
-│   ├── icons.js                 # Zero-dependency SVG brand icon sprite & caller badges
+│   ├── icons.js                 # Zero-dependency SVG brand icon sprite (7 CLIs + Antigravity App) & caller badges
 │   ├── index.html               # Multi-tab board, pixel-art emblem, #provider-strip, #providers-modal & Spawn modal
-│   ├── styles.css               # Dual-theme stylesheet with 320px/360px narrow-pane zero-overflow layout
+│   ├── styles.css               # Dual-theme stylesheet with 320px/360px 7-pill zero-overflow layout & high-contrast Clear button
 │   ├── graph.js                 # SVG call graph & replay renderer with brand icons
-│   └── app.js                   # Client state, AI filter strip, default profiles, host context UI, coalesced/collapsed THINK/MSG timeline, Q&A
+│   └── app.js                   # Client state, AI filter strip, race-free Auto-stop controls, default profiles, host context UI, coalesced/collapsed THINK/MSG timeline, Q&A
 └── skills/
     ├── external-swarm/          # Consolidated plugin skill
-    └── delegate-claude-codex/   # Portable 6-CLI delegation skill & thin wrapper
+    └── delegate-claude-codex/   # Portable 7-CLI delegation skill & thin wrapper
 ```
 
 ---
@@ -373,7 +392,7 @@ external-swarm/
 ## Testing
 
 ```bash
-# Run unit + core integration tests (including 6-provider and context-bridge unit suites)
+# Run unit + core integration tests (including 7-provider and context-bridge unit suites)
 npm test
 
 # Run unit tests only
@@ -386,14 +405,16 @@ npm run test:integration
 node tests/e2e/run.mjs --tier 2
 ```
 
-All setup, worktree, hook, provider, context-bridge, and integration tests execute strictly against isolated temporary directories (`mkdtempSync`, with host context env sandboxed) and mock CLI stubs — they never touch your real `~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/config/config.json`, `~/.minimax/mcp.json`, `~/.kimi-code/mcp.json`, `$DSH_HOME/cordis.patch.yml`, or live run store.
+All setup, worktree, hook, provider, context-bridge, and integration tests execute strictly against isolated temporary directories (`mkdtempSync`, with host context env sandboxed) and mock CLI stubs — they never touch your real `~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/config/config.json`, `~/.minimax/mcp.json`, `~/.kimi-code/mcp.json`, `$DSH_HOME/cordis.patch.yml`, `$GROK_HOME/config.toml`, `~/.grok/user-settings.json`, or live run store.
 
 ---
 
 ## Troubleshooting
 
-- **`BIN_NOT_FOUND` (executable not found)**: Run `node scripts/delegate.mjs --agents --json`, `node scripts/delegate.mjs --doctor --json`, or `node scripts/setup.mjs --verify` to inspect detected binary paths and diagnostics. Ensure the CLI is on `PATH`, set its `*_BIN` env var (e.g., `DSH_BIN` + `DSH_HOME`), or configure a custom path and test it with **Check CLI** / **Live Test** inside `#providers-modal` (or `delegate.mjs --set-agent-bin <id>=<path>`).
+- **`BIN_NOT_FOUND` (executable not found)**: Run `node scripts/delegate.mjs --agents --json`, `node scripts/delegate.mjs --doctor --json`, or `node scripts/setup.mjs --verify` to inspect detected binary paths and diagnostics. Ensure the CLI is on `PATH`, set its `*_BIN` env var (e.g., `DSH_BIN` + `DSH_HOME`, or `GROK_BIN` + `GROK_HOME`), or configure a custom path and test it with **Check CLI** / **Live Test** inside `#providers-modal` (or `delegate.mjs --set-agent-bin <id>=<path>`).
 - **`AGENT_DISABLED` (HTTP `409`)**: The provider is disabled in settings or excluded by `EXTERNAL_SWARM_ENABLED_AGENTS`. Re-enable it via `#providers-modal` (`role="switch"`), `node scripts/delegate.mjs --enable-agent <id>`, or update `EXTERNAL_SWARM_ENABLED_AGENTS`.
+- **Grok CLI authentication or flavor mismatch**: Official `grok-build` device-code prompts (`accounts.x.ai/oauth2/device`) fail fast in `<1s` with `category: "auth"` — run `grok login` once in a terminal (or configure `XAI_API_KEY`). If auto-detection misidentifies a custom wrapper binary, pin the flavor with `EXTERNAL_SWARM_GROK_FLAVOR=grok-build` or `EXTERNAL_SWARM_GROK_FLAVOR=grok-cli`.
+- **`Auto-stop` toggle or dropdown is locked**: Check whether `EXTERNAL_SWARM_AUTO_TIMEOUT` or `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` is set in your environment (`envLockedTimeoutSource` in `--config --json` / UI tooltip shows the exact variable).
 - **`agy` Harness MCP Sync / Unsync prompts for confirmation**: `~/.gemini/config/mcp_config.json` is shared with the Antigravity App, so External Swarm requires explicit confirmation via `node scripts/setup.mjs --yes --setup-agy-mcp` or clicking **Sync MCP** / **Unsync MCP** and confirming inside `#providers-modal`.
 - **Live Steer shows unreachable warning**: Active runs without a native live steer channel (`claude` `stream-json` or `codex` `app-server`) or an attached Harness MCP inbox cannot receive mid-run steers (`deliveryMode: "unreachable"`). Wait for completion to send a **Follow-up**, or sync **Harness MCP** inside `#providers-modal` for future runs.
 - **Sidecar shows stale UI after plugin update**: Restart the `external-swarm/board` sidecar from Antigravity or terminate its Node process so `restart_policy: "always"` relaunches with the updated bundle.

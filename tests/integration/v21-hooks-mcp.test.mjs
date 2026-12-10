@@ -235,8 +235,9 @@ test("MCP settings reads and updates the provider matrix and steer reports reach
       for (const row of payload.agents) {
         assert.deepEqual(Object.keys(row).sort(), [
           "available", "defaultEffort", "defaultModel", "defaultModelSource", "defaultServiceTier",
-          "enabled", "id", "label", "liveSteer", "mcpRegistered", "readonlyEnforcement",
+          "enabled", ...(row.id === "grok" ? ["flavor"] : []), "id", "label", "liveSteer", "mcpRegistered", "readonlyEnforcement",
         ]);
+        if (row.id === "grok") assert.equal(row.flavor, null);
         assert.equal(row.enabled, payload.settings.enabledAgents[row.id]);
         assert.equal(row.defaultModelSource, row.defaultModel ? "cli" : null);
         assert.equal(row.defaultEffort, null);
