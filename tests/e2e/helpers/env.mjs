@@ -62,9 +62,11 @@ export function isolateHostContextEnv(baseEnv) {
     "GROK_API_KEY", "XAI_API_KEY", "EXTERNAL_SWARM_GROK_FLAVOR",
   ]);
   for (const key of Object.keys(env)) {
-    if (hostKeys.has(key.toUpperCase())) delete env[key];
+    if (hostKeys.has(key.toUpperCase()) || /^EXTERNAL_SWARM_UPDATE_/i.test(key)) delete env[key];
   }
   env.EXTERNAL_SWARM_HOST_CONTEXT = "0";
+  env.EXTERNAL_SWARM_UPDATE_CHECK = "0";
+  env.EXTERNAL_SWARM_UPDATE_NO_RESTART = "1";
   return env;
 }
 

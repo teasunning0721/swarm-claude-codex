@@ -1,20 +1,29 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   askRunQuestion,
   createRun,
   readRun,
   updateRun,
 } from "../../lib/store.mjs";
+import { RUNTIME_DIRS, RUNTIME_FILES } from "../../lib/updater.mjs";
 import { createManagedWorktree } from "../../lib/worktree.mjs";
 import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
-import { waitForCondition } from "../e2e/helpers/cli.mjs";
-import { createCliStub, createIsolatedConfigEnv, createNodeCliShim } from "../e2e/helpers/env.mjs";
-import { startSidecar } from "../e2e/helpers/sidecar.mjs";
+import { killPidTree, waitForCondition } from "../e2e/helpers/cli.mjs";
+import {
+  REAL_LIVE_PORT,
+  createCliStub,
+  createIsolatedConfigEnv,
+  createNodeCliShim,
+} from "../e2e/helpers/env.mjs";
+import { FETCH_BAD_PORTS, startSidecar } from "../e2e/helpers/sidecar.mjs";
 
 function withCleanup(t, sandbox) {
   const closers = [];
@@ -147,7 +156,7 @@ test("v2.1 Sidecar API: capabilities models, spawn worktree validation, answer, 
   // 2. GET /api/capabilities includes discovered local models and uiVersion
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json?.version, "2.5.0", "capabilities.version must match unified v2.5.0 release");
+  assert.equal(cap.json?.version, "2.6.0", "capabilities.version must match unified v2.6.0 release");
   assert.deepEqual(cap.json?.serviceTiers, ["fast", "priority", "flex", "default"]);
   assert.equal(typeof cap.json?.uiVersion, "string", "capabilities.uiVersion must be a string");
   assert.ok(cap.json.uiVersion.length > 0, "capabilities.uiVersion must be non-empty");
@@ -2758,5 +2767,651 @@ test("v2.5 CDP UI: Grok SVG/Cyan/Flavor, Clear button dark/light contrast, Auto-
   assert.equal(lockOffInfo.labelCursor, "not-allowed");
   assert.ok(lockOffInfo.labelOpacity < 0.6, `Expected dimmed disabled switch opacity < 0.6, got ${lockOffInfo.labelOpacity}`);
   assert.equal(lockOffInfo.badgeVisible, true);
+  cdp.assertNoRuntimeErrors();
+});
+
+const V26_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+function copyIsolatedPluginForV26Test(sb, name = "plugin-copy") {
+  const dest = path.join(sb.root, name);
+  fs.mkdirSync(dest, { recursive: true });
+  for (const rel of [...RUNTIME_DIRS, ...RUNTIME_FILES]) {
+    fs.cpSync(path.join(V26_PLUGIN_ROOT, rel), path.join(dest, rel), { recursive: true });
+  }
+  return dest;
+}
+
+function buildV26UpgradeArchive(sb, pluginDir, nextVersion = "9.9.9") {
+  const source = path.join(sb.root, `release-${nextVersion.replace(/[^0-9A-Za-z.-]/g, "_")}`);
+  fs.cpSync(pluginDir, source, { recursive: true });
+  for (const rel of ["package.json", "plugin.json", "sidecars/board/package.json"]) {
+    const file = path.join(source, rel);
+    const body = JSON.parse(fs.readFileSync(file, "utf8"));
+    body.version = nextVersion;
+    fs.writeFileSync(file, JSON.stringify(body, null, 2), "utf8");
+  }
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      [
+        "-c", "user.name=Update Fixture",
+        "-c", "user.email=update@example.invalid",
+        "-c", "commit.gpgsign=false",
+        "-c", `core.hooksPath=${path.join(source, "empty-hooks")}`,
+        ...args,
+      ],
+      {
+        cwd: source,
+        shell: false,
+        windowsHide: true,
+        timeout: 15000,
+        maxBuffer: 20 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+  git("init");
+  git("add", "--all");
+  git("commit", "-qm", `Release ${nextVersion}`);
+  return {
+    sha: git("rev-parse", "HEAD").toString().trim(),
+    data: git("archive", "--format=tar.gz", "--prefix=runtime/", "HEAD"),
+  };
+}
+
+async function startLoopbackUpdateMockServer(onCleanup, { version = "9.9.9", archive = null } = {}) {
+  const requests = [];
+  let server = null;
+  let port = 0;
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const candidate = http.createServer((req, res) => {
+      requests.push(req.url || "");
+      const reqUrl = String(req.url || "");
+      if (reqUrl.startsWith("/raw/")) {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ version }));
+      } else if (reqUrl.startsWith("/info/refs?") && archive) {
+        const packet = `${archive.sha} refs/heads/main\0multi_ack\n`;
+        const pktLen = (Buffer.byteLength(packet) + 4).toString(16).padStart(4, "0");
+        res.writeHead(200, { "Content-Type": "application/x-git-upload-pack-advertisement" });
+        res.end(`${pktLen}${packet}0000`);
+      } else if (archive && reqUrl.includes("/tar.gz/") && reqUrl.endsWith(`/${archive.sha}`)) {
+        res.writeHead(200, { "Content-Type": "application/gzip" });
+        res.end(archive.data);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    await new Promise((resolve) => candidate.listen(0, "127.0.0.1", resolve));
+    const boundPort = candidate.address().port;
+    if (!FETCH_BAD_PORTS.has(boundPort) && boundPort !== REAL_LIVE_PORT) {
+      server = candidate;
+      port = boundPort;
+      break;
+    }
+    await new Promise((resolve) => {
+      candidate.close(resolve);
+      candidate.closeAllConnections?.();
+    });
+  }
+
+  assert.ok(server && port > 0, "Failed to bind safe loopback port for mock update server");
+  onCleanup(
+    () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      }),
+  );
+  return { url: `http://127.0.0.1:${port}`, requests };
+}
+
+async function startSidecarFromEntry({
+  entryPath,
+  swarmDir,
+  baseEnv = process.env,
+  extraEnv = {},
+  token = crypto.randomBytes(12).toString("hex"),
+  timeoutMs = 10000,
+}) {
+  const childEnv = {
+    ...baseEnv,
+    ...extraEnv,
+    AGY_SWARM_CONSOLE_DIR: swarmDir,
+    ANTIGRAVITY_SIDECAR_WEB_PORT: "0",
+    EXTERNAL_SWARM_PORT: "0",
+    PORT: "0",
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: token,
+  };
+
+  async function spawnOnce() {
+    const child = spawn(process.execPath, [entryPath], {
+      cwd: path.dirname(entryPath),
+      env: childEnv,
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let exited = false;
+
+    const port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (child.pid) killPidTree(child.pid);
+        reject(new Error(`Isolated sidecar did not listen within ${timeoutMs}ms. stdout=${stdout} stderr=${stderr}`));
+      }, timeoutMs);
+      timer.unref();
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+        const m = stdout.match(/\[sidecar\]\s+listening on\s+127\.0\.0\.1:(\d+)\r?\n/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number.parseInt(m[1], 10));
+        }
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        exited = true;
+        clearTimeout(timer);
+        reject(new Error(`Isolated sidecar exited prematurely (code=${code}). stdout=${stdout} stderr=${stderr}`));
+      });
+    });
+
+    child.on("close", () => {
+      exited = true;
+    });
+
+    async function stopChild() {
+      if (exited || !child.pid) return;
+      const closed = new Promise((resolve) => {
+        if (exited) return resolve();
+        const timer = setTimeout(resolve, 1500);
+        timer.unref();
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      killPidTree(child.pid);
+      await closed;
+    }
+
+    return {
+      child,
+      port,
+      stopChild,
+      get stdout() { return stdout; },
+      get stderr() { return stderr; },
+    };
+  }
+
+  let instance = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const candidate = await spawnOnce();
+    if (
+      Number.isInteger(candidate.port) &&
+      candidate.port > 0 &&
+      candidate.port !== REAL_LIVE_PORT &&
+      !FETCH_BAD_PORTS.has(candidate.port)
+    ) {
+      instance = candidate;
+      break;
+    }
+    await candidate.stopChild();
+  }
+  assert.ok(instance, "Failed to bind safe port for isolated copy sidecar");
+
+  const { child, port, stopChild } = instance;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  function uiUrl(extraParams = {}) {
+    const u = new URL(`${baseUrl}/`);
+    if (token) u.searchParams.set("token", token);
+    for (const [k, v] of Object.entries(extraParams)) {
+      if (v !== undefined && v !== null) u.searchParams.set(k, String(v));
+    }
+    return u.toString();
+  }
+
+  async function fetchJson(p, opts = {}) {
+    const { useToken = true, headers: customHeaders = {}, ...rest } = opts;
+    const headers = new Headers(customHeaders);
+    if (useToken && token && !headers.has("X-Sidecar-Token")) {
+      headers.set("X-Sidecar-Token", token);
+    }
+    if (rest.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const res = await fetch(`${baseUrl}${p.startsWith("/") ? p : `/${p}`}`, { ...rest, headers });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // ignore non-JSON
+    }
+    return { status: res.status, ok: res.ok, headers: res.headers, text, json };
+  }
+
+  return {
+    port,
+    baseUrl,
+    token,
+    pid: child.pid,
+    uiUrl,
+    fetchJson,
+    logs: () => ({ stdout: instance.stdout, stderr: instance.stderr }),
+    stop: stopChild,
+  };
+}
+
+async function captureV26Screenshot(cdp, filename, { width, height }) {
+  const outDir = String(process.env.EXTERNAL_SWARM_V26_SCREENSHOT_DIR || "").trim();
+  if (!outDir) return null;
+  fs.mkdirSync(outDir, { recursive: true });
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+  await new Promise((r) => setTimeout(r, 180));
+  const { data } = await cdp.send("Page.captureScreenshot", {
+    format: "png",
+    captureBeyondViewport: false,
+  });
+  const outPath = path.join(outDir, filename);
+  fs.writeFileSync(outPath, Buffer.from(data, "base64"));
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  return outPath;
+}
+
+test("v2.6 CDP UI: silent update detection, auto-surfacing update capsule, WCAG AA contrast, 320px/360px zero overflow, Providers manual check, and live same-port hot-swap reload", async (t) => {
+  if (typeof WebSocket !== "function") {
+    t.skip("Global WebSocket API unavailable on this Node.js version");
+    return;
+  }
+  const browserBin = findBrowserBin();
+  if (!browserBin) {
+    t.skip("No Chrome/Edge binary found for headless CDP test");
+    return;
+  }
+
+  // Helper to measure effective WCAG contrast of an element against header background
+  async function measureElementContrast(cdp, selector) {
+    await new Promise((r) => setTimeout(r, 180));
+    return cdp.evaluate(`(() => {
+      const cvs = document.createElement("canvas");
+      cvs.width = 1;
+      cvs.height = 1;
+      const ctx = cvs.getContext("2d", { willReadFrequently: true });
+      const parseColor = (str) => {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = "rgba(0, 0, 0, 0)";
+        ctx.fillStyle = String(str || "");
+        ctx.fillRect(0, 0, 1, 1);
+        const d = ctx.getImageData(0, 0, 1, 1).data;
+        return [d[0], d[1], d[2], d[3] / 255];
+      };
+      const blend = (fg, bg) => {
+        const a = fg[3];
+        return [
+          fg[0] * a + bg[0] * (1 - a),
+          fg[1] * a + bg[1] * (1 - a),
+          fg[2] * a + bg[2] * (1 - a),
+          1,
+        ];
+      };
+      const lum = ([r, g, b]) => {
+        const c = [r, g, b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+      };
+      const contrast = (c1, c2) => {
+        const l1 = lum(c1);
+        const l2 = lum(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const hdr = document.querySelector("#view-board .header");
+      const el = document.querySelector(${JSON.stringify(selector)});
+      const hdrBg = parseColor(getComputedStyle(hdr).backgroundColor);
+      const st = getComputedStyle(el);
+      const opacity = Number(st.opacity || 1);
+      const rawBg = parseColor(st.backgroundColor);
+      const rawFg = parseColor(st.color);
+      const effBg = blend([rawBg[0], rawBg[1], rawBg[2], rawBg[3] * opacity], hdrBg);
+      const effFg = blend([rawFg[0], rawFg[1], rawFg[2], rawFg[3] * opacity], effBg);
+      return {
+        display: st.display,
+        contrast: Number(contrast(effFg, effBg).toFixed(2)),
+      };
+    })()`);
+  }
+
+  async function assertZeroOverflowV26(cdp, label) {
+    const m = await cdp.evaluate(`(() => {
+      const hdr = document.querySelector("#view-board .header");
+      const btn = document.querySelector("#btn-update");
+      const btnVisible = btn && !btn.classList.contains("hidden") && getComputedStyle(btn).display !== "none";
+      const hdrRect = hdr ? hdr.getBoundingClientRect() : null;
+      const btnRect = btnVisible ? btn.getBoundingClientRect() : null;
+      return {
+        docSw: document.documentElement.scrollWidth,
+        docCw: document.documentElement.clientWidth,
+        hdrSw: hdr ? hdr.scrollWidth : 0,
+        hdrCw: hdr ? hdr.clientWidth : 0,
+        btnRight: btnRect ? Math.round(btnRect.right) : 0,
+        hdrRight: hdrRect ? Math.round(hdrRect.right) : 0,
+      };
+    })()`);
+    assert.ok(m.docSw <= m.docCw, `Document overflow in ${label}: scrollWidth=${m.docSw} > clientWidth=${m.docCw}`);
+    assert.ok(m.hdrSw <= m.hdrCw, `Header overflow in ${label}: scrollWidth=${m.hdrSw} > clientWidth=${m.hdrCw}`);
+    if (m.btnRight > 0) {
+      assert.ok(m.btnRight <= m.hdrRight + 1, `Update pill clipped in ${label}: btnRight=${m.btnRight} > hdrRight=${m.hdrRight}`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 1: No-update / default disabled state — strict zero visual noise
+  // -------------------------------------------------------------------------
+  const sbQuiet = createIsolatedConfigEnv("ext-swarm-v26-quiet-");
+  const onCleanupQuiet = withCleanup(t, sbQuiet);
+  const claudeBin = createVersionedCliStub(sbQuiet.binDir, "claude", { version: "2.2.0", agent: "claude", responseText: "OK" });
+  const codexBin = createVersionedCliStub(sbQuiet.binDir, "codex", { version: "0.180.0", agent: "codex", responseText: "OK" });
+  const grokBin = createVersionedCliStub(sbQuiet.binDir, "grok", { version: "1.0.106", agent: "claude", responseText: "OK" });
+
+  seedRunMetaAndEvents(sbQuiet.runsDir, {
+    runId: "v26_quiet_active",
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    resolvedModel: "gpt-6.2-sol",
+    effort: "xhigh",
+    serviceTier: "fast",
+    caller: "antigravity",
+    title: "Verify v2.6.0 sidecar launcher & hot-swap",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    lastEvent: "Running offline loopback integration checks...",
+  });
+  seedRunMetaAndEvents(sbQuiet.runsDir, {
+    runId: "v26_quiet_done",
+    agent: "claude",
+    model: "claude-opus-4-6",
+    resolvedModel: "claude-opus-4-6",
+    caller: "antigravity",
+    title: "Architecture review: zero-dependency updater",
+    status: "done",
+    lastEvent: "All 8 P0 invariants verified with 0 regressions.",
+  });
+
+  const quietSidecar = await startSidecar({
+    swarmDir: sbQuiet.swarmDir,
+    baseEnv: sbQuiet.env,
+    extraEnv: { CLAUDE_BIN: claudeBin, CODEX_BIN: codexBin, GROK_BIN: grokBin },
+  });
+  onCleanupQuiet(() => quietSidecar.stop());
+
+  const cdp = await launchCdp({ url: quietSidecar.uiUrl(), width: 1000, height: 820 });
+  onCleanupQuiet(() => cdp.close());
+
+  await cdp.waitForSelector("#runs-list .run-card");
+  await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": "#181a1f" } } });
+  await cdp.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+
+  const quietBtnState = await cdp.evaluate(`(() => {
+    const btn = document.querySelector("#btn-update");
+    return {
+      exists: Boolean(btn),
+      hasHidden: Boolean(btn?.classList.contains("hidden")),
+      display: btn ? getComputedStyle(btn).display : null,
+      text: btn?.textContent?.trim() || "",
+    };
+  })()`);
+  assert.equal(quietBtnState.exists, true);
+  assert.equal(quietBtnState.hasHidden, true, "#btn-update must stay .hidden when update check is disabled/no update");
+  assert.equal(quietBtnState.display, "none", "#btn-update must have display:none when no update is available");
+  assert.equal(quietBtnState.text, "");
+
+  // Screenshot 1: Dark no-update overview proving zero visual noise
+  await captureV26Screenshot(cdp, "v26_1_dark_no_update.png", { width: 1000, height: 820 });
+
+  for (const [vw, vh] of [[360, 720], [320, 640]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      await assertZeroOverflowV26(cdp, `${vw}x${vh}/${theme}/no-update`);
+    }
+  }
+  cdp.assertNoRuntimeErrors();
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Loopback mock v9.9.9 update source on isolated plugin copy
+  // -------------------------------------------------------------------------
+  const sbUp = createIsolatedConfigEnv("ext-swarm-v26-upgrade-");
+  onCleanupQuiet(() => sbUp.cleanup());
+
+  const pluginCopy = copyIsolatedPluginForV26Test(sbUp, "plugin-copy");
+  const archive = buildV26UpgradeArchive(sbUp, pluginCopy, "9.9.9");
+  const mockServer = await startLoopbackUpdateMockServer(onCleanupQuiet, { version: "9.9.9", archive });
+
+  seedRunMetaAndEvents(sbUp.runsDir, {
+    runId: "v26_up_active",
+    agent: "codex",
+    model: "gpt-6.2-sol",
+    resolvedModel: "gpt-6.2-sol",
+    effort: "xhigh",
+    serviceTier: "fast",
+    caller: "antigravity",
+    title: "Build v2.6.0 silent update & hot-swap UI",
+    status: "running",
+    pid: process.pid,
+    finishedAt: null,
+    lastEvent: "Verifying same-port hot-swap state machine...",
+  });
+  seedRunMetaAndEvents(sbUp.runsDir, {
+    runId: "v26_up_done",
+    agent: "grok",
+    model: "grok-4.7",
+    resolvedModel: "grok-4.7",
+    caller: "antigravity",
+    title: "Cross-check WCAG AA contrast across themes",
+    status: "done",
+    lastEvent: "Dark and light palettes verified >= 4.5:1.",
+  });
+
+  const upSidecar = await startSidecarFromEntry({
+    entryPath: path.join(pluginCopy, "sidecars/board/main.mjs"),
+    swarmDir: sbUp.swarmDir,
+    baseEnv: sbUp.env,
+    extraEnv: {
+      CLAUDE_BIN: claudeBin,
+      CODEX_BIN: codexBin,
+      GROK_BIN: grokBin,
+      EXTERNAL_SWARM_UPDATE_CHECK: "1",
+      EXTERNAL_SWARM_UPDATE_NO_RESTART: "0",
+      EXTERNAL_SWARM_UPDATE_TEST_BASE_URL: mockServer.url,
+    },
+  });
+  onCleanupQuiet(() => upSidecar.stop());
+
+  const initialCap = (await upSidecar.fetchJson("/api/capabilities")).json;
+  assert.equal(initialCap?.version, "2.6.0");
+  assert.ok(typeof initialCap?.bootId === "string" && initialCap.bootId.length > 0);
+  const initialBootId = initialCap.bootId;
+
+  await cdp.resize(1000, 820);
+  await cdp.navigate(upSidecar.uiUrl());
+  await cdp.waitForSelector("#runs-list .run-card");
+  await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": "#181a1f" } } });
+  await cdp.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+
+  // Wait for background update check to push data.update via /api/runs -> #btn-update auto-surfaces WITHOUT manual reload!
+  await cdp.waitForFunction(
+    () => {
+      const btn = document.querySelector("#btn-update");
+      return btn && !btn.classList.contains("hidden") && btn.textContent.includes("v9.9.9");
+    },
+    12000,
+  );
+
+  const surfacedBtn = await cdp.evaluate(`(() => {
+    const btn = document.querySelector("#btn-update");
+    return {
+      text: btn.textContent.trim(),
+      state: btn.dataset.updateState || "",
+      title: btn.getAttribute("title") || "",
+      disabled: btn.disabled,
+    };
+  })()`);
+  assert.equal(surfacedBtn.text, "↑ v9.9.9 Update");
+  assert.equal(surfacedBtn.state, "available");
+  assert.match(surfacedBtn.title, /v9\.9\.9/);
+  assert.equal(surfacedBtn.disabled, false);
+
+  // Measure WCAG AA contrast (>= 4.5:1) for #btn-update in BOTH Dark & Light themes
+  for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+    await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+    await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+    const metrics = await measureElementContrast(cdp, "#btn-update");
+    assert.notEqual(metrics.display, "none");
+    assert.ok(
+      metrics.contrast >= 4.5,
+      `#btn-update contrast in ${theme} must be >= 4.5:1 (got ${metrics.contrast})`,
+    );
+  }
+
+  // Strict zero horizontal overflow across 320x640 & 360x720 in Dark & Light with #btn-update visible
+  for (const [vw, vh] of [[320, 640], [360, 720]]) {
+    await cdp.resize(vw, vh);
+    for (const [theme, bg] of [["dark", "#181a1f"], ["light", "#f7f7f8"]]) {
+      await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": bg } } });
+      await cdp.waitForFunction(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`);
+      await assertZeroOverflowV26(cdp, `${vw}x${vh}/${theme}/update-available`);
+    }
+  }
+
+  // Screenshot 3: Light 360px narrow pane with visible update capsule and zero horizontal overflow
+  await captureV26Screenshot(cdp, "v26_3_light_360_update_pill.png", { width: 360, height: 720 });
+
+  // Providers modal manual update section + Check updates (and throttle handling)
+  await cdp.resize(1000, 820);
+  await cdp.postMessage({ type: "theme-change", payload: { cssVariables: { "--background": "#181a1f" } } });
+  await cdp.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+
+  await cdp.click("#btn-providers");
+  await cdp.waitForSelector("#providers-modal");
+  await cdp.waitForSelector("#providers-update-section");
+
+  await cdp.evaluate(`document.querySelector("#providers-update-section")?.scrollIntoView({ block: "end" })`);
+
+  const modalUpdateInfo = await cdp.evaluate(`({
+    version: document.querySelector('[data-testid="providers-update-version"]')?.textContent?.trim() || "",
+    mode: document.querySelector('[data-testid="providers-update-mode"]')?.textContent?.trim() || "",
+    status: document.querySelector('[data-testid="providers-update-status"]')?.textContent?.trim() || "",
+    checkBtnText: document.querySelector('[data-testid="providers-check-updates"]')?.textContent?.trim() || "",
+    applyBtnText: document.querySelector('[data-testid="providers-apply-update"]')?.textContent?.trim() || "",
+  })`);
+  assert.equal(modalUpdateInfo.version, "v2.6.0");
+  assert.equal(modalUpdateInfo.mode, "copy");
+  assert.match(modalUpdateInfo.status, /v9\.9\.9 available/i);
+  assert.equal(modalUpdateInfo.checkBtnText, "Check updates");
+  assert.equal(modalUpdateInfo.applyBtnText, "Update to v9.9.9");
+
+  // Click Check updates -> runs POST /api/update/check, then click again -> handles throttled: true gracefully
+  await cdp.click('[data-testid="providers-check-updates"]');
+  await cdp.waitForFunction(
+    () => {
+      const btn = document.querySelector('[data-testid="providers-check-updates"]');
+      return btn && !btn.disabled && btn.textContent.trim() === "Check updates";
+    },
+    8000,
+  );
+  await cdp.click('[data-testid="providers-check-updates"]');
+  await cdp.waitForFunction(
+    () => (document.querySelector("#toast")?.textContent || "").includes("Checked recently"),
+    5000,
+  );
+
+  // Screenshot 2: Dark update capsule + Providers modal update card (hide transient throttle toast first)
+  await cdp.evaluate(`(() => {
+    document.querySelector("#toast")?.classList.add("hidden");
+    document.querySelector("#providers-update-section")?.scrollIntoView({ block: "end" });
+  })()`);
+  await captureV26Screenshot(cdp, "v26_2_dark_update_pill_and_modal.png", { width: 1000, height: 820 });
+
+  await cdp.click("#btn-providers-close");
+  await cdp.waitForFunction(() => document.querySelector("#providers-modal").classList.contains("hidden"));
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Click #btn-update -> apply on disk -> same-port launcher hot-swap
+  //          -> auto-reload -> ✓ Updated to v9.9.9 toast + ack -> pill hides!
+  // -------------------------------------------------------------------------
+  await cdp.evaluate(`(() => { window.__beforeV26HotSwap = true; })()`);
+  await cdp.click("#btn-update");
+
+  // Wait for automatic page reload on the upgraded worker (window.__beforeV26HotSwap cleared by reload!)
+  await cdp.waitForFunction(
+    () => window.__beforeV26HotSwap === undefined && document.readyState === "complete",
+    20000,
+  );
+
+  // New page should surface the one-time ✓ Updated to v9.9.9 receipt toast
+  await cdp.waitForFunction(
+    () => {
+      const toastEl = document.querySelector("#toast");
+      return toastEl && !toastEl.classList.contains("hidden") && toastEl.textContent.includes("✓ Updated to v9.9.9");
+    },
+    10000,
+  );
+  const updatedToastText = await cdp.text("#toast");
+  assert.match(updatedToastText || "", /✓ Updated to v9\.9\.9/);
+
+  // Receipt must be consumed via POST /api/update/ack, capabilities upgraded to 9.9.9 with new bootId, and #btn-update hidden!
+  const postCap = await waitForCondition(
+    async () => {
+      const r = await upSidecar.fetchJson("/api/capabilities");
+      if (r.status === 200 && r.json?.version === "9.9.9" && r.json?.updateResult === null) {
+        return r.json;
+      }
+      return null;
+    },
+    { timeoutMs: 10000, label: "upgraded worker capabilities with acked updateResult" },
+  );
+  assert.notEqual(postCap.bootId, initialBootId, "Hot-swapped worker must have a new bootId");
+  assert.equal(postCap.version, "9.9.9");
+  assert.equal(postCap.updateResult, null, "POST /api/update/ack must consume one-time updateResult");
+
+  const diskPkg = JSON.parse(fs.readFileSync(path.join(pluginCopy, "package.json"), "utf8"));
+  assert.equal(diskPkg.version, "9.9.9", "Isolated plugin copy must be upgraded on disk");
+
+  const postBtnState = await cdp.evaluate(`(() => {
+    const btn = document.querySelector("#btn-update");
+    return {
+      hasHidden: Boolean(btn?.classList.contains("hidden")),
+      display: btn ? getComputedStyle(btn).display : null,
+    };
+  })()`);
+  assert.equal(postBtnState.hasHidden, true, "#btn-update must re-hide after upgrade completes");
+  assert.equal(postBtnState.display, "none");
+
+  assert.equal(await cdp.evaluate("window.__xss_v26"), undefined);
   cdp.assertNoRuntimeErrors();
 });

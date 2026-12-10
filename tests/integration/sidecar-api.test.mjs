@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { isolateHostContextEnv } from "../e2e/helpers/env.mjs";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as store from "../../lib/store.mjs";
+import { RUNTIME_DIRS, RUNTIME_FILES } from "../../lib/updater.mjs";
 import { findBrowserBin, launchCdp } from "../e2e/helpers/cdp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -66,6 +68,7 @@ function createTempSandbox(prefix = "ext-swarm-m3-") {
     USERPROFILE: home,
     LOCALAPPDATA: localAppData,
     XDG_STATE_HOME: xdgState,
+    ANTIGRAVITY_CONFIG_DIR: path.join(home, "antigravity"),
     AGY_SWARM_CONSOLE_DIR: swarmDir,
   };
   delete env.CLAUDE_BIN;
@@ -268,6 +271,7 @@ async function startIsolatedSidecar({
   baseEnv,
   extraEnv = {},
   token = crypto.randomBytes(10).toString("hex"),
+  entry = SIDECAR_MAIN,
 } = {}) {
   const childEnv = {
     ...baseEnv,
@@ -280,8 +284,8 @@ async function startIsolatedSidecar({
   };
 
   async function spawnOnce() {
-    const child = spawn(process.execPath, [SIDECAR_MAIN], {
-      cwd: path.dirname(SIDECAR_MAIN),
+    const child = spawn(process.execPath, [entry], {
+      cwd: path.dirname(entry),
       env: childEnv,
       shell: false,
       windowsHide: true,
@@ -336,7 +340,7 @@ async function startIsolatedSidecar({
       await closed;
     }
 
-    return { port, stop };
+    return { port, stop, pid: child.pid, logs: () => ({ stdout, stderr }) };
   }
 
   let instance = null;
@@ -354,7 +358,7 @@ async function startIsolatedSidecar({
     await candidate.stop();
   }
   assert.ok(instance, "Failed to bind safe ephemeral sidecar port");
-  const { port, stop } = instance;
+  const { port, stop, pid, logs } = instance;
 
   const baseUrl = `http://127.0.0.1:${port}`;
   async function fetchJson(p, opts = {}) {
@@ -373,7 +377,7 @@ async function startIsolatedSidecar({
     return { status: res.status, headers: res.headers, text, json };
   }
 
-  return { port, token, baseUrl, uiUrl: `${baseUrl}/?token=${encodeURIComponent(token)}`, fetchJson, stop };
+  return { port, token, baseUrl, pid, logs, uiUrl: `${baseUrl}/?token=${encodeURIComponent(token)}`, fetchJson, stop };
 }
 
 test("provider backend syncs and unsyncs MCP with safe defaults and invalidates cached status", async (t) => {
@@ -557,7 +561,7 @@ test("Static assets, preload, auth, capabilities, and error handling (400/401/40
   // Capabilities
   const cap = await sidecar.fetchJson("/api/capabilities");
   assert.equal(cap.status, 200);
-  assert.equal(cap.json.version, "2.5.0");
+  assert.equal(cap.json.version, "2.6.0");
   assert.equal(cap.json.hostContextEnabled, false);
   assert.equal(cap.json.hostContextSource, "env");
   assert.deepEqual(cap.json.hostContextSources, {
@@ -1700,4 +1704,222 @@ test("Sidecar live default Auto-stop observes settings changed by another proces
   { label: "extension event published" });
   fs.writeFileSync(released, "go");
   await waitFor(() => read()?.status === "done", { label: "extended run completes successfully" });
+});
+
+function copyUpdateFixture(sb) {
+  const copy = path.join(sb.root, "plugin");
+  fs.mkdirSync(copy);
+  for (const rel of [...RUNTIME_DIRS, ...RUNTIME_FILES]) {
+    fs.cpSync(path.join(PLUGIN_ROOT, rel), path.join(copy, rel), { recursive: true });
+  }
+  return copy;
+}
+
+function buildUpgradeArchive(sb, plugin) {
+  const source = path.join(sb.root, "release");
+  fs.cpSync(plugin, source, { recursive: true });
+  for (const rel of ["package.json", "plugin.json", "sidecars/board/package.json"]) {
+    const file = path.join(source, rel);
+    const body = JSON.parse(fs.readFileSync(file, "utf8"));
+    body.version = "2.7.0";
+    fs.writeFileSync(file, JSON.stringify(body));
+  }
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Update Fixture", "-c", "user.email=update@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + path.join(source, "empty-hooks"), ...args,
+  ], { cwd: source, shell: false, windowsHide: true, timeout: 15000, maxBuffer: 20 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  git("init");
+  git("add", "--all");
+  git("commit", "-qm", "Update fixture");
+  return { sha: git("rev-parse", "HEAD").toString().trim(),
+    data: git("archive", "--format=tar.gz", "--prefix=runtime/", "HEAD") };
+}
+
+async function serveUpgrade(onCleanup, archive) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url.startsWith("/raw/")) {
+      res.end('{"version":"2.7.0"}');
+    } else if (req.url.startsWith("/info/refs?") && archive) {
+      const packet = archive.sha + " refs/heads/main\0multi_ack\n";
+      res.end((Buffer.byteLength(packet) + 4).toString(16).padStart(4, "0") + packet + "0000");
+    } else if (req.url.includes("/tar.gz/") && req.url.endsWith("/" + archive?.sha)) {
+      res.end(archive.data);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  onCleanup(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  return { url: "http://127.0.0.1:" + server.address().port, requests };
+}
+
+test("update GET authentication, sandbox default, and strict apply CSRF", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const board = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env });
+  onCleanup(board.stop);
+  assert.equal((await board.fetchJson("/api/update", { useToken: false })).status, 401);
+  assert.equal((await board.fetchJson("/api/update", { headers: { Origin: "https://example.invalid" } })).status, 403);
+  const disabled = await board.fetchJson("/api/update");
+  assert.equal(disabled.status, 200);
+  assert.equal(disabled.json.enabled, false);
+  assert.equal(disabled.json.status, "disabled");
+  const post = { method: "POST", body: "{}" };
+  assert.equal((await board.fetchJson("/api/update/apply", { ...post, useToken: false })).status, 401);
+  assert.equal((await board.fetchJson("/api/update/apply", { method: "POST",
+    headers: { Origin: board.baseUrl } })).status, 415);
+  assert.equal((await board.fetchJson("/api/update/apply", { ...post,
+    headers: { Origin: board.baseUrl, "Content-Type": "text/plain" } })).status, 415);
+  for (const headers of [{}, { Origin: "null" }, { Origin: "https://example.invalid" }]) {
+    assert.equal((await board.fetchJson("/api/update/apply", { ...post, headers })).status, 403);
+  }
+  assert.equal((await board.fetchJson("/api/update/check", { ...post, useToken: false })).status, 401);
+  assert.equal((await board.fetchJson("/api/update/ack", { ...post, headers: { Origin: "https://example.invalid" } })).status, 403);
+});
+
+test("manual update check updates capabilities and run snapshots, then throttles", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const plugin = copyUpdateFixture(sb);
+  const mock = await serveUpgrade(onCleanup);
+  const board = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env,
+    entry: path.join(plugin, "sidecars/board/main.mjs"), extraEnv: {
+      EXTERNAL_SWARM_UPDATE_CHECK: "1", EXTERNAL_SWARM_UPDATE_TEST_BASE_URL: mock.url,
+    } });
+  onCleanup(board.stop);
+  const ac = new AbortController();
+  onCleanup(() => ac.abort());
+  const get = (route) => board.fetchJson("/api/" + route);
+  const post = (route) => board.fetchJson("/api/" + route, {
+    method: "POST", body: "{}", headers: { Origin: board.baseUrl },
+  });
+  const local = await get("update");
+  assert.equal(local.json.enabled, true);
+  assert.equal(local.json.updateResult, null);
+  const prior = (await get("capabilities")).json;
+  const stream = await fetch(board.baseUrl + "/api/events", {
+    headers: { "X-Sidecar-Token": board.token }, signal: ac.signal,
+  });
+  const reader = stream.body.getReader();
+  await waitFor(async () => (await get("update")).json?.status === "available", { label: "background update check" });
+  const rawRequests = () => mock.requests.filter((url) => url.startsWith("/raw/")).length;
+  const priorChecks = rawRequests();
+  const priorRunSig = (await get("runs")).json.sig;
+  const check = await post("update/check");
+  assert.equal(check.status, 200);
+  assert.equal(check.json.throttled, false);
+  assert.equal(check.json.latestVersion, "2.7.0");
+  assert.equal(check.json.status, "available");
+  assert.equal(rawRequests(), priorChecks + 1);
+  const count = mock.requests.length;
+  assert.equal((await post("update/check")).json.throttled, true);
+  assert.equal(mock.requests.length, count);
+  const capabilities = (await get("capabilities")).json;
+  assert.equal(capabilities.bootId, prior.bootId);
+  assert.equal(capabilities.update.latestVersion, "2.7.0");
+  const runSnapshot = (await get("runs")).json;
+  assert.equal(runSnapshot.update.updateAvailable, true);
+  assert.notEqual(runSnapshot.sig, priorRunSig);
+  const timeout = setTimeout(() => ac.abort(), 5000);
+  try {
+    const decoder = new TextDecoder();
+    let data = "";
+    while (!data.includes('"sig":' + JSON.stringify(runSnapshot.sig))) {
+      const frame = await reader.read();
+      assert.equal(frame.done, false);
+      data += decoder.decode(frame.value, { stream: true });
+    }
+  } finally {
+    clearTimeout(timeout);
+    ac.abort();
+  }
+});
+
+test("direct worker blocks a busy apply and executes a queued restart-pending receipt after the run", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const plugin = copyUpdateFixture(sb);
+  const board = await startIsolatedSidecar({ swarmDir: sb.swarmDir, baseEnv: sb.env,
+    entry: path.join(plugin, "sidecars/board/server.mjs"),
+    extraEnv: { CLAUDE_BIN: createCliStub(sb.binDir, "claude") },
+  });
+  onCleanup(board.stop);
+  const post = (route, body) => board.fetchJson("/api/" + route, {
+    method: "POST", body: JSON.stringify(body), headers: { Origin: board.baseUrl },
+  });
+  const run = await post("runs/spawn", { agent: "claude", cwd: sb.cwd, prompt: "__STUB_SLEEP_MS__=1200", injectMcp: false });
+  assert.equal(run.status, 201, run.text);
+  const pkg = path.join(plugin, "package.json");
+  fs.writeFileSync(pkg, JSON.stringify({ ...JSON.parse(fs.readFileSync(pkg, "utf8")), version: "2.7.0" }));
+  assert.equal((await board.fetchJson("/api/update")).json.status, "restart_pending");
+  const busy = await post("update/apply", {});
+  assert.equal(busy.status, 409, busy.text);
+  assert.equal(busy.json.code, "ACTIVE_RUNS");
+  assert.equal(busy.json.activeRunCount, 1);
+  const queued = await post("update/apply", { queueIfBusy: true });
+  assert.equal(queued.status, 202, queued.text);
+  assert.equal(queued.json.queued, true);
+  assert.equal(fs.existsSync(path.join(sb.swarmDir, "update-result.json")), false);
+  const done = await waitFor(async () => {
+    const { json } = await board.fetchJson("/api/update");
+    return json.updateResult;
+  }, { label: "queued receipt" });
+  assert.equal(done.to, "2.7.0");
+  assert.equal((await board.fetchJson("/api/capabilities")).json.version, "2.6.0");
+  assert.equal((await board.fetchJson("/api/runs/" + run.json.run.runId)).json.run.status, "done");
+});
+
+test("launcher hot-swaps on the same port and drains its old worker without interrupting a stub run", async (t) => {
+  const sb = createTempSandbox();
+  const onCleanup = withSandboxCleanup(t, sb);
+  const plugin = copyUpdateFixture(sb);
+  const mock = await serveUpgrade(onCleanup, buildUpgradeArchive(sb, plugin));
+  const board = await startIsolatedSidecar({
+    swarmDir: sb.swarmDir, baseEnv: sb.env, entry: path.join(plugin, "sidecars/board/main.mjs"),
+    extraEnv: { CLAUDE_BIN: createCliStub(sb.binDir, "claude"), EXTERNAL_SWARM_UPDATE_NO_RESTART: "0",
+      EXTERNAL_SWARM_UPDATE_CHECK: "1", EXTERNAL_SWARM_UPDATE_TEST_BASE_URL: mock.url },
+  });
+  onCleanup(board.stop);
+  const originalPid = board.pid;
+  const caps = async () => (await board.fetchJson("/api/capabilities")).json;
+  const post = (route, body) => board.fetchJson("/api/" + route, {
+    method: "POST", body: JSON.stringify(body), headers: { Origin: board.baseUrl },
+  });
+  const old = await caps();
+  assert.equal(old.version, "2.6.0");
+  const start = await post("runs/spawn", { agent: "claude", cwd: sb.cwd,
+    prompt: "__STUB_SLEEP_MS__=1200", injectMcp: false });
+  assert.equal(start.status, 201, start.text);
+  assert.equal((await board.fetchJson("/api/update")).json.activeRunCount, 1);
+  const applied = await post("update/apply", { url: mock.url + "/must-not-be-used" });
+  assert.equal(applied.status, 200, applied.text);
+  assert.equal(applied.json.hotSwapping, true);
+  assert.equal(applied.json.restarting, true);
+  assert.equal(applied.json.restartRequired, false);
+  assert.equal(applied.json.bootId, old.bootId);
+  const next = await waitFor(async () => {
+    try {
+      const value = await caps();
+      return value?.bootId !== old.bootId && value?.version === "2.7.0" && value;
+    } catch { return false; }
+  }, { timeoutMs: 15000, label: "new worker on original port" });
+  assert.notEqual(next.uiVersion, old.uiVersion);
+  assert.equal(next.updateResult.to, "2.7.0");
+  assert.equal(next.updateResult.bootIdOld, old.bootId);
+  assert.equal(isPidAlive(originalPid), true);
+  assert.equal(board.logs().stdout.match(/\[sidecar\] listening on 127\.0\.0\.1:/g)?.length, 1);
+  assert.equal(mock.requests.some((url) => url.includes("must-not-be-used")), false);
+  assert.equal((await board.fetchJson("/api/update", { useToken: false })).status, 401);
+  const ack = await post("update/ack", {});
+  assert.equal(ack.status, 200);
+  assert.equal(ack.json.acknowledged, true);
+  assert.equal((await caps()).updateResult, null);
+  const completed = await waitFor(async () => {
+    const { json } = await board.fetchJson("/api/runs/" + start.json.run.runId);
+    return json?.run?.status === "done" && json.run;
+  }, { label: "old worker completes owned run" });
+  assert.equal(completed.exitCode, 0);
+  assert.doesNotMatch(board.logs().stderr, /EPIPE|hot-reload failed/);
 });

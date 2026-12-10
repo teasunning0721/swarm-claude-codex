@@ -3,7 +3,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { findProviderBin, getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
+import { findProviderBin, getPluginRoot, getRunsDir, getSwarmRoot } from "../lib/paths.mjs";
+import { applyUpdate, checkForUpdates } from "../lib/updater.mjs";
 import { discoverProviderModels } from "../lib/models.mjs";
 import { getCachedGrokFlavor, getProviderMcpStatus } from "../lib/host-mcp.mjs";
 import { isSwarmError, listProviders, normalizeAgentId, PROVIDER_ORDER, SwarmError } from "../lib/providers.mjs";
@@ -76,6 +77,8 @@ function printUsage() {
     "  Grok aliases: grok-cli, grok-build, grokbuild, xai",
     "  node delegate.mjs --agents [--json]",
     "  node delegate.mjs --doctor [agent] [--live] [--json]",
+    "  node delegate.mjs --check-update [--json]",
+    "  node delegate.mjs --update [--json]",
     "  node delegate.mjs --list [--this-chat | --conversation-id <id>] [--json]",
     "  node delegate.mjs --status <runId> [--json]",
     "  node delegate.mjs --wait <runId[,runId2]> [--wait-mode any|all] [--timeout <sec>] [--json]",
@@ -389,6 +392,10 @@ function parseCliArgs(argv) {
     }
     if (arg === "--doctor") {
       opts.action = "doctor";
+      continue;
+    }
+    if (arg === "--check-update" || arg === "--update") {
+      opts.action = arg.slice(2);
       continue;
     }
     if (arg === "--live") {
@@ -802,6 +809,20 @@ async function main() {
   }
 
   if (opts.action === "doctor") return runDoctor(opts);
+  if (opts.action === "check-update" || opts.action === "update") {
+    const options = { pluginRoot: getPluginRoot(), swarmRoot: getSwarmRoot(), env: process.env };
+    if (opts.action === "check-update") {
+      const result = await checkForUpdates({ ...options, force: true });
+      await writeOut(opts.json ? JSON.stringify({ ok: result.status !== "error", ...result }, null, 2)
+        : ["Update check: " + result.status, result.latestVersion, result.blockedReason, result.diagnostic].filter(Boolean).join(" — "));
+      process.exitCode = result.status === "error" ? 1 : 0;
+    } else {
+      const result = await applyUpdate(options);
+      await writeOut(opts.json ? JSON.stringify({ ok: true, ...result }, null, 2)
+        : "Updated " + result.previousVersion + " -> " + result.newVersion + " (" + result.installMode + "). Restart the sidecar.");
+    }
+    return;
+  }
 
   if (opts.action === "config") {
     const hasActivation = Object.keys(opts.enabledAgents).length > 0;

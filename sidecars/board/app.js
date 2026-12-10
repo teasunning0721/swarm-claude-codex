@@ -16,6 +16,8 @@
   const POLL_ACTIVE_MS = 700;
   const POLL_IDLE_MS = 1500;
   const POLL_STALE_MS = 6000;
+  const UPDATE_RELOAD_POLL_MS = 400;
+  const UPDATE_RELOAD_TIMEOUT_MS = 15000;
   const MAX_DETAIL_EVENTS = 1500;
   const SHIMMER_CYCLE_MS = 1900;
   const HOT_RELOAD_STORAGE_KEY = "external_swarm_hot_reload_v1";
@@ -86,7 +88,16 @@
     hostContextOpen: false,
     hostContextCache: new Map(),
     uiVersion: "",
+    bootId: "",
     pendingReload: false,
+    update: null,
+    updateSummarySig: "",
+    updateResult: null,
+    updatePhase: "idle", // "idle" | "checking" | "applying" | "reloading"
+    updateReloading: false,
+    updateReqSeq: 0,
+    updateAckedKey: "",
+    lastUpdateError: "",
     detailKey: "",
     boardKey: "",
     treeKey: "",
@@ -859,14 +870,14 @@
     }
   }
 
-  function toast(message) {
+  function toast(message, { durationMs = 2400 } = {}) {
     hideUndoToast();
     const el = $("toast");
     if (!el) return;
     el.textContent = message;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), durationMs);
   }
 
   function showSwarmToast(message, { actionLabel = "", agentId = "", prevEnabled = null, durationMs = 3600 } = {}) {
@@ -3727,6 +3738,7 @@
 
     if (preserveInputs && isEditingInsideProvidersModal()) {
       renderProvidersHostContextPanel();
+      renderProvidersUpdateSection();
       return;
     }
 
@@ -3984,6 +3996,573 @@
 
     listEl.innerHTML = rows.join("");
     renderProvidersHostContextPanel();
+    renderProvidersUpdateSection();
+  }
+
+  // -------------------------------------------------------------------------
+  // Silent Update Detection, One-Click Update Capsule & Hot-Swap Reload
+  // -------------------------------------------------------------------------
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function describeUpdateBlockedReason(reason) {
+    switch (String(reason || "").trim()) {
+      case "ACTIVE_RUNS":
+        return "active runs in progress";
+      case "DIRTY_WORKTREE":
+        return "uncommitted git changes in plugin folder";
+      case "DIVERGED":
+        return "local git branch diverged from upstream";
+      case "NO_UPSTREAM":
+        return "git branch has no upstream tracking branch";
+      case "DETACHED_HEAD":
+        return "git repository is in detached HEAD state";
+      case "NON_GITHUB":
+        return "non-GitHub git remote";
+      case "GIT_UNAVAILABLE":
+        return "git executable is unavailable";
+      case "GIT_UNSAFE_DIR":
+        return "git safe.directory check failed";
+      default:
+        return reason ? String(reason) : "auto-update unavailable";
+    }
+  }
+
+  function formatUpdateErrorMessage(err) {
+    const code = String(err?.code || "").trim();
+    switch (code) {
+      case "ACTIVE_RUNS":
+        return "Cannot update while runs are active — wait for active runs to finish and retry";
+      case "DIRTY_WORKTREE":
+        return "Update blocked: uncommitted git changes in plugin folder";
+      case "DIVERGED":
+        return "Update blocked: local git branch has diverged from upstream";
+      case "NO_UPSTREAM":
+        return "Update blocked: git branch has no upstream tracking branch";
+      case "DETACHED_HEAD":
+        return "Update blocked: git repository is in detached HEAD state";
+      case "GIT_UNAVAILABLE":
+        return "Update blocked: git executable is unavailable";
+      case "GIT_UNSAFE_DIR":
+        return "Update blocked: git safe.directory check failed";
+      case "UPDATE_IN_PROGRESS":
+        return "An update is already in progress";
+      default:
+        return `Update failed: ${err?.message || "unexpected error"}`;
+    }
+  }
+
+  function computeUpdateSummarySig(u) {
+    if (!u || typeof u !== "object") return "";
+    return JSON.stringify([
+      Boolean(u.updateAvailable),
+      u.latestVersion ?? null,
+      u.status ?? null,
+      u.canAutoUpdate ?? null,
+    ]);
+  }
+
+  function extractUpdateFields(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const { ok: _ok, throttled: _throttled, updateResult: _res, ...rest } = raw;
+    return rest;
+  }
+
+  function renderUpdateButton() {
+    const btn = $("btn-update");
+    if (!btn) return;
+
+    if (state.updatePhase === "applying" || state.updatePhase === "reloading") {
+      const label = state.updatePhase === "reloading" ? "Reloading…" : "Updating…";
+      btn.className = "update-pill is-busy";
+      btn.disabled = true;
+      btn.dataset.updateState = state.updatePhase;
+      btn.innerHTML = `<span class="st-spinner xs" aria-hidden="true"></span><span class="update-pill-text">${esc(label)}</span>`;
+      btn.title =
+        state.updatePhase === "reloading"
+          ? "Waiting for updated External Swarm worker to become ready"
+          : "Downloading and installing External Swarm update";
+      btn.setAttribute("aria-label", btn.title);
+      return;
+    }
+
+    const u = state.update;
+    const isRestartPending = u?.status === "restart_pending";
+    const shouldShow = Boolean(
+      u &&
+      u.enabled !== false &&
+      u.status !== "disabled" &&
+      (u.updateAvailable === true || isRestartPending),
+    );
+
+    if (!shouldShow) {
+      btn.className = "update-pill hidden";
+      btn.disabled = false;
+      btn.textContent = "";
+      btn.title = "";
+      btn.removeAttribute("aria-label");
+      delete btn.dataset.updateState;
+      return;
+    }
+
+    const ver = fmtVersionBadge(u.latestVersion || u.diskVersion || "");
+    if (isRestartPending) {
+      const label = ver ? `↻ Reload ${ver}` : "↻ Reload";
+      btn.className = "update-pill is-ready";
+      btn.disabled = false;
+      btn.dataset.updateState = "restart_pending";
+      btn.innerHTML = `<span class="update-pill-dot" aria-hidden="true"></span><span class="update-pill-text">${esc(label)}</span>`;
+      btn.title = ver
+        ? `External Swarm ${ver} is installed on disk — click to reload`
+        : "Updated version is installed on disk — click to reload";
+      btn.setAttribute("aria-label", btn.title);
+      return;
+    }
+
+    if (u.canAutoUpdate === false) {
+      const label = ver ? `↑ ${ver}` : "↑ Update";
+      const reasonText = describeUpdateBlockedReason(u.blockedReason);
+      btn.className = "update-pill is-blocked";
+      btn.disabled = false;
+      btn.dataset.updateState = "blocked";
+      btn.innerHTML = `<span class="update-pill-dot" aria-hidden="true"></span><span class="update-pill-text">${esc(label)}</span>`;
+      btn.title = `Update ${ver || "available"} (${reasonText}) — click for details`;
+      btn.setAttribute("aria-label", btn.title);
+      return;
+    }
+
+    const label = ver ? `↑ ${ver} Update` : "↑ Update";
+    const modeSuffix = u.installMode ? ` (${u.installMode})` : "";
+    btn.className = "update-pill is-available";
+    btn.disabled = false;
+    btn.dataset.updateState = "available";
+    btn.innerHTML = `<span class="update-pill-dot" aria-hidden="true"></span><span class="update-pill-text">${esc(label)}</span>`;
+    btn.title = `Update External Swarm to ${ver || "latest"}${modeSuffix}`;
+    btn.setAttribute("aria-label", btn.title);
+  }
+
+  function renderProvidersUpdateSection() {
+    const el = $("providers-update-section");
+    if (!el) return;
+
+    const u = state.update || state.capabilities?.update || null;
+    const currentVer = fmtVersionBadge(u?.currentVersion || state.capabilities?.version || "2.6.0");
+    const installMode = String(u?.installMode || "").trim();
+    const isRestartPending = u?.status === "restart_pending";
+    const isAvailable = Boolean(u && u.enabled !== false && u.status !== "disabled" && (u.updateAvailable === true || isRestartPending));
+    const canInstall = isRestartPending || (isAvailable && u?.canAutoUpdate !== false);
+    const targetVer = fmtVersionBadge(u?.latestVersion || u?.diskVersion || "");
+    const busy = state.updatePhase !== "idle";
+
+    let panelTone = "";
+    let statusTone = "";
+    let statusText = "Ready to check for updates";
+
+    if (state.updatePhase === "applying") {
+      panelTone = "has-update";
+      statusTone = "is-available";
+      statusText = targetVer ? `Installing ${targetVer}…` : "Installing update…";
+    } else if (state.updatePhase === "reloading") {
+      panelTone = "is-ready";
+      statusTone = "is-ok";
+      statusText = targetVer ? `Reloading into ${targetVer}…` : "Reloading updated sidecar…";
+    } else if (state.updatePhase === "checking") {
+      statusText = "Checking for updates…";
+    } else if (!u) {
+      statusText = "Ready to check for updates";
+    } else if (u.enabled === false || u.status === "disabled") {
+      statusText = "Auto-check disabled (EXTERNAL_SWARM_UPDATE_CHECK=0)";
+    } else if (isRestartPending) {
+      panelTone = "is-ready";
+      statusTone = "is-ok";
+      statusText = targetVer
+        ? `${targetVer} installed on disk — click Reload to activate.`
+        : "Update installed on disk — click Reload to activate.";
+    } else if (isAvailable && u.canAutoUpdate === false) {
+      panelTone = "is-blocked";
+      statusTone = "is-warn";
+      statusText = `${targetVer || "Update"} available — ${describeUpdateBlockedReason(u.blockedReason)}`;
+    } else if (isAvailable) {
+      panelTone = "has-update";
+      statusTone = "is-available";
+      const checkedSuffix = u.checkedAt ? ` · checked ${fmtStarted(u.checkedAt)}` : "";
+      statusText = `${targetVer || "Update"} available${checkedSuffix}`;
+    } else if (u.status === "up_to_date") {
+      statusTone = "is-ok";
+      const checkedSuffix = u.checkedAt ? ` · checked ${fmtStarted(u.checkedAt)}` : "";
+      statusText = `Up to date${checkedSuffix}`;
+    } else if (u.status === "blocked") {
+      panelTone = "is-blocked";
+      statusTone = "is-warn";
+      statusText = `Auto-update unavailable: ${describeUpdateBlockedReason(u.blockedReason)}`;
+    } else if (u.status === "error") {
+      panelTone = "is-error";
+      statusTone = "is-err";
+      statusText = u.diagnostic ? `Check failed: ${u.diagnostic}` : "Update check failed";
+    } else if (u.status === "unknown") {
+      panelTone = "is-blocked";
+      statusTone = "is-warn";
+      statusText = u.diagnostic || "Upstream reachable; version could not be determined";
+    }
+
+    el.className = ["plugin-update-panel", panelTone].filter(Boolean).join(" ");
+
+    const showApplyBtn = state.updatePhase === "applying" || state.updatePhase === "reloading" || canInstall;
+    const applyLabel =
+      state.updatePhase === "reloading"
+        ? "Reloading…"
+        : state.updatePhase === "applying"
+          ? "Updating…"
+          : isRestartPending
+            ? targetVer ? `Reload ${targetVer}` : "Reload"
+            : targetVer ? `Update to ${targetVer}` : "Update";
+
+    const applyBtnHtml = showApplyBtn
+      ? `
+        <button type="button"
+          class="primary-btn xs"
+          data-providers-apply-update="1"
+          data-testid="providers-apply-update"
+          ${busy ? " disabled" : ""}>
+          ${state.updatePhase === "applying" || state.updatePhase === "reloading" ? `<span class="st-spinner xs" aria-hidden="true"></span><span>${esc(applyLabel)}</span>` : esc(applyLabel)}
+        </button>
+      `
+      : "";
+
+    const checkBtnHtml = `
+      <button type="button"
+        id="btn-providers-check-updates"
+        class="ghost-btn xs"
+        data-providers-check-updates="1"
+        data-testid="providers-check-updates"
+        title="Check for External Swarm plugin updates"
+        ${busy ? " disabled" : ""}>
+        ${state.updatePhase === "checking" ? `<span class="st-spinner xs" aria-hidden="true"></span><span>Checking…</span>` : "Check updates"}
+      </button>
+    `;
+
+    el.innerHTML = `
+      <div class="plugin-update-head">
+        <div class="plugin-update-meta">
+          <span class="plugin-update-title">Plugin Updates</span>
+          <span class="provider-version-badge mono" data-testid="providers-update-version" title="Running plugin version">${esc(currentVer)}</span>
+          ${installMode ? `<span class="provider-pill-tag" data-testid="providers-update-mode" title="Installation mode">${esc(installMode)}</span>` : ""}
+        </div>
+        <div class="plugin-update-actions">
+          ${checkBtnHtml}
+          ${applyBtnHtml}
+        </div>
+      </div>
+      <div class="plugin-update-status ${statusTone}" data-testid="providers-update-status">${esc(statusText)}</div>
+      ${state.lastUpdateError ? `<div class="plugin-update-error" role="alert" data-testid="providers-update-error">${esc(state.lastUpdateError)}</div>` : ""}
+    `;
+  }
+
+  function maybeConsumeUpdateResult(fallbackVersion = "") {
+    if (!state.updateResult || state.updateReloading) return;
+    const res = state.updateResult;
+    const key = `${res.from || ""}|${res.to || ""}|${res.at || ""}|${res.bootIdOld || ""}`;
+    if (key === state.updateAckedKey) return;
+    state.updateAckedKey = key;
+
+    const toVer = fmtVersionBadge(res.to || fallbackVersion || "");
+    let msg = toVer ? `✓ Updated to ${toVer}` : "✓ Updated External Swarm";
+    if (res.hostReloadRecommended === true) {
+      msg += " · Reload Antigravity if manifests changed";
+    }
+    toast(msg, { durationMs: res.hostReloadRecommended ? 6500 : 4800 });
+
+    void apiFetch("/api/update/ack", {
+      method: "POST",
+      body: JSON.stringify({}),
+    })
+      .then(() => {
+        state.updateResult = null;
+      })
+      .catch(() => {
+        // Silent ignore
+      });
+  }
+
+  function syncUpdateFromCapabilities(cap, { skipUpdate = false } = {}) {
+    if (!cap || typeof cap !== "object") return;
+    if (typeof cap.bootId === "string" && cap.bootId.trim()) {
+      state.bootId = cap.bootId.trim();
+    }
+    if (!skipUpdate && state.updatePhase === "idle" && cap.update && typeof cap.update === "object") {
+      state.update = { ...cap.update };
+      state.updateSummarySig = computeUpdateSummarySig(state.update);
+    }
+    if (cap.updateResult && typeof cap.updateResult === "object") {
+      state.updateResult = { ...cap.updateResult };
+    } else if (cap.updateResult === null) {
+      state.updateResult = null;
+    }
+    renderUpdateButton();
+    if (state.providersModalOpen) {
+      renderProvidersUpdateSection();
+    }
+    maybeConsumeUpdateResult(cap.version || "");
+  }
+
+  function syncUpdateFromRuns(runsUpdate) {
+    if (!runsUpdate || typeof runsUpdate !== "object" || state.updateReloading || state.updatePhase !== "idle") {
+      return;
+    }
+    const nextSig = computeUpdateSummarySig(runsUpdate);
+    const prev = state.update && typeof state.update === "object" ? state.update : {};
+    const merged = { ...prev, ...runsUpdate };
+    if (runsUpdate.status === "disabled") {
+      merged.enabled = false;
+    } else if (runsUpdate.status && merged.enabled === undefined) {
+      merged.enabled = true;
+    }
+    state.update = merged;
+    const changed = nextSig !== state.updateSummarySig;
+    if (changed) {
+      state.updateSummarySig = nextSig;
+    }
+    renderUpdateButton();
+    if (state.providersModalOpen) {
+      renderProvidersUpdateSection();
+    }
+    if (changed && state.updatePhase === "idle") {
+      void fetchUpdateStatus();
+    }
+  }
+
+  async function fetchUpdateStatus() {
+    if (state.updateReloading || state.updatePhase !== "idle") return null;
+    const startSeq = state.updateReqSeq;
+    try {
+      const res = await apiFetch("/api/update", { method: "GET" });
+      if (state.updateReloading || state.updatePhase !== "idle" || startSeq !== state.updateReqSeq) return null;
+      const fields = extractUpdateFields(res);
+      if (fields) {
+        state.update = fields;
+        state.updateSummarySig = computeUpdateSummarySig(state.update);
+      }
+      if (res?.updateResult && typeof res.updateResult === "object") {
+        state.updateResult = { ...res.updateResult };
+      } else if (res?.updateResult === null) {
+        state.updateResult = null;
+      }
+      renderUpdateButton();
+      if (state.providersModalOpen) {
+        renderProvidersUpdateSection();
+      }
+      maybeConsumeUpdateResult(state.update?.currentVersion || "");
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleCheckUpdates() {
+    if (state.updatePhase !== "idle" || state.updateReloading) return;
+    state.updateReqSeq += 1;
+    state.updatePhase = "checking";
+    state.lastUpdateError = "";
+    renderProvidersUpdateSection();
+    try {
+      const res = await apiFetch("/api/update/check", {
+        method: "POST",
+        body: JSON.stringify({ force: true }),
+      });
+      const fields = extractUpdateFields(res);
+      if (fields) {
+        state.update = fields;
+        state.updateSummarySig = computeUpdateSummarySig(state.update);
+      }
+      if (res?.updateResult && typeof res.updateResult === "object") {
+        state.updateResult = { ...res.updateResult };
+      }
+      if (res?.throttled) {
+        toast("Checked recently — wait a few seconds before checking again");
+      } else if (res?.status === "restart_pending") {
+        toast(`Update ${fmtVersionBadge(res.latestVersion)} ready — click Reload`);
+      } else if (res?.updateAvailable) {
+        toast(`Update available: ${fmtVersionBadge(res.latestVersion)}`);
+      } else if (res?.status === "up_to_date") {
+        toast(`Up to date (${fmtVersionBadge(res.currentVersion || state.capabilities?.version || "")})`);
+      } else if (res?.status === "disabled" || res?.enabled === false) {
+        toast("Update checks are disabled (EXTERNAL_SWARM_UPDATE_CHECK=0)");
+      } else if (res?.status === "blocked") {
+        toast(`Auto-update blocked: ${describeUpdateBlockedReason(res.blockedReason)}`);
+      } else if (res?.status === "error") {
+        toast(res.diagnostic ? `Update check failed: ${res.diagnostic}` : "Update check failed");
+      } else {
+        toast("Update check complete");
+      }
+    } catch (err) {
+      const msg = err?.message || "Update check failed";
+      state.lastUpdateError = msg;
+      toast(`Update check failed: ${msg}`);
+    } finally {
+      if (state.updatePhase === "checking") {
+        state.updatePhase = "idle";
+      }
+      renderUpdateButton();
+      renderProvidersUpdateSection();
+      maybeConsumeUpdateResult(state.update?.currentVersion || "");
+    }
+  }
+
+  async function waitForHotSwapAndReload({ prevBootId = "", targetVersion = "" } = {}) {
+    const fetcher = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
+    const deadline = Date.now() + UPDATE_RELOAD_TIMEOUT_MS;
+    await sleep(550);
+    while (Date.now() < deadline) {
+      try {
+        const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ac ? setTimeout(() => ac.abort(), 2500) : null;
+        try {
+          const res = await fetcher("/api/capabilities", {
+            method: "GET",
+            cache: "no-store",
+            ...(ac ? { signal: ac.signal } : {}),
+          });
+          if (res.ok) {
+            const cap = await res.json();
+            if (cap?.bootId && (!prevBootId || cap.bootId !== prevBootId)) {
+              const rootRes = await fetcher("/", {
+                method: "GET",
+                cache: "no-store",
+                ...(ac ? { signal: ac.signal } : {}),
+              });
+              if (rootRes.ok) {
+                clearPollTimer();
+                performUiHotReload();
+                return;
+              }
+            }
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch {
+        // Transient network hiccup while worker swaps — keep polling until deadline
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(UPDATE_RELOAD_POLL_MS);
+    }
+
+    // Timeout fallback: never blindly reload — restore polling and guide the user cleanly
+    state.updateReloading = false;
+    state.updatePhase = "idle";
+    if (targetVersion && state.update) {
+      state.update = {
+        ...state.update,
+        status: "restart_pending",
+        updateAvailable: true,
+        latestVersion: targetVersion.replace(/^v/i, ""),
+      };
+      state.updateSummarySig = computeUpdateSummarySig(state.update);
+    }
+    renderUpdateButton();
+    renderProvidersUpdateSection();
+    scheduleNextPoll();
+    toast(
+      `Updated to ${targetVersion || "the latest version"} — reopen panel to load the new version`,
+      { durationMs: 6000 },
+    );
+  }
+
+  async function handleUpdateAction({ fromModal = false } = {}) {
+    if (state.updatePhase === "applying" || state.updatePhase === "reloading" || state.updateReloading) {
+      return;
+    }
+
+    const u = state.update;
+    if (u && u.status !== "restart_pending" && u.canAutoUpdate === false) {
+      const ver = fmtVersionBadge(u.latestVersion || "");
+      const reasonText = describeUpdateBlockedReason(u.blockedReason);
+      const msg = ver
+        ? `Update ${ver} cannot auto-apply: ${reasonText}`
+        : `Auto-update blocked: ${reasonText}`;
+      if (!fromModal) {
+        openProvidersModal({ scrollToUpdate: true });
+      }
+      toast(msg, { durationMs: 4500 });
+      return;
+    }
+
+    const prevBootId = state.bootId || state.capabilities?.bootId || "";
+    state.updateReqSeq += 1;
+    state.updatePhase = "applying";
+    state.lastUpdateError = "";
+    clearPollTimer();
+    renderUpdateButton();
+    renderProvidersUpdateSection();
+
+    try {
+      const res = await apiFetch("/api/update/apply", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const targetVer = fmtVersionBadge(res?.newVersion || state.update?.latestVersion || "");
+
+      if (res?.hotSwapping || res?.restarting) {
+        state.updateReloading = true;
+        state.updatePhase = "reloading";
+        clearPollTimer();
+        renderUpdateButton();
+        renderProvidersUpdateSection();
+        void waitForHotSwapAndReload({
+          prevBootId: String(res.bootId || prevBootId || ""),
+          targetVersion: targetVer,
+        });
+        return;
+      }
+
+      if (res?.queued) {
+        state.updatePhase = "idle";
+        renderUpdateButton();
+        renderProvidersUpdateSection();
+        scheduleNextPoll();
+        toast(`Update queued — will apply after ${res.activeRunCount || 1} active run(s) finish`, {
+          durationMs: 4500,
+        });
+        return;
+      }
+
+      state.updatePhase = "idle";
+      if (res?.restartRequired) {
+        if (state.update) {
+          state.update = {
+            ...state.update,
+            status: "restart_pending",
+            updateAvailable: true,
+            latestVersion: (res.newVersion || state.update.latestVersion || "").replace(/^v/i, ""),
+          };
+          state.updateSummarySig = computeUpdateSummarySig(state.update);
+        }
+        renderUpdateButton();
+        renderProvidersUpdateSection();
+        scheduleNextPoll();
+        toast(`Updated to ${targetVer || "the latest version"} — restart panel to apply`, {
+          durationMs: 5500,
+        });
+        return;
+      }
+
+      await fetchUpdateStatus();
+      renderUpdateButton();
+      renderProvidersUpdateSection();
+      scheduleNextPoll();
+      toast(targetVer ? `✓ Updated to ${targetVer}` : "✓ Updated External Swarm", { durationMs: 4200 });
+    } catch (err) {
+      const msg = formatUpdateErrorMessage(err);
+      state.updatePhase = "idle";
+      state.updateReloading = false;
+      state.lastUpdateError = msg;
+      renderUpdateButton();
+      renderProvidersUpdateSection();
+      scheduleNextPoll();
+      toast(msg, { durationMs: 4500 });
+      void fetchUpdateStatus();
+    }
   }
 
   function renderProviderUiAll({ preserveInputs = false } = {}) {
@@ -4004,17 +4583,23 @@
     }
   }
 
-  function openProvidersModal() {
+  function openProvidersModal({ scrollToUpdate = false } = {}) {
     state.providersModalOpen = true;
     state.pendingAgyMcpAction = null;
     renderProvidersModal();
     $("providers-modal")?.classList.remove("hidden");
     void fetchCapabilities({ refresh: true });
+    if (scrollToUpdate) {
+      requestAnimationFrame(() => {
+        $("providers-update-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
   }
 
   function closeProvidersModal() {
     state.providersModalOpen = false;
     state.pendingAgyMcpAction = null;
+    state.lastUpdateError = "";
     state.dirtyProviderForms.clear();
     $("providers-modal")?.classList.add("hidden");
     maybeFlushPendingReload();
@@ -4987,6 +5572,7 @@
   }
 
   function checkUiHotReload(nextVersion) {
+    if (state.updateReloading || state.updatePhase === "applying") return;
     const ver = typeof nextVersion === "string" ? nextVersion.trim() : "";
     if (!ver) return;
     if (!state.uiVersion) {
@@ -5026,7 +5612,7 @@
     }
   }
 
-  function applyCapabilities(cap) {
+  function applyCapabilities(cap, { skipUpdate = false } = {}) {
     if (!cap || typeof cap !== "object") return;
     state.capabilities = cap;
     if (Array.isArray(cap.agents) && cap.agents.length > 0) {
@@ -5055,6 +5641,7 @@
     if (cap.uiVersion) {
       checkUiHotReload(cap.uiVersion);
     }
+    syncUpdateFromCapabilities(cap, { skipUpdate });
     if (cap.settings) {
       applySettings(cap.settings, { fromCapabilities: true });
     } else {
@@ -5079,12 +5666,13 @@
   async function fetchCapabilities({ refresh = false } = {}) {
     if (state.capabilitiesInFlight && !refresh) return;
     const reqSeq = ++state.capabilitiesReqSeq;
+    const startUpdateSeq = state.updateReqSeq;
     state.capabilitiesInFlight = true;
     try {
       const url = refresh ? "/api/capabilities?refresh=1" : "/api/capabilities";
       const cap = await apiFetch(url, { method: "GET" });
       if (reqSeq !== state.capabilitiesReqSeq) return;
-      applyCapabilities(cap);
+      applyCapabilities(cap, { skipUpdate: startUpdateSeq !== state.updateReqSeq });
     } catch {
       // Ignore transient capabilities errors
     } finally {
@@ -5096,6 +5684,7 @@
 
   let runsInFlightCount = 0;
   async function fetchRuns({ force = false } = {}) {
+    if (state.updateReloading || state.updatePhase === "applying") return;
     if (runsInFlightCount > 0 && !force) return;
     const reqSeq = ++state.runsReqSeq;
     const reqScope = activeConversationScope();
@@ -5124,6 +5713,7 @@
         updateLiveIndicator();
         return;
       }
+      if (state.updateReloading || state.updatePhase === "applying") return;
       applyRunsSnapshot(data, { skipSettings: startSettingsSeq !== state.settingsClientSeq });
     } catch {
       updateLiveIndicator();
@@ -5142,6 +5732,7 @@
     state.tree = Array.isArray(data.tree) ? data.tree : [];
     state.roots = Array.isArray(data.roots) ? data.roots : [];
     if (data.runsDir) state.runsDir = data.runsDir;
+    if (data.update) syncUpdateFromRuns(data.update);
     if (data.settings && !skipSettings) applySettings(data.settings);
     state.summary = data.summary || { running: 0, done: 0, stopped: 0, failed: 0, total: data.runs.length };
     updateLiveIndicator();
@@ -5636,7 +6227,7 @@
 
   function scheduleNextPoll() {
     clearPollTimer();
-    if (document.hidden) return;
+    if (document.hidden || state.updateReloading || state.updatePhase === "applying") return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
       void runPollTick();
@@ -5644,8 +6235,9 @@
   }
 
   async function runPollTick({ force = false } = {}) {
-    if (document.hidden) return;
+    if (document.hidden || state.updateReloading || state.updatePhase === "applying") return;
     await fetchRuns({ force });
+    if (state.updateReloading || state.updatePhase === "applying") return;
     if (
       state.view === "detail" &&
       state.selectedRunId &&
@@ -5659,14 +6251,14 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       clearPollTimer();
-    } else {
+    } else if (!state.updateReloading && state.updatePhase !== "applying") {
       clearPollTimer();
       void runPollTick();
     }
   });
 
   window.addEventListener("focus", () => {
-    if (!document.hidden && runsInFlightCount === 0) {
+    if (!document.hidden && !state.updateReloading && state.updatePhase !== "applying" && runsInFlightCount === 0) {
       clearPollTimer();
       void runPollTick();
     }
@@ -5760,7 +6352,10 @@
     renderActiveBoardTab({ force: true });
   });
 
-  $("btn-providers")?.addEventListener("click", openProvidersModal);
+  $("btn-providers")?.addEventListener("click", () => openProvidersModal());
+  $("btn-update")?.addEventListener("click", () => {
+    void handleUpdateAction({ fromModal: false });
+  });
   $("btn-providers-close")?.addEventListener("click", closeProvidersModal);
   $("btn-providers-done")?.addEventListener("click", closeProvidersModal);
   $("btn-providers-sync-all")?.addEventListener("click", () => {
@@ -5934,6 +6529,20 @@
       { hostContextSources: { [key]: checked } },
       "Updated host context sources",
     );
+  });
+
+  $("providers-update-section")?.addEventListener("click", (e) => {
+    const checkBtn = e.target.closest("[data-providers-check-updates]");
+    if (checkBtn) {
+      e.stopPropagation();
+      void handleCheckUpdates();
+      return;
+    }
+    const applyBtn = e.target.closest("[data-providers-apply-update]");
+    if (applyBtn) {
+      e.stopPropagation();
+      void handleUpdateAction({ fromModal: true });
+    }
   });
 
   $("swarm-toast")?.addEventListener("click", (e) => {
@@ -6567,6 +7176,7 @@
   }
   ensureAgentsInitialized();
   renderScopeBar();
+  renderUpdateButton();
   renderProvidersHeaderButton();
   renderProviderStrip();
   switchTab(state.activeTab);

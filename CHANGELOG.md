@@ -5,6 +5,35 @@ All notable changes to **External Swarm (`swarm-claude-codex`)** are documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-10
+
+### Added
+- **Silent Auto-Update Detection & One-Click Self-Updater (`lib/updater.mjs`, `lib/update-recovery.mjs`)**:
+  - Added zero-rate-limit background and manual update checks via `raw.githubusercontent.com/<owner>/<repo>/<branch>/package.json` (with `If-None-Match` ETag + 6-hour atomic `<swarmRoot>/update-check.json` TTL cache) alongside `github.com/<owner>/<repo>/releases/latest` 302 tag redirects, strict SemVer & prerelease filtering (prereleases offered only when currently running a prerelease), and `diskVersion > runningVersion` `restart_pending` detection.
+  - **Git Install Mode (`installMode: "git"`)**: Uses tracked upstream `@{u}` as the source of truth; background checks stay strictly read-only (never running `git fetch`) with non-interactive anti-popup env (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_ASKPASS=`, `SSH_ASKPASS=`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`, `windowsHide: true`); updates run `git fetch --tags` + `git merge --ff-only FETCH_HEAD` (never `git pull`) while safely blocking `DIRTY_WORKTREE`, `DIVERGED`, `NO_UPSTREAM`, `DETACHED_HEAD`, `NON_GITHUB`, `GIT_UNAVAILABLE` (never falling back to tarball overwrite), and `GIT_UNSAFE_DIR`.
+  - **Copy Install Mode (`installMode: "copy"`)**: Resolves exact commit SHA (`targetSha`) via `info/refs?service=git-upload-pack` to eliminate TOCTOU, streams `codeload.github.com` tarballs with a 20 MB download cutoff and 50 MB `gunzip` limit, unpacks via a pure-Node safe USTAR/PAX/GNU-LongName parser (octal checksum verification, PAX `g` commit SHA validation, rejecting symlinks/hardlinks, base-256 sizes, path traversal, Windows reserved device names, and case-insensitive collisions), and executes a journaled transaction entirely under `<swarmRoot>/update/` (`staging-<id>`, `backup-<from>-<id>`, `journal.json`, mirror-deleting removed managed files, writing manifests last, keeping the latest backup, leaving zero `.tmp`/`.bak` inside the plugin directory) with automatic reverse rollback on failure, cross-volume `EXDEV` fallback, 180s stale cross-process `<swarmRoot>/update.lock`, and early boot crash recovery (`lib/update-recovery.mjs`).
+  - **Hash-Protected Skills Sync & One-Time Update Receipt**: Compares `~/.gemini/config/skills/<name>` SHA-256 hashes against the previous plugin copy to update only unmodified skills while preserving user-edited skills (`skillsSkipped`, never touching `~/.gemini/config/config.json`), and writes a one-time `<swarmRoot>/update-result.json` receipt (`hostReloadRecommended` set when plugin manifests or skills change).
+- **Same-Port Stable Hot-Swap Sidecar Launcher (`sidecars/board/main.mjs` → `sidecars/board/server.mjs`)**:
+  - Refactored `sidecars/board/main.mjs` into a lightweight `node:net` TCP proxy launcher + early boot crash recovery bootstrapper (importing only `node:*` and `lib/update-recovery.mjs`, never spawning detached workers), and moved the full HTTP/SSE/watcher/runner service into `sidecars/board/server.mjs`.
+  - On update, spawns a fresh worker on an ephemeral loopback port, atomically flips proxy routing while preserving the exact public port, auth token, and launcher PID, and sends `drain` to the old worker so active `ownedActiveRuns` finish naturally without interruption; falls back to the old worker if the new worker fails to boot, and exits cleanly on IPC `disconnect` to prevent Unix orphans.
+- **Zero-Noise Side-Pane Update UI, Sidecar HTTP API & CLI**:
+  - Added conditional `#btn-update` pill in `.header-controls` (`↑ vX.Y.Z Update` / `↻ Reload vX.Y.Z`) that stays completely hidden (`.hidden`) when up-to-date, offline, or disabled; added a compact **Plugin Updates** row (`Check updates`, version, install mode, status summary, inline update trigger) at the bottom of `#providers-modal`; added a 3-branch hot-reload state machine waiting for the new `bootId` + `GET /` `200` (with 15s fallback) followed by a one-time `✓ Updated to vX.Y.Z` toast receipt consumed via `POST /api/update/ack`.
+  - Added Sidecar HTTP routes `GET /api/update`, `POST /api/update/check` (10s throttle), `POST /api/update/apply` (supporting `{ queueIfBusy?: true }` in non-launcher mode), and `POST /api/update/ack`; enriched `GET /api/capabilities` (`bootId`, `update`, `updateResult`, `uiVersion` with `PKG_VERSION` + `BOOT_ID`) and `GET /api/runs` / SSE (`update` summary included in `runsSignature`).
+  - Added CLI commands `delegate.mjs --check-update [--json]` and `delegate.mjs --update [--json]`, plus environment overrides `EXTERNAL_SWARM_UPDATE_CHECK=0` (with automatic background-check suppression under `CI` / `NODE_TEST_CONTEXT`) and `EXTERNAL_SWARM_UPDATE_NO_RESTART=1`.
+- **Updater Unit, Integration & UI Gate (`tests/unit/updater.test.mjs`)**:
+  - Added comprehensive tests covering SemVer/prerelease logic, 5-place version consistency (`package.json`, `plugin.json`, `sidecars/board/package.json`, `lib/mcp-server.mjs`, `lib/runner.mjs`), bootstrap import purity & DAG acyclicity, 10-tool MCP freeze, adversarial tarballs, Git/Copy update lifecycles, crash recovery, same-port launcher hot-swap with live active runs, and dual-theme narrow-pane CDP UI verification; integrated into `npm test` and GitHub Actions CI.
+
+### Changed
+- **Single Version Source of Truth**: `sidecars/board/server.mjs` now resolves its running version from root `package.json` first (matching remote update checks) to eliminate stale-version update loops.
+- **Test Sandbox Update Isolation**: `tests/e2e/helpers/env.mjs` (`isolateHostContextEnv`) strips `EXTERNAL_SWARM_UPDATE_*` and injects `EXTERNAL_SWARM_UPDATE_CHECK=0` and `EXTERNAL_SWARM_UPDATE_NO_RESTART=1` across test environments.
+
+### Security
+- **Strict Self-Update Attack-Surface Guardrails**:
+  - Self-update capabilities are **never** exposed over MCP (`lib/mcp-server.mjs` remains strictly frozen at 10 tools).
+  - `POST /api/update/apply` enforces Sidecar token auth (`401`), `Content-Type: application/json` (`415`), and non-`null` allowed `Origin` (`403`), and never reads download URLs from request bodies.
+  - All outbound update HTTP fetches restrict hosts to `raw.githubusercontent.com`, `github.com`, and `codeload.github.com` with redirects disabled (or validated 302 on `/releases/latest`) to prevent SSRF; test base URL overrides (`EXTERNAL_SWARM_UPDATE_TEST_BASE_URL`) accept only `http://127.0.0.1:<port>` (explicitly rejecting `localhost` and non-loopback hosts).
+  - Pure-Node tarball extraction enforces strict entry-type allowlisting, symlink/hardlink rejection, Windows reserved name & case-collision rejection, 20 MB streaming download cutoff, 50 MB gunzip limit, and PAX `g` commit SHA verification; `lib/update-recovery.mjs` imports `node:*` built-ins only.
+
 ## [2.5.0] - 2026-12-10
 
 ### Added

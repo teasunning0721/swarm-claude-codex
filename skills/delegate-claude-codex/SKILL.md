@@ -9,7 +9,7 @@ description: >-
   second opinion, run a multi-CLI review, manage enabled providers, or resume a previous delegation.
 ---
 
-# Delegate to External AI CLIs (7-Provider Runner · v2.5.0)
+# Delegate to External AI CLIs (7-Provider Runner · v2.6.0)
 
 Use [delegate.mjs](./scripts/delegate.mjs) (which delegates to the installed `external-swarm` plugin runner at `~/.gemini/config/plugins/external-swarm/scripts/delegate.mjs` on macOS/Linux or `%USERPROFILE%\.gemini\config\plugins\external-swarm\scripts\delegate.mjs` on Windows) to invoke local **`claude`**, **`codex`**, **`agy`**, **`minimax`**, **`dsh`**, **`kimi`**, and **`grok`** CLIs safely without hanging stdin, triggering recursive hooks, or polluting the workspace.
 
@@ -129,11 +129,15 @@ node "$DELEGATE" --set-agent-profile dsh="<profile>" --json
 # Toggle persistent cross-harness host context bridging (default: on)
 node "$DELEGATE" --host-context off --json
 node "$DELEGATE" --host-context on --json
+
+# Check for plugin updates and apply a safe self-update (Git ff-only or journaled Copy)
+node "$DELEGATE" --check-update --json
+node "$DELEGATE" --update --json
 ```
 
 Codex Default Fast Mode (`defaultServiceTier: "fast"`) is Codex-only and auto-applies **only when the effective model is empty or equals `defaultModel`**; explicit switches to another model do not silently inherit Fast. Pass `--no-fast` (or MCP/API `serviceTier: "default"`) to disable Fast for a run (persisted and inherited by follow-ups). On `dsh`, setting `defaultEffort` without `defaultModel` triggers Cordis `agent-default-model` resolution from your DSH profile/global `cordis.patch.yml` (falling back to `deepseek-official` / `deepseek-flash`).
 
-You can also override settings temporarily via environment variables without modifying `settings.json`: `EXTERNAL_SWARM_ENABLED_AGENTS=claude,codex,kimi,grok` (`enabledSource: "env"`), `EXTERNAL_SWARM_HOST_CONTEXT=0|1` (`hostContextSource: "env"`), `EXTERNAL_SWARM_GROK_FLAVOR=grok-build|grok-cli` (pins Grok flavor without mutating cache), and `EXTERNAL_SWARM_AUTO_TIMEOUT` / `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` (accepts `0`/`no`/`off`/`infinite`/`unlimited`; reports exact locking variable in `envLockedTimeoutSource`).
+You can also override settings temporarily via environment variables without modifying `settings.json`: `EXTERNAL_SWARM_ENABLED_AGENTS=claude,codex,kimi,grok` (`enabledSource: "env"`), `EXTERNAL_SWARM_HOST_CONTEXT=0|1` (`hostContextSource: "env"`), `EXTERNAL_SWARM_GROK_FLAVOR=grok-build|grok-cli` (pins Grok flavor without mutating cache), `EXTERNAL_SWARM_AUTO_TIMEOUT` / `EXTERNAL_SWARM_DEFAULT_TIMEOUT_SEC` (accepts `0`/`no`/`off`/`infinite`/`unlimited`; reports exact locking variable in `envLockedTimeoutSource`), `EXTERNAL_SWARM_UPDATE_CHECK=0` (disables update checks; background checks also auto-disable under `CI`/`NODE_TEST_CONTEXT`), and `EXTERNAL_SWARM_UPDATE_NO_RESTART=1` (skips automatic launcher hot-swap after update).
 
 ### 6. Wait, Steer, Answer Questions, Export Reports, Timeout Controls, Kill & Cleanup
 
@@ -186,12 +190,13 @@ Runs launched inside Antigravity automatically record `ANTIGRAVITY_CONVERSATION_
 
 Bundled `hooks.json` lifecycle hooks (`PreInvocation` + `Stop`) automatically deliver watermarked, prompt-injection-safe reminders when runs in the current chat need input, newly finish, or remain active before stopping.
 
-All 7 harnesses can collaborate via the **10-tool** `external_swarm` stdio MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_steer`, `external_swarm_wait`, `external_swarm_note`, `external_swarm_ask`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings` — where `external_swarm_settings` also returns the real-time 7-provider `agents[]` availability matrix including cached Grok `flavor` and `envLockedTimeoutSource`). Lineage env vars (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, `EXTERNAL_SWARM_CALLER`, `AGY_DELEGATION_DEPTH`, default max depth `4`) plus a **PPID ancestor-chain fallback** (walking up to 6 parent PIDs) preserve parent-child trees and recursion limits across every harness.
+All 7 harnesses can collaborate via the **10-tool** `external_swarm` stdio MCP bridge (`external_swarm_spawn`, `external_swarm_followup`, `external_swarm_steer`, `external_swarm_wait`, `external_swarm_note`, `external_swarm_ask`, `external_swarm_status`, `external_swarm_list`, `external_swarm_kill`, `external_swarm_settings` — where `external_swarm_settings` also returns the real-time 7-provider `agents[]` availability matrix including cached Grok `flavor` and `envLockedTimeoutSource`; plugin self-update actions are **never** exposed over MCP). Lineage env vars (`EXTERNAL_SWARM_PARENT_RUN_ID`, `EXTERNAL_SWARM_ROOT_RUN_ID`, `EXTERNAL_SWARM_CONVERSATION_ID`, `EXTERNAL_SWARM_CALLER`, `AGY_DELEGATION_DEPTH`, default max depth `4`) plus a **PPID ancestor-chain fallback** (walking up to 6 parent PIDs) preserve parent-child trees and recursion limits across every harness.
 
 ## Useful Options
 
 - `--agents`: Inspect all 7 providers (availability, binary path/source, cached Grok `flavor`, enabled state/source, `defaultModel`/`defaultModelSource`, `defaultEffort`, `defaultServiceTier`, discovered models, and Harness MCP registration status).
 - `--doctor [agent] [--live]`: Diagnose CLI binaries & versions across enabled providers (or a single specified `agent`, even if disabled). Pass `--live` to run an isolated connectivity probe (strips `defaultEffort`/`defaultServiceTier`, passes `includeHostContext: false`, does not pollute runs) with structured diagnosis/fix hints.
+- `--check-update [--json]` / `--update [--json]`: Check GitHub for newer SemVer releases via zero-rate-limit endpoints (`raw.githubusercontent.com` + ETag/6h cache + `releases/latest` 302) and apply a safe self-update (Git installs use tracked `@{u}` upstream `fetch` + `merge --ff-only` with non-interactive anti-popup env and `DIRTY_WORKTREE`/`DIVERGED` protection; Copy installs use pure-Node safe tar/gzip extraction + `<swarmRoot>/update/` journaled transactions with rollback & boot crash recovery; syncs unmodified Antigravity skills by SHA-256 hash without touching `config.json`). Set `EXTERNAL_SWARM_UPDATE_CHECK=0` to disable checks or `EXTERNAL_SWARM_UPDATE_NO_RESTART=1` to skip launcher hot-swap.
 - `--enable-agent <id>` / `--disable-agent <id>`: Persistently activate or deactivate a provider (accepts canonical ID or alias; at least 1 provider must stay enabled).
 - `--set-agent-bin <id>=<path>` / `--set-agent-home <id>=<path>` / `--set-agent-profile <id>=<name>` / `--set-agent-model <id>=<model>` / `--set-agent-effort <id>=<effort>` / `--set-agent-fast codex=<on|off>`: Persist or clear (`<id>=` or `codex=off`) per-provider local overrides and default invocation profiles.
 - `--model <id>`: Override model (non-Haiku Claude models automatically receive `[1m]` when 1M context is active; `agy` skips `--effort` when model slug already ends with an effort suffix; community `grok-cli` passes model via `GROK_MODEL` env without mutating `user-settings.json`).
@@ -220,7 +225,7 @@ All 7 harnesses can collaborate via the **10-tool** `external_swarm` stdio MCP b
 
 ## External Swarm Side-Pane UI Plugin
 
-Every `delegate.mjs` call automatically registers its run and streams live parsed events with brand icons into the native Antigravity side-pane UI plugin **`external-swarm`** (featuring the pixel-art Reimu Hakurei emblem `assets/logo.png`, a clean notification-free `#btn-providers` header button, high-contrast dark/light **`Clear`**, and race-free optimistic **`Auto-stop`** toggle + `30m`/`1h`/`2h`/`4h` selector), where you can filter runs across **Overview / Tree / Graph** via the 7-pill **`#provider-strip`**, manage global **`role="switch"`** toggles (with 4s Undo toast), configure **Default Invocation Profiles** (custom model, effort, Codex-only Fast switch) and **Host Context & Memory** sources, inspect lightweight Grok flavor & `GROK_HOME` hints, run **Check CLI** / **Live Test** diagnostics, configure custom paths, and manage **Harness MCP: On / Off / Stale** (**Sync MCP** / **Unsync MCP** / **Sync All**) inside **`#providers-modal`**, inspect Detail View **`Context`** digests, live effective timeout status, and `TIMEOUT` renewal events alongside automatically coalesced & default-collapsed `THINK`/intermediate `MSG` timeline rows (final replies expanded by default + `Expand all` / `Collapse all`), and one-click **Re-run** finished runs with explicit timeout prefill & `defaultsSig`-aware Spawn preference memory (plus honest unreachable Steer alerts when an active run has neither a live channel nor connected Harness MCP):
+Every `delegate.mjs` call automatically registers its run and streams live parsed events with brand icons into the native Antigravity side-pane UI plugin **`external-swarm`** (backed by the same-port hot-swap TCP proxy launcher `main.mjs` → `server.mjs`, featuring the pixel-art Reimu Hakurei emblem `assets/logo.png`, a zero-noise conditional `↑ vX.Y.Z Update` pill hidden when up-to-date, a clean notification-free `#btn-providers` header button, high-contrast dark/light **`Clear`**, and race-free optimistic **`Auto-stop`** toggle + `30m`/`1h`/`2h`/`4h` selector), where you can filter runs across **Overview / Tree / Graph** via the 7-pill **`#provider-strip`**, manage global **`role="switch"`** toggles (with 4s Undo toast), configure **Default Invocation Profiles** (custom model, effort, Codex-only Fast switch), **Host Context & Memory** sources, and manual **Plugin Updates** (`Check updates`), inspect lightweight Grok flavor & `GROK_HOME` hints, run **Check CLI** / **Live Test** diagnostics, configure custom paths, and manage **Harness MCP: On / Off / Stale** (**Sync MCP** / **Unsync MCP** / **Sync All**) inside **`#providers-modal`**, inspect Detail View **`Context`** digests, live effective timeout status, and `TIMEOUT` renewal events alongside automatically coalesced & default-collapsed `THINK`/intermediate `MSG` timeline rows (final replies expanded by default + `Expand all` / `Collapse all`), and one-click **Re-run** finished runs with explicit timeout prefill & `defaultsSig`-aware Spawn preference memory (plus honest unreachable Steer alerts when an active run has neither a live channel nor connected Harness MCP):
 
 - **Windows**: `%LOCALAPPDATA%\agy-external-swarm\runs`
 - **macOS**: `~/Library/Application Support/agy-external-swarm/runs`
@@ -241,4 +246,5 @@ node --check "$DELEGATE"
 node "$DELEGATE" --help
 node "$DELEGATE" --agents --json
 node "$DELEGATE" --doctor --json
+node "$DELEGATE" --check-update --json
 ```

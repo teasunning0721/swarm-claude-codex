@@ -791,6 +791,7 @@ test("delegate lists all seven, runs five CLI aliases, and handles config overri
 test("Stage 2A files are portable and require no runtime npm dependencies", () => {
   const stageFiles = [
     "lib/parsers.mjs", "lib/runner.mjs", "lib/mcp-server.mjs", "scripts/delegate.mjs", "scripts/setup.mjs", "package.json",
+    "lib/updater.mjs", "lib/update-recovery.mjs", "sidecars/board/main.mjs", "sidecars/board/server.mjs", "tests/unit/updater.test.mjs",
     "tests/unit/providers.test.mjs", "tests/unit/core.test.mjs", "tests/unit/v21-core.test.mjs",
     "tests/integration/bridge-setup.test.mjs", "tests/integration/v21-hooks-mcp.test.mjs",
   ];

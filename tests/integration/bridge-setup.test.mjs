@@ -818,7 +818,7 @@ if (outFile) fs.writeFileSync(outFile, "CODEX_MCP_OK", "utf8");
   const initRes = await mcp.initialize("2025-11-25", "claude-code");
   assert.equal(initRes.result.protocolVersion, "2025-11-25");
   assert.equal(initRes.result.serverInfo.name, "external-swarm");
-  assert.equal(initRes.result.serverInfo.version, "2.5.0");
+  assert.equal(initRes.result.serverInfo.version, "2.6.0");
 
   const pingRes = await mcp.request("ping", {});
   assert.deepEqual(pingRes.result, {});

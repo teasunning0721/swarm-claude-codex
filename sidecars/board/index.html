@@ -65,6 +65,8 @@
           </select>
           <span id="timeout-unlimited-badge" class="timeout-unlimited hidden" data-testid="ext-swarm-timeout-unlimited" title="Auto-stop disabled: subagents run indefinitely until completion or manual kill">∞ Unlimited</span>
         </div>
+
+        <button id="btn-update" type="button" class="update-pill hidden" data-testid="ext-swarm-update-btn" aria-live="polite" title=""></button>
       </div>
 
       <div class="summary-bar" role="group" aria-label="Filter runs by status" data-testid="ext-swarm-summary">
@@ -608,6 +610,7 @@
         <div id="providers-env-banner" class="providers-env-banner hidden" role="status"></div>
         <div id="providers-list" class="providers-list" data-testid="providers-list"></div>
         <section id="providers-host-context" class="host-context-panel" data-testid="providers-host-context" aria-label="Host Context and Memory settings"></section>
+        <section id="providers-update-section" class="plugin-update-panel" data-testid="providers-update-section" aria-label="Plugin Updates"></section>
       </div>
       <div class="modal-foot providers-modal-foot">
         <span class="providers-foot-hint">Disabled providers are hidden from Spawn and blocked for new runs.</span>
