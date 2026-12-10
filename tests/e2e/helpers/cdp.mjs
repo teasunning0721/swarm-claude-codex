@@ -75,17 +75,16 @@ async function resolveDevToolsEndpoint(userDataDir, stderrRef, timeoutMs) {
     }
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`Browser DevTools endpoint not ready within ${timeoutMs}ms. stderr=${stderrRef.text}`);
+  throw Object.assign(
+    new Error(`Browser DevTools endpoint not ready within ${timeoutMs}ms. stderr=${stderrRef.text}`),
+    { code: "CDP_ENDPOINT_TIMEOUT" },
+  );
 }
 
-export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 25000 } = {}) {
-  if (typeof WebSocket !== "function") {
-    throw new Error("Global WebSocket API is not available in this Node.js runtime (requires Node >= 22)");
-  }
-  const browserBin = findBrowserBin();
-  assert.ok(browserBin, "No Chrome/Edge/Chromium binary found for CDP E2E tests");
-
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ext-swarm-cdp-"));
+async function launchCdpOnce({ browserBin, url, width, height, timeoutMs }) {
+  const userDataDir = (fs.realpathSync.native || fs.realpathSync)(
+    fs.mkdtempSync(path.join(os.tmpdir(), "ext-swarm-cdp-")),
+  );
   const stderrRef = { text: "" };
   const args = [
     "--headless=new",
@@ -415,5 +414,24 @@ export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 2
   } catch (err) {
     await cleanup();
     throw err;
+  }
+}
+
+export async function launchCdp({ url, width = 1100, height = 820, timeoutMs = 25000 } = {}) {
+  if (typeof WebSocket !== "function") {
+    throw new Error("Global WebSocket API is not available in this Node.js runtime (requires Node >= 22)");
+  }
+  const browserBin = findBrowserBin();
+  assert.ok(browserBin, "No Chrome/Edge/Chromium binary found for CDP E2E tests");
+
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await launchCdpOnce({ browserBin, url, width, height, timeoutMs });
+    } catch (err) {
+      if (err?.code === "CDP_ENDPOINT_TIMEOUT" && attempt < 2) {
+        continue;
+      }
+      throw err;
+    }
   }
 }
