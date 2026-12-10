@@ -58,7 +58,7 @@ test("SemVer and prerelease offer policy", async () => {
 });
 
 async function sandbox(t) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "swarm-updater-")));
+  const root = (fs.realpathSync.native || fs.realpathSync)(fs.mkdtempSync(path.join(os.tmpdir(), "swarm-updater-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }));
   const pluginRoot = path.join(root, "plugin");
   const swarmRoot = path.join(root, "state");
@@ -316,6 +316,7 @@ test("copy update journals writes before mutation, commits manifests last, and p
   const oldPackage = fs.readFileSync(inPlugin("package.json"), "utf8");
   put(sb.pluginRoot, "lib/tool.mjs", "old");
   put(sb.pluginRoot, "lib/Case.mjs", "previous case");
+  const caseSensitiveFs = !fs.existsSync(inPlugin("lib/case.mjs"));
   put(sb.pluginRoot, "lib/obsolete/nested.mjs", "remove me");
   put(sb.pluginRoot, "lib/cache.log", "leave me");
   put(sb.pluginRoot, "skills/external-swarm/instructions.txt", "before");
@@ -351,7 +352,12 @@ test("copy update journals writes before mutation, commits manifests last, and p
       assert.equal(fs.readFileSync(inPlugin("hooks.json"), "utf8"), '{"state":"old"}');
       assert.equal(fs.readFileSync(inPlugin("lib/tool.mjs"), "utf8"), "new");
       assert.equal(journalAt().state, "applying");
-      assert.equal(journalAt().deleted[0], "lib/obsolete/nested.mjs");
+      if (caseSensitiveFs) {
+        assert.deepEqual(journalAt().deleted, ["lib/Case.mjs", "lib/obsolete/nested.mjs"]);
+        assert.equal(fs.existsSync(inPlugin("lib/Case.mjs")), false);
+      } else {
+        assert.deepEqual(journalAt().deleted, ["lib/obsolete/nested.mjs"]);
+      }
       assert.equal(journalAt().written.some((rel) => MANIFEST_FILES.includes(rel)), false);
     },
   });
@@ -369,6 +375,7 @@ test("copy update journals writes before mutation, commits manifests last, and p
   assert.equal(fs.readFileSync(config, "utf8"), '{"unchanged":true}');
   assert.equal(fs.readFileSync(inPlugin("lib/cache.log"), "utf8"), "leave me");
   assert.equal(fs.readFileSync(inPlugin("lib/case.mjs"), "utf8"), "new case");
+  if (caseSensitiveFs) assert.equal(fs.existsSync(inPlugin("lib/Case.mjs")), false);
   assert.equal(fs.existsSync(inPlugin("lib/obsolete")), false);
   assert.ok(requests.some(({ url }) => url === "/codeload/test-org/test-repo/tar.gz/" + archiveSha));
   const journal = journalAt();
@@ -497,6 +504,81 @@ test("boot recovery replays a crash journal safely and matches the common state-
   assert.ok(Number.isFinite(Date.parse(rolled.rolledBackAt)));
   assert.equal(rolled.recoveredOnBoot, true);
   assert.deepEqual(recoverInterruptedUpdate(sb), { recovered: false, state: "rolled_back" });
+});
+
+test("boot recovery canonicalizes native realpath across aliased roots and Windows 8.3-like divergence", async (t) => {
+  const { recoverInterruptedUpdate } = await import("../../lib/update-recovery.mjs");
+  const sb = await sandbox(t);
+  const realBase = path.join(sb.root, "real-base");
+  const aliasBase = path.join(sb.root, "alias-base");
+  fs.mkdirSync(realBase, { recursive: true });
+  fs.symlinkSync(realBase, aliasBase, process.platform === "win32" ? "junction" : "dir");
+
+  const runScenario = ({ id, journalBase, callBase, simulateNonNativeRealpath = false }) => {
+    const realPlugin = path.join(realBase, "plugin-" + id);
+    const realSwarm = path.join(realBase, "state-" + id);
+    const journalPlugin = path.join(journalBase, "plugin-" + id);
+    const journalSwarm = path.join(journalBase, "state-" + id);
+    const callPlugin = path.join(callBase, "plugin-" + id);
+    const callSwarm = path.join(callBase, "state-" + id);
+
+    const backupDir = path.join(journalSwarm, "update", "backup-" + id);
+    const stagingDir = path.join(journalSwarm, "update", "staging-" + id);
+    put(backupDir, "lib/replaced.mjs", "original");
+    put(backupDir, "lib/deleted.mjs", "restored");
+    put(stagingDir, "lib/staged.mjs", "temp");
+    const replaced = put(realPlugin, "lib/replaced.mjs", "mutated");
+    const added = put(realPlugin, "lib/new/added.mjs", "created");
+    const journalFile = put(realSwarm, "update/journal.json", JSON.stringify({
+      state: "applying", from: "2.6.0", to: "2.7.0",
+      pluginRoot: journalPlugin, backupDir, stagingDir,
+      written: ["lib/replaced.mjs", "lib/new/added.mjs"],
+      deleted: ["lib/deleted.mjs"],
+    }));
+
+    const originalRealpathSync = fs.realpathSync;
+    const stubbed = simulateNonNativeRealpath && typeof originalRealpathSync.native === "function";
+    if (stubbed) {
+      // Simulate Windows 8.3 short paths where fs.realpathSync leaves an alias unexpanded
+      // while fs.realpathSync.native resolves to the canonical path.
+      const stub = (target) => path.resolve(target);
+      stub.native = originalRealpathSync.native;
+      fs.realpathSync = stub;
+    }
+    try {
+      assert.deepEqual(
+        recoverInterruptedUpdate({ swarmRoot: callSwarm, pluginRoot: callPlugin }),
+        { recovered: true, from: "2.6.0", to: "2.7.0", restoredCount: 2, removedCount: 1 },
+      );
+    } finally {
+      if (stubbed) fs.realpathSync = originalRealpathSync;
+    }
+    assert.equal(fs.readFileSync(replaced, "utf8"), "original");
+    assert.equal(fs.existsSync(added), false);
+    assert.equal(fs.readFileSync(path.join(realPlugin, "lib/deleted.mjs"), "utf8"), "restored");
+    assert.equal(fs.existsSync(path.join(realSwarm, "update", "staging-" + id)), false);
+    assert.equal(JSON.parse(fs.readFileSync(journalFile, "utf8")).state, "rolled_back");
+  };
+
+  runScenario({ id: "alias-call", journalBase: realBase, callBase: aliasBase, simulateNonNativeRealpath: true });
+  runScenario({ id: "alias-journal", journalBase: aliasBase, callBase: realBase, simulateNonNativeRealpath: true });
+
+  // A direct symlink at backupDir inside updateRoot must still be rejected even when targeting another dir inside updateRoot.
+  const secPlugin = path.join(realBase, "plugin-sec");
+  const secSwarm = path.join(realBase, "state-sec");
+  const realBackup = path.join(secSwarm, "update", "backup-real");
+  const symBackup = path.join(secSwarm, "update", "backup-sym");
+  put(realBackup, "lib/replaced.mjs", "original");
+  const secReplaced = put(secPlugin, "lib/replaced.mjs", "mutated");
+  fs.mkdirSync(path.dirname(symBackup), { recursive: true });
+  fs.symlinkSync(realBackup, symBackup, process.platform === "win32" ? "junction" : "dir");
+  put(secSwarm, "update/journal.json", JSON.stringify({
+    state: "applying", from: "2.6.0", to: "2.7.0",
+    pluginRoot: secPlugin, backupDir: symBackup,
+    written: ["lib/replaced.mjs"], deleted: [],
+  }));
+  assert.deepEqual(recoverInterruptedUpdate({ swarmRoot: secSwarm, pluginRoot: secPlugin }), { recovered: false, reason: "none" });
+  assert.equal(fs.readFileSync(secReplaced, "utf8"), "mutated");
 });
 
 for (const timestamp of ["createdAt", "mtime"]) {
